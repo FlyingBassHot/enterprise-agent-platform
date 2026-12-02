@@ -80,7 +80,7 @@ START → agent(decide) ──有 tool_calls──→ tools(act) → agent …
 已知限制（明确记录，避免误以为已具备）：
 
 - 同一轮的多个 tool_call 并发执行；结果与事件仍按调用顺序处理，保证确定性。审批在并发之前逐条解析。
-- 无循环检测（同工具同参数重复调用不做干预，仅受预算约束）。
+- 循环检测按**工具+参数签名**计执行次数（不依赖结果是否相同）：签名第 3 次执行被拒，触发 `no_progress`；同一批内与跨轮均生效。
 - Level 3（目标级）验证仍由人工承担；Verifier 只做机器可判定项。
 
 ---
@@ -188,10 +188,10 @@ Environment 回答"这次运行在什么环境里工作"，Tool 回答"能做什
 **不变量 I11**：Agent 配置只能增加审批要求，不能降低平台风险下限。
 **不变量 I12**：策略拒绝不执行工具、不产生副作用，并以结构化 `error_code` 回给模型。
 **不变量 I16**：同一轮内的 `tool_call_id` 必须唯一；重复 id 一律以 `invalid_call` 拒绝，不得覆盖已有裁决。
-**不变量 I13**：同一工具 + 同参数 + 同结果只允许执行两次；第三次不执行，以 `no_progress` 收尾。该判定在**同一批多个 tool_call 内也逐次生效**。
+**不变量 I13**：同一工具 + 同参数（签名）只允许执行两次；第三次不执行，以 `no_progress` 收尾。门禁在执行前按签名计数，因此比"结果也相同"更严格；被拒绝/策略拒绝的调用不消耗该预算。同一批与跨轮均生效。
 **不变量 I14**：同一 `(execution_id, tool_call_id)` 只产生一条执行记录；重放返回记录的结果（成功或失败），不重复副作用；主动重试必须使用新的 call id。
 **不变量 I15**：达到 token 上限后不再发起模型调用；Agent 配置只能收紧平台上限，不能放宽。
-**不变量 I17**：同一批 tool_call 并发执行；结果、事件、计划更新按调用顺序处理；审批在任何执行之前逐条解析。
+**不变量 I17**：同一批 tool_call 并发执行（受 `tool_max_parallel` 限流）；tool 消息、`tool_call_completed`、计划更新严格按调用顺序处理；审批在任何执行之前逐条解析；任一子调用异常不会遗弃仍在运行的兄弟调用。
 **不变量 I18**：计划提醒在转录中唯一，且位置固定；计划不变时投影前缀逐字节稳定。
 
 ## 8. 观察与错误契约
@@ -266,7 +266,7 @@ Verifier 通过 `VerifierGateway` 注入，runtime 不 import 领域模块；实
 |---|---|---|
 | L0 | system prompt、安全规则、Skill 注入 | 永不改写 |
 | L1 | 用户目标与输入 | 永不改写 |
-| L2 | 计划 | 每轮重建 |
+| L2 | 计划 | 转录内唯一、原地更新（计划变化时才改变） |
 | L3 | 最近 N 条消息 | 原样（`context_keep_recent_messages`） |
 | L4 | 较早工具输出 | 确定性摘要：status/error_code/output 键名/digest/原长度 |
 | L5 | 较早 assistant 文本 | 仅在前一步仍超预算时截断 |
@@ -291,8 +291,8 @@ Verifier 通过 `VerifierGateway` 注入，runtime 不 import 领域模块；实
 | `budget_exhausted` | 触碰资源护栏 | kind, used, limit | 否（随终态事件结束） |
 | `verification_started` | 进入终检 | attempt, plan_steps, citations, answer_chars | 否 |
 | `verification_completed` | 终检结束 | status, attempt, next_action, issues | 否 |
-| `tool_call_started` | 执行前 | tool_call_id, tool_name, arguments(脱敏) | 否 |
-| `tool_call_completed` | 执行后 | tool_call_id, status, ok, duration_ms, error | 否 |
+| `tool_call_started` | 执行前（并发批次先全部发出，按调用顺序） | tool_call_id, tool_name, arguments(脱敏) | 否 |
+| `tool_call_completed` | 执行后（按调用顺序，含被拒绝的调用） | tool_call_id, status, ok, duration_ms, error, error_code | 否 |
 | `approval_required` | 需审批 | approval_id, tool_call_id, risk_level, policy | 否（挂起） |
 | `approval_resolved` | 审批完成 | approval_id, tool_call_id, approved | 否 |
 | `execution_completed` | 完成 | output, usage | 是 |
@@ -316,6 +316,13 @@ Verifier 通过 `VerifierGateway` 注入，runtime 不 import 领域模块；实
 "两个权威的映射表"，并保证 `execution_id → thread_id` 一一对应；在此之前不并行维护两套 loop。
 
 ---
+
+## 12.1 关闭语义
+
+进程关闭时：取消所有在途执行任务 → 等待其清理（终态落库、事件写完）→ 关闭 checkpointer。
+顺序不可交换：先关 checkpointer 会让仍在写事务的 worker 留下锁，下一次启动的 `sync_native` 会阻塞。
+
+**不变量 I19**：关闭完成后不存在仍在运行的执行任务；在途执行以 `cancelled` 落库。
 
 ## 13. 故障分支矩阵（Benchmark，已由 `tests/test_fault_scenarios.py` 覆盖）
 
@@ -354,4 +361,6 @@ Verifier 通过 `VerifierGateway` 注入，runtime 不 import 领域模块；实
 | 2026-11-17 | 新增 token 资源兜底（平台上限 + Agent 只能降低）、`budget_exhausted` 事件与 `extra_tokens` 续跑 |
 | 2026-11-17 | 安全加固：重复 `tool_call_id` 拒绝、workflow agent 节点强制工具绑定、审计领域工具纳入 workspace 范围 |
 | 2026-11-17 | 逻辑修复（Loop Review）：失败结果按 call id 重放、批内逐次判定 no-progress、预算停止跳过校验并保留更早文本、resume 刷新 Task 计划 |
-| 2026-12-02 | 并行工具执行（按调用顺序处理结果）；计划提醒改为转录内原地更新，稳定 prompt cache 前缀 |
+| 2026-12-02 | 并行工具执行（按调用顺序处理结果、并发上限）；计划提醒改为转录内原地更新，稳定 prompt cache 前缀 |
+| 2026-12-02 | 并发审查修复：拒绝结果按调用顺序回填、签名门禁计入入口 streak、拒绝不消耗重复预算、gather 等待全部兄弟调用、计划提醒使用显式标记 |
+| 2026-12-02 | 关闭顺序修复：先取消并等待在途执行再关闭 checkpointer，消除下一次启动的写锁阻塞（不变量 I19） |

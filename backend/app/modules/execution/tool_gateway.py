@@ -3,6 +3,10 @@
 The runtime may execute several tool calls from one model turn in parallel.
 ``ToolService`` is bound to a single ``AsyncSession``, which is not safe for
 concurrent use, so this adapter gives every call its own short-lived session.
+
+The default file-backed SQLite engine supports this (WAL + busy timeout). The
+``:memory:`` URL uses ``StaticPool`` and therefore one shared connection; do not
+enable parallel tool calls with an in-memory database.
 """
 
 from __future__ import annotations

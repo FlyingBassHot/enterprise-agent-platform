@@ -432,52 +432,12 @@ def build_agent_graph(
                 },
             )
 
-        # Phase 2: pre-checks in call order, then execute approved calls
-        # concurrently. Result processing stays in call order for determinism.
+        # Phase 2: decide every call first without emitting, execute approved
+        # calls concurrently, then emit results strictly in call order.
         tool_messages: list[dict[str, Any]] = []
+        outcomes_by_index: dict[int, dict[str, Any]] = {}
         executable: list[dict[str, Any]] = []
         batch_counts: dict[str, int] = {}
-
-        async def _deny(
-            call_id: str,
-            name: str,
-            *,
-            code: str,
-            error: str,
-            hint: str,
-            status: str = "denied",
-            content_status: str = "failed",
-        ) -> None:
-            content = json.dumps(
-                tool_error_content(
-                    content_status,
-                    error=error,
-                    tool=name,
-                    code=code,
-                    hint=hint,
-                    retryable=False,
-                ),
-                ensure_ascii=False,
-            )
-            tool_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "name": name,
-                    "content": content,
-                }
-            )
-            await sink.emit(
-                "tool_call_completed",
-                {
-                    "tool_call_id": call_id,
-                    "tool_name": name,
-                    "status": status,
-                    "ok": False,
-                    "error": error,
-                    "error_code": code,
-                },
-            )
 
         for call_index, call in enumerate(pending):
             call_id = str(call.get("id") or "")
@@ -486,60 +446,54 @@ def build_agent_graph(
             descriptor = descriptor_map.get(name)
             decision = decisions.get(call_index) or {"approved": False, "comment": ""}
             if decision.get("invalid"):
-                await _deny(
-                    call_id,
-                    name,
-                    code="invalid_call",
-                    error=str(decision.get("comment") or "invalid tool call"),
-                    hint="同一轮工具调用 id 重复或为空；请重新规划并只提交一次。",
-                )
+                outcomes_by_index[call_index] = {
+                    "kind": "denied",
+                    "call_id": call_id,
+                    "name": name,
+                    "code": "invalid_call",
+                    "error": str(decision.get("comment") or "invalid tool call"),
+                    "hint": "同一轮工具调用 id 重复或为空；请重新规划并只提交一次。",
+                }
                 continue
             policy = decision.get("policy")
             if policy is not None and policy.effect is PolicyEffect.DENY:
-                await _deny(
-                    call_id,
-                    name,
-                    code=policy.code,
-                    error=policy.reason,
-                    hint="策略拒绝该调用；不要重试，改用允许的方式或说明限制。",
-                )
+                outcomes_by_index[call_index] = {
+                    "kind": "denied",
+                    "call_id": call_id,
+                    "name": name,
+                    "code": policy.code,
+                    "error": policy.reason,
+                    "hint": "策略拒绝该调用；不要重试，改用允许的方式或说明限制。",
+                }
                 continue
             signature = _tool_signature(name, arguments)
-            occurrence = batch_counts.get(signature, 0) + 1
-            batch_counts[signature] = occurrence
-            if (
-                decision.get("repeated")
-                or occurrence > 2
-                or (signature == last_signature and repeat_streak >= 2)
-            ):
+            prior = repeat_streak if signature == last_signature else 0
+            tentative = batch_counts.get(signature, 0) + 1
+            if decision.get("repeated") or prior + tentative > 2:
                 no_progress = True
-                await sink.emit(
-                    "no_progress_detected",
-                    {
-                        "tool_call_id": call_id,
-                        "tool_name": name,
-                        "signature": signature,
-                        "streak": repeat_streak,
-                    },
-                )
-                await _deny(
-                    call_id,
-                    name,
-                    code="repeated_call",
-                    error="相同工具调用已连续执行且结果一致，停止重复。",
-                    hint="不要再次提交相同调用；更换参数、换工具，或说明无法继续。",
-                )
+                outcomes_by_index[call_index] = {
+                    "kind": "denied",
+                    "call_id": call_id,
+                    "name": name,
+                    "code": "repeated_call",
+                    "error": "相同工具调用已连续执行且结果一致，停止重复。",
+                    "hint": "不要再次提交相同调用；更换参数、换工具，或说明无法继续。",
+                    "no_progress": True,
+                    "signature": signature,
+                    "streak": repeat_streak,
+                }
                 continue
             if not decision.get("approved"):
-                await _deny(
-                    call_id,
-                    name,
-                    code="approval_rejected",
-                    error=decision.get("comment") or "rejected by user",
-                    hint="用户拒绝了本次工具调用；不要重试，先向用户确认下一步。",
-                    status="rejected",
-                    content_status="approval_rejected",
-                )
+                outcomes_by_index[call_index] = {
+                    "kind": "denied",
+                    "call_id": call_id,
+                    "name": name,
+                    "code": "approval_rejected",
+                    "error": decision.get("comment") or "rejected by user",
+                    "hint": "用户拒绝了本次工具调用；不要重试，先向用户确认下一步。",
+                    "status": "rejected",
+                    "content_status": "approval_rejected",
+                }
                 continue
             if descriptor is None or not descriptor.enabled or name not in bound_tools:
                 reason = (
@@ -547,23 +501,27 @@ def build_agent_graph(
                     if name not in bound_tools
                     else "unknown or disabled tool"
                 )
-                await _deny(
-                    call_id,
-                    name,
-                    code="tool_unavailable",
-                    error=f"{reason}: {name}",
-                    hint="该工具未绑定到当前 Agent 或已停用；改用其他工具或说明能力边界。",
-                )
-                continue
-            executable.append(
-                {
+                outcomes_by_index[call_index] = {
+                    "kind": "denied",
                     "call_id": call_id,
                     "name": name,
-                    "arguments": arguments,
-                    "descriptor": descriptor,
-                    "signature": signature,
+                    "code": "tool_unavailable",
+                    "error": f"{reason}: {name}",
+                    "hint": "该工具未绑定到当前 Agent 或已停用；改用其他工具或说明能力边界。",
                 }
-            )
+                continue
+            # Only calls that will actually execute consume the repeat budget.
+            batch_counts[signature] = tentative
+            spec = {
+                "call_index": call_index,
+                "call_id": call_id,
+                "name": name,
+                "arguments": arguments,
+                "descriptor": descriptor,
+                "signature": signature,
+            }
+            outcomes_by_index[call_index] = {"kind": "execute", "spec": spec}
+            executable.append(spec)
 
         async def _invoke(spec: dict[str, Any]) -> tuple[Any, ...]:
             started = time.perf_counter()
@@ -613,13 +571,101 @@ def build_agent_graph(
                 },
             )
 
-        outcomes = (
-            await asyncio.gather(*(_invoke(spec) for spec in executable))
+        semaphore = asyncio.Semaphore(max(1, int(settings.tool_max_parallel)))
+
+        async def _invoke_limited(spec: dict[str, Any]) -> tuple[Any, ...]:
+            async with semaphore:
+                return await _invoke(spec)
+
+        raw_outcomes: list[Any] = (
+            await asyncio.gather(
+                *(_invoke_limited(spec) for spec in executable),
+                return_exceptions=True,
+            )
             if executable
             else []
         )
+        results_by_index: dict[int, tuple[Any, ...]] = {}
+        for spec, outcome in zip(executable, raw_outcomes, strict=False):
+            if isinstance(outcome, asyncio.CancelledError):
+                results_by_index[spec["call_index"]] = (
+                    spec,
+                    "cancelled",
+                    False,
+                    None,
+                    "tool call cancelled",
+                    0,
+                )
+            elif isinstance(outcome, BaseException):
+                results_by_index[spec["call_index"]] = (
+                    spec,
+                    "failed",
+                    False,
+                    None,
+                    f"tool raised {type(outcome).__name__}: {outcome}",
+                    0,
+                )
+            else:
+                results_by_index[spec["call_index"]] = outcome
 
-        for spec, status, ok, output, result_error, duration_ms in outcomes:
+        async def _emit_denial(outcome: dict[str, Any]) -> None:
+            if outcome.get("no_progress"):
+                await sink.emit(
+                    "no_progress_detected",
+                    {
+                        "tool_call_id": outcome["call_id"],
+                        "tool_name": outcome["name"],
+                        "signature": outcome.get("signature"),
+                        "streak": outcome.get("streak", repeat_streak),
+                    },
+                )
+            content = json.dumps(
+                tool_error_content(
+                    outcome.get("content_status", "failed"),
+                    error=outcome["error"],
+                    tool=outcome["name"],
+                    code=outcome["code"],
+                    hint=outcome["hint"],
+                    retryable=False,
+                ),
+                ensure_ascii=False,
+            )
+            tool_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": outcome["call_id"],
+                    "name": outcome["name"],
+                    "content": content,
+                }
+            )
+            await sink.emit(
+                "tool_call_completed",
+                {
+                    "tool_call_id": outcome["call_id"],
+                    "tool_name": outcome["name"],
+                    "status": outcome.get("status", "denied"),
+                    "ok": False,
+                    "error": outcome["error"],
+                    "error_code": outcome["code"],
+                },
+            )
+
+        for call_index in range(len(pending)):
+            outcome = outcomes_by_index.get(call_index)
+            if outcome is None:
+                continue
+            if outcome["kind"] == "denied":
+                await _emit_denial(outcome)
+                continue
+            spec = outcome["spec"]
+            (
+                _spec,
+                status,
+                ok,
+                output,
+                result_error,
+                duration_ms,
+            ) = results_by_index[call_index]
             call_id = spec["call_id"]
             name = spec["name"]
             signature = spec["signature"]

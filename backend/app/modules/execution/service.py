@@ -1232,4 +1232,19 @@ class ExecutionService:
         raise ExecutionError(f"execution {execution_id} did not finish within {timeout}s")
 
 
-__all__ = ["ExecutionService"]
+async def shutdown_executions() -> None:
+    """Cancel in-flight executions and wait for their cleanup before shutdown.
+
+    Without this, closing the checkpointer under a running worker can leave a
+    database transaction open; the next startup then stalls on the write lock.
+    """
+
+    tasks = [task for task in _TASKS.values() if not task.done()]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _TASKS.clear()
+
+
+__all__ = ["ExecutionService", "shutdown_executions"]

@@ -19,7 +19,8 @@ from app.core.contracts import (
     RetrievalChunk,
     SkillContext,
 )
-from app.core.plan import PLAN_SECTION_TITLE
+
+PLAN_REMINDER_FLAG = "_plan_reminder"
 
 MAX_TOOL_RESULT_CHARS = 20_000
 
@@ -475,8 +476,7 @@ def sync_plan_message(
     indexes = [
         index
         for index, message in enumerate(messages)
-        if message.get("role") == "system"
-        and str(message.get("content") or "").startswith(PLAN_SECTION_TITLE)
+        if message.get(PLAN_REMINDER_FLAG)
     ]
     if not plan_text:
         if not indexes:
@@ -489,7 +489,9 @@ def sync_plan_message(
         updated[first]["content"] = plan_text
         drop = set(rest)
         return [message for index, message in enumerate(updated) if index not in drop]
-    return list(messages) + [{"role": "system", "content": plan_text}]
+    return list(messages) + [
+        {"role": "system", "content": plan_text, PLAN_REMINDER_FLAG: True}
+    ]
 
 
 def completion_feedback(issues: Sequence[dict[str, Any]]) -> str:
