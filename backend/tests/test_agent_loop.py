@@ -528,7 +528,9 @@ async def test_resume_with_extra_tokens_continues(checkpointer) -> None:  # noqa
     assert second.output_text == "finished after top-up"
 
 
-async def test_duplicate_call_ids_cannot_overwrite_a_rejection(checkpointer) -> None:  # noqa: F811
+async def test_duplicate_call_ids_are_normalized_before_recording(
+    checkpointer,  # noqa: F811 - pytest fixture
+) -> None:
     sink = FakeSink()
     tools = FakeTools(
         [make_tool("wire", "high", requires_approval=True), make_tool("echo", "low")]
@@ -570,16 +572,59 @@ async def test_duplicate_call_ids_cannot_overwrite_a_rejection(checkpointer) -> 
     )
 
     assert resumed.status == "completed"
-    assert tools.invocations == []
-    completed = [
-        event["payload"]
+    assert [call.tool_name for call in tools.invocations] == ["echo"]
+    recorded = model.calls[1]["messages"]
+    assistant = next(
+        message for message in recorded if message.role == "assistant" and message.tool_calls
+    )
+    ids = [call.id for call in assistant.tool_calls]
+    assert len(ids) == 2 and len(set(ids)) == 2
+    completed = {
+        event["payload"].get("error_code")
         for event in sink.events
         if event["type"] == "tool_call_completed"
-    ]
-    assert {item.get("error_code") for item in completed} == {
-        "approval_rejected",
-        "invalid_call",
     }
+    assert "approval_rejected" in completed
+
+
+class IncrementingTools(FakeTools):
+    def __init__(self, descriptors: Any) -> None:
+        super().__init__(descriptors)
+        self.counter = 0
+
+    async def execute(self, invocation: ToolInvocation, user: UserContext) -> Any:
+        self.counter += 1
+        self.invocations.append(invocation)
+        from app.core.contracts import ToolExecutionResult
+
+        return ToolExecutionResult(
+            ok=True, status="success", output={"count": self.counter}, duration_ms=1
+        )
+
+
+async def test_repeat_gate_is_signature_based_not_digest_based(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    tools = IncrementingTools([make_tool("echo", "low")])
+    model = FakeModel([{"tool_calls": [{"name": "echo", "arguments": {"n": 1}}]}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-signature-gate",
+        snapshot=make_snapshot(tool_names=["echo"], max_iterations=8),
+        user=USER,
+        user_text="go",
+    )
+
+    # Results differ every time, but the signature is identical: only two runs.
+    assert tools.counter == 2
+    assert result.status == "failed"
+    assert result.output_payload["stop_reason"] == "no_progress"
+    assert "no_progress_detected" in sink.types()
 
 
 async def test_no_progress_applies_inside_one_batch(checkpointer) -> None:  # noqa: F811

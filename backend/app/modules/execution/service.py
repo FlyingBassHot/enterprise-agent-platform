@@ -58,6 +58,7 @@ from app.modules.runtime.service import RuntimeResult, RuntimeService
 logger = get_logger(__name__)
 
 _TASKS: dict[str, asyncio.Task[Any]] = {}
+_SHUTTING_DOWN = False
 _EXECUTION_LOCKS: dict[str, asyncio.Lock] = {}
 
 
@@ -778,6 +779,12 @@ class ExecutionService:
     ) -> None:
         if not get_settings().worker_inline:
             return
+        if _SHUTTING_DOWN:
+            logger.warning(
+                "execution scheduling rejected during shutdown",
+                extra={"execution_id": execution_id},
+            )
+            return
         running = _TASKS.get(execution_id)
         if running is not None and not running.done():
             return
@@ -1232,19 +1239,35 @@ class ExecutionService:
         raise ExecutionError(f"execution {execution_id} did not finish within {timeout}s")
 
 
-async def shutdown_executions() -> None:
+def start_executions() -> None:
+    """Re-open scheduling on process startup (also used by tests)."""
+
+    global _SHUTTING_DOWN
+    _SHUTTING_DOWN = False
+
+
+async def shutdown_executions(timeout: float = 5.0) -> None:
     """Cancel in-flight executions and wait for their cleanup before shutdown.
 
     Without this, closing the checkpointer under a running worker can leave a
     database transaction open; the next startup then stalls on the write lock.
+    The wait is bounded: a handler that swallows cancellation must not block
+    process exit forever.
     """
 
+    global _SHUTTING_DOWN
+    _SHUTTING_DOWN = True
     tasks = [task for task in _TASKS.values() if not task.done()]
     for task in tasks:
         task.cancel()
     if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
+        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        for task in pending:
+            logger.error(
+                "execution task ignored cancellation during shutdown",
+                extra={"task": task.get_name()},
+            )
     _TASKS.clear()
 
 
-__all__ = ["ExecutionService", "shutdown_executions"]
+__all__ = ["ExecutionService", "shutdown_executions", "start_executions"]

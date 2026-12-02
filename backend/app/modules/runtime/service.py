@@ -234,9 +234,7 @@ class RuntimeService:
             "verification_issues": [],
             "verification_attempts": 0,
             "environment": environment.model_dump() if environment else None,
-            "last_tool_signature": None,
-            "last_tool_digest": None,
-            "repeat_streak": 0,
+            "tool_call_counts": {},
             "token_budget": snapshot.token_budget,
             "usage": {},
             "knowledge_citations": [

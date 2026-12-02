@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import time
+import weakref
 from typing import TYPE_CHECKING, Any
 
 from langgraph.graph import END, START, StateGraph
@@ -45,6 +46,26 @@ from app.modules.runtime.context import (
 
 if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
+
+
+_TOOL_SEMAPHORES: weakref.WeakKeyDictionary[Any, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _tool_semaphore(limit: int) -> asyncio.Semaphore:
+    """One semaphore per event loop, shared by every execution on it.
+
+    A per-batch semaphore would multiply the DB pool demand by the number of
+    concurrent executions, so the ceiling must be process/loop wide.
+    """
+
+    loop = asyncio.get_running_loop()
+    semaphore = _TOOL_SEMAPHORES.get(loop)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(max(1, limit))
+        _TOOL_SEMAPHORES[loop] = semaphore
+    return semaphore
 
 
 def _tool_signature(name: str, arguments: Any) -> str:
@@ -245,6 +266,20 @@ def build_agent_graph(
         )
 
         text = "".join(text_parts)
+        if tool_calls:
+            # Provider ids are untrusted and must be unique/pairable in the
+            # transcript; rewrite duplicates or empties before recording them.
+            used_ids: set[str] = set()
+            normalized_calls: list[ToolCall] = []
+            for index, call in enumerate(tool_calls):
+                call_id = call.id
+                if not call_id or call_id in used_ids:
+                    call_id = f"call_{steps}_{index}"
+                    while call_id in used_ids:
+                        call_id = f"{call_id}_"
+                used_ids.add(call_id)
+                normalized_calls.append(call.model_copy(update={"id": call_id}))
+            tool_calls = normalized_calls
         assistant_message: dict[str, Any] = {"role": "assistant", "content": text}
         if tool_calls:
             assistant_message["tool_calls"] = [call.model_dump() for call in tool_calls]
@@ -319,9 +354,8 @@ def build_agent_graph(
         descriptor_map: dict[str, Any] = {}
         plan = list(state.get("plan") or [])
         plan_changed = False
-        last_signature = state.get("last_tool_signature")
-        last_digest = state.get("last_tool_digest")
-        repeat_streak = int(state.get("repeat_streak") or 0)
+        tool_counts = dict(state.get("tool_call_counts") or {})
+        pending_counts: dict[str, int] = {}
         no_progress = False
         if pending:
             pending_names = {str(call.get("name")) for call in pending}
@@ -374,7 +408,12 @@ def build_agent_graph(
                 }
                 continue
             signature = _tool_signature(name, call.get("arguments") or {})
-            if signature == last_signature and repeat_streak >= 2:
+            allowed_so_far = (
+                tool_counts.get(signature, 0) + pending_counts.get(signature, 0) + 1
+            )
+            if allowed_so_far > 2:
+                # Mirror the execution gate before prompting: never ask a human
+                # to approve a call the loop is going to refuse.
                 decisions[call_index] = {
                     "approved": False,
                     "comment": "identical tool call repeated without new information",
@@ -382,6 +421,7 @@ def build_agent_graph(
                 }
                 continue
             if policy.effect is not PolicyEffect.REQUIRE_APPROVAL:
+                pending_counts[signature] = pending_counts.get(signature, 0) + 1
                 decisions[call_index] = {"approved": True, "comment": "", "policy": policy}
                 continue
             raw_arguments = dict(call.get("arguments") or {})
@@ -405,7 +445,7 @@ def build_agent_graph(
                         "arguments": safe_arguments,
                         "risk_level": descriptor.risk_level,
                         "approval_key": approval_key,
-                        "policy": policy.model_dump(),
+                        "policy": policy.model_dump(mode="json"),
                     },
                 )
             raw_decision = interrupt(
@@ -416,10 +456,12 @@ def build_agent_graph(
                     "arguments": safe_arguments,
                     "risk_level": descriptor.risk_level,
                     "approval_key": approval_key,
-                    "policy": policy.model_dump(),
+                    "policy": policy.model_dump(mode="json"),
                 }
             )
             decision = _normalize_decision(raw_decision)
+            if decision.get("approved"):
+                pending_counts[signature] = pending_counts.get(signature, 0) + 1
             decisions[call_index] = decision
             await sink.emit(
                 "approval_resolved",
@@ -467,9 +509,10 @@ def build_agent_graph(
                 }
                 continue
             signature = _tool_signature(name, arguments)
-            prior = repeat_streak if signature == last_signature else 0
-            tentative = batch_counts.get(signature, 0) + 1
-            if decision.get("repeated") or prior + tentative > 2:
+            executed_times = tool_counts.get(signature, 0) + batch_counts.get(
+                signature, 0
+            )
+            if decision.get("repeated") or executed_times >= 2:
                 no_progress = True
                 outcomes_by_index[call_index] = {
                     "kind": "denied",
@@ -480,7 +523,7 @@ def build_agent_graph(
                     "hint": "不要再次提交相同调用；更换参数、换工具，或说明无法继续。",
                     "no_progress": True,
                     "signature": signature,
-                    "streak": repeat_streak,
+                    "streak": executed_times,
                 }
                 continue
             if not decision.get("approved"):
@@ -511,7 +554,7 @@ def build_agent_graph(
                 }
                 continue
             # Only calls that will actually execute consume the repeat budget.
-            batch_counts[signature] = tentative
+            batch_counts[signature] = batch_counts.get(signature, 0) + 1
             spec = {
                 "call_index": call_index,
                 "call_id": call_id,
@@ -571,7 +614,7 @@ def build_agent_graph(
                 },
             )
 
-        semaphore = asyncio.Semaphore(max(1, int(settings.tool_max_parallel)))
+        semaphore = _tool_semaphore(int(settings.tool_max_parallel))
 
         async def _invoke_limited(spec: dict[str, Any]) -> tuple[Any, ...]:
             async with semaphore:
@@ -616,7 +659,7 @@ def build_agent_graph(
                         "tool_call_id": outcome["call_id"],
                         "tool_name": outcome["name"],
                         "signature": outcome.get("signature"),
-                        "streak": outcome.get("streak", repeat_streak),
+                        "streak": outcome.get("streak", 0),
                     },
                 )
             content = json.dumps(
@@ -680,12 +723,7 @@ def build_agent_graph(
                 content_obj = tool_error_content(
                     status, error=result_error, output=output, tool=name
                 )
-            digest = _result_digest(content_obj)
-            if signature == last_signature and digest == last_digest:
-                repeat_streak += 1
-            else:
-                repeat_streak = 1
-            last_signature, last_digest = signature, digest
+            tool_counts[signature] = tool_counts.get(signature, 0) + 1
             tool_messages.append(
                 {
                     "role": "tool",
@@ -722,9 +760,7 @@ def build_agent_graph(
             "messages": messages + tool_messages,
             "pending_tool_calls": [],
             "error": None,
-            "last_tool_signature": last_signature,
-            "last_tool_digest": last_digest,
-            "repeat_streak": repeat_streak,
+            "tool_call_counts": tool_counts,
         }
         if plan_changed:
             update["plan"] = plan

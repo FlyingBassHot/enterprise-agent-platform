@@ -187,11 +187,11 @@ Environment 回答"这次运行在什么环境里工作"，Tool 回答"能做什
 
 **不变量 I11**：Agent 配置只能增加审批要求，不能降低平台风险下限。
 **不变量 I12**：策略拒绝不执行工具、不产生副作用，并以结构化 `error_code` 回给模型。
-**不变量 I16**：同一轮内的 `tool_call_id` 必须唯一；重复 id 一律以 `invalid_call` 拒绝，不得覆盖已有裁决。
+**不变量 I16**：写入 transcript 的 `tool_call_id` 必须唯一（空/重复在摄取时改写）；裁决按调用索引存储，任何 id 都不能覆盖其它调用的裁决。
 **不变量 I13**：同一工具 + 同参数（签名）只允许执行两次；第三次不执行，以 `no_progress` 收尾。门禁在执行前按签名计数，因此比"结果也相同"更严格；被拒绝/策略拒绝的调用不消耗该预算。同一批与跨轮均生效。
 **不变量 I14**：同一 `(execution_id, tool_call_id)` 只产生一条执行记录；重放返回记录的结果（成功或失败），不重复副作用；主动重试必须使用新的 call id。
 **不变量 I15**：达到 token 上限后不再发起模型调用；Agent 配置只能收紧平台上限，不能放宽。
-**不变量 I17**：同一批 tool_call 并发执行（受 `tool_max_parallel` 限流）；tool 消息、`tool_call_completed`、计划更新严格按调用顺序处理；审批在任何执行之前逐条解析；任一子调用异常不会遗弃仍在运行的兄弟调用。
+**不变量 I17**：同一批 tool_call 并发执行（`tool_max_parallel` 为进程/事件循环级共享上限，而非每批）；tool 消息、`tool_call_completed`、计划更新严格按调用顺序处理；审批在任何执行之前逐条解析；任一子调用异常不会遗弃仍在运行的兄弟调用。
 **不变量 I18**：计划提醒在转录中唯一，且位置固定；计划不变时投影前缀逐字节稳定。
 
 ## 8. 观察与错误契约
@@ -215,7 +215,7 @@ Environment 回答"这次运行在什么环境里工作"，Tool 回答"能做什
 `tool_not_bound` `invalid_call` `approval_rejected` `tool_cancelled` `tool_failed`
 （映射见 `runtime/context.py: ERROR_GUIDANCE`）。
 
-已知残余：一轮内出现重复 `tool_call_id` 时，我们以 `invalid_call` fail-closed，但会向 provider 回两条共享同一 id 的 tool 消息，OpenAI 兼容端点可能拒绝下一轮。该输入本身违反协议；拒绝执行优先于兼容性。
+`tool_call_id` 由 provider 提供，不可信：空 id 或同轮重复 id 会在写入 assistant 消息前被改写为唯一 id（`call_{step}_{index}`），保证 transcript 可配对；阶段一的 `invalid_call` 校验保留为防御，正常情况下不再触发。
 
 **不变量 I4**：每个 `tool_call` 必有配对的 tool 消息，包括被拒绝、未绑定、超时、异常分支。
 
@@ -322,7 +322,7 @@ Verifier 通过 `VerifierGateway` 注入，runtime 不 import 领域模块；实
 进程关闭时：取消所有在途执行任务 → 等待其清理（终态落库、事件写完）→ 关闭 checkpointer。
 顺序不可交换：先关 checkpointer 会让仍在写事务的 worker 留下锁，下一次启动的 `sync_native` 会阻塞。
 
-**不变量 I19**：关闭完成后不存在仍在运行的执行任务；在途执行以 `cancelled` 落库。
+**不变量 I19**：关闭完成后不存在仍在运行的执行任务；在途执行以 `cancelled` 落库。等待有上限（默认 5s），吞掉取消的 handler 会被记录为错误而不是阻塞退出；关闭开始后新的调度请求被拒绝。
 
 ## 13. 故障分支矩阵（Benchmark，已由 `tests/test_fault_scenarios.py` 覆盖）
 
@@ -364,3 +364,4 @@ Verifier 通过 `VerifierGateway` 注入，runtime 不 import 领域模块；实
 | 2026-12-02 | 并行工具执行（按调用顺序处理结果、并发上限）；计划提醒改为转录内原地更新，稳定 prompt cache 前缀 |
 | 2026-12-02 | 并发审查修复：拒绝结果按调用顺序回填、签名门禁计入入口 streak、拒绝不消耗重复预算、gather 等待全部兄弟调用、计划提醒使用显式标记 |
 | 2026-12-02 | 关闭顺序修复：先取消并等待在途执行再关闭 checkpointer，消除下一次启动的写锁阻塞（不变量 I19） |
+| 2026-12-02 | 二次并发审查修复：tool_call_id 摄取时去重、签名计数门禁、审批前镜像重复检查、策略枚举 JSON 化、关闭等待有上限、并发信号量全局共享 |

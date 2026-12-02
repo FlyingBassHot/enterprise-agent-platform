@@ -437,3 +437,31 @@ async def test_token_budget_is_resumable(
 
     finished = await _wait_for_status(client, admin, execution["id"], {"completed"})
     assert finished["output_text"] == "partial answer"
+
+
+async def test_shutdown_is_bounded_for_stubborn_tasks(client: AsyncClient) -> None:
+    from app.modules.execution.service import (
+        _TASKS,
+        shutdown_executions,
+        start_executions,
+    )
+
+    async def stubborn() -> None:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.3)
+
+    task = asyncio.create_task(stubborn())
+    _TASKS["stubborn-test"] = task
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await shutdown_executions(timeout=0.1)
+    elapsed = loop.time() - started
+
+    assert elapsed < 1.0
+    start_executions()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    _TASKS.pop("stubborn-test", None)

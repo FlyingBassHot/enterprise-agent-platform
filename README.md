@@ -150,7 +150,7 @@ APP_HTTP_TOOL_MAX_RESPONSE_KB=256   # 单次响应截断上限，默认 256 KB
 单次执行是一个 ReAct 循环：模型决策 → 工具执行（含审批）→ 观察结果 → 再决策，直到模型不再调用工具。
 
 - **工具固定**：工具描述符在 `run` 入口解析一次并写入执行状态，之后每轮复用，保证模型看到的工具前缀稳定（利于 provider prompt cache），也避免每轮一次数据库查询。
-- **并行工具**：同一轮多个 tool_call 并发执行（每个调用独立 DB session，默认并发上限 `APP_TOOL_MAX_PARALLEL=8`），结果与事件严格按调用顺序处理；审批在并发前逐条解析。
+- **并行工具**：同一轮多个 tool_call 并发执行（每个调用独立 DB session；`APP_TOOL_MAX_PARALLEL` 默认 8，是进程/事件循环级共享上限），结果与事件严格按调用顺序处理；审批在并发前逐条解析，系统不会要求审批一个已注定被重复门禁拒绝的调用。
 - **计划状态**：计划提醒以 system 消息保存在执行转录中并**原地更新**，计划不变时前缀字节稳定，便于 provider prompt cache 命中；`platform_update_plan` 的返回值写入执行状态的 `plan` 字段，**同时持久化到 Task 的 `task_steps`**（`agent_tasks` / `task_steps`），并在每轮模型调用前重新注入为一条独立的系统消息；它不写入会话历史，因此不会被上下文裁剪丢掉，也不会污染多轮对话。同一任务可以用 `POST /executions` 携带 `task_id` 开新执行继续做，计划不会被重置。
 - **预算与降级**：`execution.max_iterations` 用尽时，如果已经有模型文本，执行进入 `incomplete`（未完成）而非 `failed`，保留部分答案并发出 `execution_incomplete` 事件；此时可以 `POST /executions/{id}/resume` 带 `extra_iterations` 追加预算继续同一个 checkpoint。没有任何文本才判定失败。
 - **上限**：追加后的预算上限为 200 次模型调用；整个执行另受 `execution.timeout_seconds` 约束。
@@ -265,7 +265,7 @@ npx vue-tsc --noEmit -p tsconfig.app.json
 npm run build
 ```
 
-当前结果：**263 个后端测试通过**，前端类型检查与生产构建通过。测试不依赖真实模型、PostgreSQL、Redis 或 MinIO。
+当前结果：**265 个后端测试通过**，前端类型检查与生产构建通过。测试不依赖真实模型、PostgreSQL、Redis 或 MinIO。
 
 ---
 
