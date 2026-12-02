@@ -19,7 +19,6 @@ from langgraph.types import interrupt
 from app.core.config import get_settings
 from app.core.contracts import (
     AgentSnapshot,
-    ChatMessage,
     ModelGateway,
     SkillContext,
     ToolCall,
@@ -38,6 +37,7 @@ from app.modules.runtime.context import (
     compact_messages,
     completion_feedback,
     mask_arguments,
+    sync_plan_message,
     to_chat_messages,
     tool_error_content,
     truncate_tool_output,
@@ -139,6 +139,11 @@ def build_agent_graph(
                 "stop_reason": "max_iterations",
             }
 
+        plan = list(state.get("plan") or [])
+        # Keep the plan reminder in place inside the transcript: only its
+        # content changes when the plan changes, so the prefix stays cacheable.
+        messages = sync_plan_message(messages, render_plan_section(plan))
+
         compacted, saved = compact_messages(
             messages,
             budget_chars=int(settings.context_char_budget),
@@ -154,14 +159,6 @@ def build_agent_graph(
                 },
             )
         chat_messages = to_chat_messages(compacted)
-        plan = list(state.get("plan") or [])
-        if plan:
-            # Re-inject the plan on every turn: it is state, not history, so it
-            # cannot drift or be dropped by context trimming.
-            index = 1 if chat_messages and chat_messages[0].role == "system" else 0
-            chat_messages.insert(
-                index, ChatMessage(role="system", content=render_plan_section(plan))
-            )
 
         stored = state.get("tool_descriptors")
         if stored is None:
@@ -435,8 +432,53 @@ def build_agent_graph(
                 },
             )
 
-        # Phase 2: execute the calls.
+        # Phase 2: pre-checks in call order, then execute approved calls
+        # concurrently. Result processing stays in call order for determinism.
         tool_messages: list[dict[str, Any]] = []
+        executable: list[dict[str, Any]] = []
+        batch_counts: dict[str, int] = {}
+
+        async def _deny(
+            call_id: str,
+            name: str,
+            *,
+            code: str,
+            error: str,
+            hint: str,
+            status: str = "denied",
+            content_status: str = "failed",
+        ) -> None:
+            content = json.dumps(
+                tool_error_content(
+                    content_status,
+                    error=error,
+                    tool=name,
+                    code=code,
+                    hint=hint,
+                    retryable=False,
+                ),
+                ensure_ascii=False,
+            )
+            tool_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": name,
+                    "content": content,
+                }
+            )
+            await sink.emit(
+                "tool_call_completed",
+                {
+                    "tool_call_id": call_id,
+                    "tool_name": name,
+                    "status": status,
+                    "ok": False,
+                    "error": error,
+                    "error_code": code,
+                },
+            )
+
         for call_index, call in enumerate(pending):
             call_id = str(call.get("id") or "")
             name = str(call.get("name") or "")
@@ -444,214 +486,143 @@ def build_agent_graph(
             descriptor = descriptor_map.get(name)
             decision = decisions.get(call_index) or {"approved": False, "comment": ""}
             if decision.get("invalid"):
-                content = json.dumps(
-                    tool_error_content(
-                        "failed",
-                        error=str(decision.get("comment") or "invalid tool call"),
-                        tool=name,
-                        code="invalid_call",
-                        hint="同一轮工具调用 id 重复；请重新规划并只提交一次。",
-                        retryable=False,
-                    ),
-                    ensure_ascii=False,
-                )
-                tool_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": name,
-                        "content": content,
-                    }
-                )
-                await sink.emit(
-                    "tool_call_completed",
-                    {
-                        "tool_call_id": call_id,
-                        "tool_name": name,
-                        "status": "denied",
-                        "ok": False,
-                        "error": "invalid_call",
-                        "error_code": "invalid_call",
-                    },
+                await _deny(
+                    call_id,
+                    name,
+                    code="invalid_call",
+                    error=str(decision.get("comment") or "invalid tool call"),
+                    hint="同一轮工具调用 id 重复或为空；请重新规划并只提交一次。",
                 )
                 continue
             policy = decision.get("policy")
-
             if policy is not None and policy.effect is PolicyEffect.DENY:
-                content = json.dumps(
-                    tool_error_content(
-                        "failed",
-                        error=policy.reason,
-                        tool=name,
-                        code=policy.code,
-                        hint="策略拒绝该调用；不要重试，改用允许的方式或说明限制。",
-                        retryable=False,
-                    ),
-                    ensure_ascii=False,
-                )
-                tool_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": name,
-                        "content": content,
-                    }
-                )
-                await sink.emit(
-                    "tool_call_completed",
-                    {
-                        "tool_call_id": call_id,
-                        "tool_name": name,
-                        "status": "denied",
-                        "ok": False,
-                        "error": policy.reason,
-                        "error_code": policy.code,
-                    },
+                await _deny(
+                    call_id,
+                    name,
+                    code=policy.code,
+                    error=policy.reason,
+                    hint="策略拒绝该调用；不要重试，改用允许的方式或说明限制。",
                 )
                 continue
-
             signature = _tool_signature(name, arguments)
-            if decision.get("repeated") or (
-                signature == last_signature and repeat_streak >= 2
+            occurrence = batch_counts.get(signature, 0) + 1
+            batch_counts[signature] = occurrence
+            if (
+                decision.get("repeated")
+                or occurrence > 2
+                or (signature == last_signature and repeat_streak >= 2)
             ):
                 no_progress = True
-                content = json.dumps(
-                    tool_error_content(
-                        "failed",
-                        error="相同工具调用已连续执行且结果一致，停止重复。",
-                        tool=name,
-                        code="repeated_call",
-                        hint="不要再次提交相同调用；更换参数、换工具，或说明无法继续。",
-                        retryable=False,
-                    ),
-                    ensure_ascii=False,
-                )
-                tool_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": name,
-                        "content": content,
-                    }
-                )
                 await sink.emit(
                     "no_progress_detected",
                     {
                         "tool_call_id": call_id,
                         "tool_name": name,
-                        "signature": _tool_signature(name, arguments),
+                        "signature": signature,
                         "streak": repeat_streak,
                     },
                 )
-                await sink.emit(
-                    "tool_call_completed",
-                    {
-                        "tool_call_id": call_id,
-                        "tool_name": name,
-                        "status": "denied",
-                        "ok": False,
-                        "error": "repeated_call",
-                        "error_code": "repeated_call",
-                    },
+                await _deny(
+                    call_id,
+                    name,
+                    code="repeated_call",
+                    error="相同工具调用已连续执行且结果一致，停止重复。",
+                    hint="不要再次提交相同调用；更换参数、换工具，或说明无法继续。",
                 )
                 continue
-
             if not decision.get("approved"):
-                content = json.dumps(
-                    tool_error_content(
-                        "approval_rejected",
-                        error=decision.get("comment") or "rejected by user",
-                        tool=name,
-                    ),
-                    ensure_ascii=False,
-                )
-                tool_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": name,
-                        "content": content,
-                    }
-                )
-                await sink.emit(
-                    "tool_call_completed",
-                    {
-                        "tool_call_id": call_id,
-                        "tool_name": name,
-                        "status": "rejected",
-                        "ok": False,
-                        "error": decision.get("comment") or "rejected by user",
-                        "error_code": "approval_rejected",
-                    },
+                await _deny(
+                    call_id,
+                    name,
+                    code="approval_rejected",
+                    error=decision.get("comment") or "rejected by user",
+                    hint="用户拒绝了本次工具调用；不要重试，先向用户确认下一步。",
+                    status="rejected",
+                    content_status="approval_rejected",
                 )
                 continue
-
             if descriptor is None or not descriptor.enabled or name not in bound_tools:
                 reason = (
                     "tool is not bound to this agent"
                     if name not in bound_tools
                     else "unknown or disabled tool"
                 )
-                content = json.dumps(
-                    tool_error_content(
-                        "tool_unavailable", error=f"{reason}: {name}", tool=name
-                    ),
-                    ensure_ascii=False,
-                )
-                tool_messages.append(
-                    {"role": "tool", "tool_call_id": call_id, "name": name, "content": content}
-                )
-                await sink.emit(
-                    "tool_call_completed",
-                    {
-                        "tool_call_id": call_id,
-                        "tool_name": name,
-                        "status": "failed",
-                        "ok": False,
-                        "error": reason,
-                    },
+                await _deny(
+                    call_id,
+                    name,
+                    code="tool_unavailable",
+                    error=f"{reason}: {name}",
+                    hint="该工具未绑定到当前 Agent 或已停用；改用其他工具或说明能力边界。",
                 )
                 continue
-
-            await sink.emit(
-                "tool_call_started",
+            executable.append(
                 {
-                    "tool_call_id": call_id,
-                    "tool_name": name,
-                    "arguments": mask_arguments(
-                        arguments, getattr(descriptor, "sensitive_fields", ())
-                    ),
-                },
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": arguments,
+                    "descriptor": descriptor,
+                    "signature": signature,
+                }
             )
+
+        async def _invoke(spec: dict[str, Any]) -> tuple[Any, ...]:
             started = time.perf_counter()
-            status = "success"
-            ok = False
-            output: Any = None
-            result_error: str | None = None
             try:
                 result = await tool_gateway.execute(
                     ToolInvocation(
                         execution_id=execution_id,
-                        tool_call_id=call_id,
-                        tool_name=name,
-                        arguments=arguments,
+                        tool_call_id=spec["call_id"],
+                        tool_name=spec["name"],
+                        arguments=spec["arguments"],
                         user_id=user.user_id,
                         agent_id=snapshot.agent_id,
                         approved=True,
                     ),
                     user,
                 )
-                status = result.status
-                ok = result.ok
-                output = result.output
-                result_error = result.error
+                return (
+                    spec,
+                    result.status,
+                    result.ok,
+                    result.output,
+                    result.error,
+                    int((time.perf_counter() - started) * 1000),
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - tool failures become tool messages
-                status = "failed"
-                result_error = str(exc)
-            duration_ms = int((time.perf_counter() - started) * 1000)
+                return (
+                    spec,
+                    "failed",
+                    False,
+                    None,
+                    str(exc),
+                    int((time.perf_counter() - started) * 1000),
+                )
 
+        for spec in executable:
+            await sink.emit(
+                "tool_call_started",
+                {
+                    "tool_call_id": spec["call_id"],
+                    "tool_name": spec["name"],
+                    "arguments": mask_arguments(
+                        spec["arguments"],
+                        getattr(spec["descriptor"], "sensitive_fields", ()),
+                    ),
+                },
+            )
+
+        outcomes = (
+            await asyncio.gather(*(_invoke(spec) for spec in executable))
+            if executable
+            else []
+        )
+
+        for spec, status, ok, output, result_error, duration_ms in outcomes:
+            call_id = spec["call_id"]
+            name = spec["name"]
+            signature = spec["signature"]
             if ok:
                 content_obj = {
                     "status": status,

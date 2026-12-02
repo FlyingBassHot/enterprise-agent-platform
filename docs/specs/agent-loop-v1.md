@@ -74,12 +74,12 @@ START → agent(decide) ──有 tool_calls──→ tools(act) → agent …
 |---|---|---|
 | Observe | 加载历史 + 知识检索 + 计划注入 + 上下文压缩 | `build_initial_messages`、`compact_messages`、`render_plan_section` |
 | Decide | 一次流式模型调用，可能返回文本与多个 tool_calls | `agent_node` |
-| Act | 审批解析 → 顺序执行每个 tool_call → 回填观察 | `tools_node` |
+| Act | 审批逐条解析（interrupt 一次只能挂起一个）→ 其余调用**并发执行** → 按调用顺序回填观察 | `tools_node` + `SessionToolGateway` |
 | Verify | 确定性终检：空答案 / 计划未完成 / 缺少引用 | 已实现（`TaskVerifier`），仅 Level 1–2 |
 
 已知限制（明确记录，避免误以为已具备）：
 
-- 同一轮的多个 tool_call **顺序执行**，无并行。
+- 同一轮的多个 tool_call 并发执行；结果与事件仍按调用顺序处理，保证确定性。审批在并发之前逐条解析。
 - 无循环检测（同工具同参数重复调用不做干预，仅受预算约束）。
 - Level 3（目标级）验证仍由人工承担；Verifier 只做机器可判定项。
 
@@ -191,6 +191,8 @@ Environment 回答"这次运行在什么环境里工作"，Tool 回答"能做什
 **不变量 I13**：同一工具 + 同参数 + 同结果只允许执行两次；第三次不执行，以 `no_progress` 收尾。该判定在**同一批多个 tool_call 内也逐次生效**。
 **不变量 I14**：同一 `(execution_id, tool_call_id)` 只产生一条执行记录；重放返回记录的结果（成功或失败），不重复副作用；主动重试必须使用新的 call id。
 **不变量 I15**：达到 token 上限后不再发起模型调用；Agent 配置只能收紧平台上限，不能放宽。
+**不变量 I17**：同一批 tool_call 并发执行；结果、事件、计划更新按调用顺序处理；审批在任何执行之前逐条解析。
+**不变量 I18**：计划提醒在转录中唯一，且位置固定；计划不变时投影前缀逐字节稳定。
 
 ## 8. 观察与错误契约
 
@@ -229,7 +231,7 @@ Environment 回答"这次运行在什么环境里工作"，Tool 回答"能做什
 
 - 计划**持久化在 Task 上**（`task_steps` 表），不是 execution 的私有状态；同一 Task 的新执行可以直接续跑。
 - 仅 `platform_update_plan` 的返回值能更新计划；runtime 再次 `normalize_plan`（≤20 项，状态枚举固定），经 `TaskGateway` 落库后再注入。
-- 每轮作为**独立 system 消息**重注入，位于原 system 之后；本轮投影，不写入会话历史。
+- 计划提醒作为一条 system 消息保存在**执行转录**中，位置固定、内容原地更新；计划未变时字节前缀不变（利于 prompt cache），计划变化时才从该位置失效。它不写入数据库会话历史。
 - resume 前从 Task 重新加载计划：其它执行可能已推进步骤，沿用 checkpoint 里的旧计划会在下次 `apply_plan` 时删掉新步骤。
 - 步骤字段：稳定 `step_key`、`position`、`title`、`status`、`result`、`verified`。模型删掉的步骤从 Task 移除；`result/verified` 保留给 Verifier 写入。
 - 计划是建议，不是权限：不能绕过审批，不能扩大工具集。
@@ -352,3 +354,4 @@ Verifier 通过 `VerifierGateway` 注入，runtime 不 import 领域模块；实
 | 2026-11-17 | 新增 token 资源兜底（平台上限 + Agent 只能降低）、`budget_exhausted` 事件与 `extra_tokens` 续跑 |
 | 2026-11-17 | 安全加固：重复 `tool_call_id` 拒绝、workflow agent 节点强制工具绑定、审计领域工具纳入 workspace 范围 |
 | 2026-11-17 | 逻辑修复（Loop Review）：失败结果按 call id 重放、批内逐次判定 no-progress、预算停止跳过校验并保留更早文本、resume 刷新 Task 计划 |
+| 2026-12-02 | 并行工具执行（按调用顺序处理结果）；计划提醒改为转录内原地更新，稳定 prompt cache 前缀 |

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Sequence
 from typing import Any
@@ -750,3 +751,101 @@ async def test_budget_fallback_ignores_previous_execution_history(checkpointer) 
     assert result.status == "failed"
     assert result.output_text is None
     assert result.error is not None and "token_budget" in result.error
+
+
+async def test_plan_reminder_is_updated_in_place(checkpointer) -> None:  # noqa: F811
+    plan = [{"id": "1", "title": "步骤一", "status": "in_progress"}]
+    sink = FakeSink()
+    tools = PlanTools([make_tool(PLAN_TOOL_NAME, "low"), make_tool("echo", "low")])
+    model = FakeModel(
+        [
+            {"tool_calls": [{"name": PLAN_TOOL_NAME, "arguments": {"plan": plan}}]},
+            {"tool_calls": [{"name": "echo", "arguments": {"n": 1}}]},
+            {"content": "done"},
+        ]
+    )
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-plan-cache",
+        snapshot=make_snapshot(tool_names=[PLAN_TOOL_NAME, "echo"], max_iterations=6),
+        user=USER,
+        user_text="go",
+    )
+
+    assert result.status == "completed"
+    first_with_plan = model.calls[1]["messages"]
+    second_with_plan = model.calls[2]["messages"]
+    # The plan reminder stays at its original position and unchanged bytes.
+    assert second_with_plan[: len(first_with_plan)] == first_with_plan
+    plan_messages = [
+        message
+        for message in second_with_plan
+        if message.role == "system" and message.content.startswith("## Current Plan")
+    ]
+    assert len(plan_messages) == 1
+    assert "步骤一" in plan_messages[0].content
+
+
+class SlowTools(FakeTools):
+    def __init__(self, descriptors: Any, delay: float = 0.15) -> None:
+        super().__init__(descriptors)
+        self.delay = delay
+        self.active = 0
+        self.max_active = 0
+
+    async def execute(self, invocation: ToolInvocation, user: UserContext) -> Any:
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            await asyncio.sleep(self.delay)
+            return await super().execute(invocation, user)
+        finally:
+            self.active -= 1
+
+
+async def test_parallel_tool_calls_run_concurrently(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    tools = SlowTools([make_tool("echo", "low")])
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {"id": "a", "name": "echo", "arguments": {"n": 1}},
+                    {"id": "b", "name": "echo", "arguments": {"n": 2}},
+                ]
+            },
+            {"content": "done"},
+        ]
+    )
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    result = await runtime.run(
+        execution_id="exec-parallel",
+        snapshot=make_snapshot(tool_names=["echo"], max_iterations=6),
+        user=USER,
+        user_text="go",
+    )
+    elapsed = loop.time() - started
+
+    assert result.status == "completed"
+    assert tools.max_active >= 2
+    assert elapsed < 0.28
+    tool_messages = [
+        message for message in model.calls[1]["messages"] if message.role == "tool"
+    ]
+    assert [message.tool_call_id for message in tool_messages] == ["a", "b"]
+    assert '"n": 1' in tool_messages[0].content
+    assert '"n": 2' in tool_messages[1].content
