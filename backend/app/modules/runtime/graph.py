@@ -46,6 +46,7 @@ from app.modules.runtime.context import (
     tool_error_content,
     truncate_tool_output,
 )
+from app.modules.tool.builtin import BASELINE_TOOL_NAMES
 
 if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
@@ -430,8 +431,9 @@ def build_agent_graph(
                 descriptor = ToolDescriptor.model_validate(raw)
                 if descriptor.name not in pending_names:
                     continue
-                if pinned_versions and pinned_versions.get(descriptor.name) != descriptor.version:
-                    continue
+                if descriptor.name not in BASELINE_TOOL_NAMES:
+                    if pinned_versions and pinned_versions.get(descriptor.name) != descriptor.version:
+                        continue
                 descriptor_map[descriptor.name] = descriptor
 
         # Phase 1: resolve every approval before executing anything, so a

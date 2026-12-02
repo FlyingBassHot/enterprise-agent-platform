@@ -7,14 +7,16 @@ allowlisted service). Handlers are code; the API can never install one.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 
-from app.core.contracts import ToolDescriptor
+from app.core.contracts import AgentSnapshot, ToolDescriptor
 from app.core.plan import PLAN_STATUSES, PLAN_TOOL_NAME
 from app.modules.tool.builtin.artifacts import read_artifact_tool
+from app.modules.tool.builtin.calculator import calculator_tool
 from app.modules.tool.builtin.http import http_request_tool
 from app.modules.tool.builtin.plan import update_plan_tool
+from app.modules.tool.builtin.search import web_search_tool
 from app.modules.tool.builtin.time import current_time_tool
 
 TOOL_NAMES = (
@@ -22,6 +24,18 @@ TOOL_NAMES = (
     PLAN_TOOL_NAME,
     "platform_read_artifact",
     "platform_http_request",
+    "platform_calculator",
+    "platform_web_search",
+)
+
+# L1 baseline: code-owned capabilities every Agent gets unless the platform
+# disables the descriptor. Time is deliberately absent: it is L0 context.
+BASELINE_TOOL_NAMES = (
+    PLAN_TOOL_NAME,
+    "platform_read_artifact",
+    "platform_http_request",
+    "platform_web_search",
+    "platform_calculator",
 )
 
 _CALLABLE = Callable[[dict[str, Any], Any], Awaitable[Any]]
@@ -65,6 +79,36 @@ _HTTP_OUTPUT: dict[str, Any] = {
         "truncated": {"type": "boolean"},
     },
     "required": ["status", "url", "content_type", "location", "text", "truncated"],
+}
+
+_CALCULATOR_OUTPUT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "expression": {"type": "string"},
+        "result": {"type": ["number", "integer"]},
+    },
+    "required": ["expression", "result"],
+}
+
+_SEARCH_OUTPUT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "query": {"type": "string"},
+        "count": {"type": "integer"},
+        "results": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "url": {"type": "string"},
+                    "snippet": {"type": "string"},
+                },
+                "required": ["title", "url", "snippet"],
+            },
+        },
+    },
+    "required": ["query", "count", "results"],
 }
 
 
@@ -240,6 +284,68 @@ def build_descriptors() -> list[ToolDescriptor]:
             requires_approval=False,
             enabled=True,
         ),
+        ToolDescriptor(
+            name="platform_calculator",
+            description=(
+                "执行确定性的算术计算。支持数字、括号以及 + - * / // % ** 运算符；"
+                "不接受变量、函数或代码。需要精确计算时使用本工具。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "expression": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "description": "算术表达式，例如 (1200 * 3) / 7",
+                    }
+                },
+                "required": ["expression"],
+                "additionalProperties": False,
+            },
+            output_schema=_CALCULATOR_OUTPUT,
+            version="1.0.0",
+            source_type="native",
+            risk_level="low",
+            timeout_seconds=5,
+            permission_scope=[],
+            requires_approval=False,
+            enabled=True,
+        ),
+        ToolDescriptor(
+            name="platform_web_search",
+            description=(
+                "通过平台配置的搜索服务检索网页，返回标题、链接和摘要。"
+                "需要最新信息或外部资料时使用；没有搜索结果或服务未配置时如实说明。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "description": "搜索关键词或问题",
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10,
+                        "description": "返回条数，默认由平台配置决定",
+                    },
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+            output_schema=_SEARCH_OUTPUT,
+            version="1.0.0",
+            source_type="native",
+            risk_level="low",
+            timeout_seconds=20,
+            permission_scope=[],
+            requires_approval=False,
+            enabled=True,
+        ),
     ]
 
 
@@ -249,7 +355,22 @@ def tool_handlers() -> dict[str, _CALLABLE]:
         PLAN_TOOL_NAME: update_plan_tool,
         "platform_read_artifact": read_artifact_tool,
         "platform_http_request": http_request_tool,
+        "platform_calculator": calculator_tool,
+        "platform_web_search": web_search_tool,
     }
+
+
+def effective_tool_names(bound: Sequence[str]) -> list[str]:
+    """Baseline first, then Agent-bound tools, without duplicates."""
+
+    return list(dict.fromkeys([*BASELINE_TOOL_NAMES, *bound]))
+
+
+def with_baseline_tools(snapshot: AgentSnapshot) -> AgentSnapshot:
+    names = effective_tool_names(snapshot.tool_names)
+    if names == list(snapshot.tool_names):
+        return snapshot
+    return snapshot.model_copy(update={"tool_names": names})
 
 
 def register_builtin_tools(registry: _ToolRegistry) -> list[ToolDescriptor]:
@@ -275,9 +396,12 @@ def register(registry: Any = None) -> list[ToolDescriptor]:
 
 
 __all__ = [
+    "BASELINE_TOOL_NAMES",
     "TOOL_NAMES",
     "build_descriptors",
+    "effective_tool_names",
     "register",
     "register_builtin_tools",
     "tool_handlers",
+    "with_baseline_tools",
 ]

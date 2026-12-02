@@ -850,6 +850,82 @@ async def test_platform_context_is_injected_but_not_persisted(checkpointer) -> N
     assert all("平台上下文" not in (message.get("content") or "") for message in saved)
 
 
+async def test_baseline_tools_are_exposed_without_agent_binding(checkpointer) -> None:  # noqa: F811
+    from app.modules.tool.builtin import BASELINE_TOOL_NAMES, build_descriptors
+
+    sink = FakeSink()
+    tools = FakeTools([make_tool("echo", "low"), *build_descriptors()])
+    model = FakeModel([{"content": "ok"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-baseline",
+        snapshot=make_snapshot(tool_names=["echo"]),
+        user=USER,
+        user_text="hello",
+    )
+
+    assert result.status == "completed"
+    specs = set(model.calls[0]["tools"])
+    assert set(BASELINE_TOOL_NAMES) <= specs
+    assert "platform_current_time" not in specs
+    assert "echo" in specs
+
+
+async def test_baseline_tool_executes_with_pinned_agent_tools(checkpointer) -> None:  # noqa: F811
+    from app.modules.tool.builtin import build_descriptors
+
+    sink = FakeSink()
+    echo = make_tool("echo", "low")
+    tools = FakeTools([echo, *build_descriptors()])
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "id": "calc-1",
+                        "name": "platform_calculator",
+                        "arguments": {"expression": "2 + 3"},
+                    }
+                ]
+            },
+            {"content": "5"},
+        ]
+    )
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-baseline-call",
+        snapshot=make_snapshot(
+            tool_names=[echo.name],
+            tool_versions={echo.name: echo.version},
+        ),
+        user=USER,
+        user_text="calculate",
+    )
+
+    assert result.status == "completed"
+    assert [invocation.tool_name for invocation in tools.invocations] == [
+        "platform_calculator"
+    ]
+    completed = [
+        event["payload"]
+        for event in sink.events
+        if event["type"] == "tool_call_completed"
+    ]
+    assert completed and completed[0]["status"] == "success"
+
+
 class IncrementingTools(FakeTools):
     def __init__(self, descriptors: Any) -> None:
         super().__init__(descriptors)

@@ -16,10 +16,17 @@ from app.core.exceptions import PermissionDeniedError, ToolError
 from app.core.plan import PLAN_TOOL_NAME
 from app.modules.execution.service import _TASKS
 from app.modules.runtime.checkpoint import close_checkpointer
-from app.modules.tool.builtin import TOOL_NAMES, register_builtin_tools
+from app.modules.tool.builtin import (
+    BASELINE_TOOL_NAMES,
+    TOOL_NAMES,
+    effective_tool_names,
+    register_builtin_tools,
+)
 from app.modules.tool.builtin import http as builtin_http
 from app.modules.tool.builtin.artifacts import read_artifact_tool
+from app.modules.tool.builtin.calculator import calculator_tool
 from app.modules.tool.builtin.plan import update_plan_tool
+from app.modules.tool.builtin.search import web_search_tool
 from app.modules.tool.builtin.time import current_time_tool
 from app.modules.tool.models import Tool
 from app.modules.tool.registry import NativeToolRegistry
@@ -450,3 +457,84 @@ async def test_builtin_time_tool_runs_end_to_end(
     ]
     assert completed, events.json()
     assert completed[0]["payload"]["status"] in {"success", "completed"}
+
+
+def test_baseline_names_exclude_time_and_preserve_order() -> None:
+    assert "platform_current_time" not in BASELINE_TOOL_NAMES
+    assert list(BASELINE_TOOL_NAMES) == [
+        PLAN_TOOL_NAME,
+        "platform_read_artifact",
+        "platform_http_request",
+        "platform_web_search",
+        "platform_calculator",
+    ]
+    assert effective_tool_names(["echo", PLAN_TOOL_NAME]) == [
+        *BASELINE_TOOL_NAMES,
+        "echo",
+    ]
+
+
+async def test_calculator_evaluates_and_rejects_unsafe_input() -> None:
+    output = await calculator_tool({"expression": "(1200 * 3) / 7"}, _ctx())
+    assert output["result"] == pytest.approx(514.2857142857143)
+
+    output = await calculator_tool({"expression": "2 ** 3 ** 2"}, _ctx())
+    assert output["result"] == 512
+
+    for expression in ("1 / 0", "2 ** 101", "100000 ** 100", "__import__('os')", "1 +"):
+        with pytest.raises(ToolError):
+            await calculator_tool({"expression": expression}, _ctx())
+
+
+async def test_web_search_requires_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(get_settings(), "search_url", "", raising=False)
+
+    with pytest.raises(ToolError, match="not configured"):
+        await web_search_tool({"query": "hello"}, _ctx())
+
+
+async def test_web_search_normalizes_provider_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SearchResponse:
+        status_code = 200
+        text = ""
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "results": [
+                    {"title": "A", "url": "https://a.test", "content": "alpha"},
+                    {"title": "B", "url": "https://b.test", "snippet": "beta"},
+                    {"title": "no url"},
+                ]
+            }
+
+    class SearchClient:
+        async def __aenter__(self) -> SearchClient:
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            return False
+
+        async def get(self, *args: Any, **kwargs: Any) -> SearchResponse:
+            return SearchResponse()
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "search_url", "http://search.test/search", raising=False)
+    monkeypatch.setattr(settings, "search_api_key", "", raising=False)
+    monkeypatch.setattr(
+        "app.modules.tool.builtin.search.httpx.AsyncClient",
+        lambda *args, **kwargs: SearchClient(),
+    )
+
+    output = await web_search_tool({"query": "hello", "max_results": 5}, _ctx())
+
+    assert output["count"] == 2
+    assert output["results"][0] == {
+        "title": "A",
+        "url": "https://a.test",
+        "snippet": "alpha",
+    }
+    assert output["results"][1]["snippet"] == "beta"

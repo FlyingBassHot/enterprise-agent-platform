@@ -38,6 +38,7 @@ from app.modules.runtime.context import (
     build_initial_messages,
 )
 from app.modules.runtime.graph import build_agent_graph
+from app.modules.tool.builtin import with_baseline_tools
 
 logger = get_logger(__name__)
 
@@ -148,6 +149,7 @@ class RuntimeService:
         user_text: str = "",
         variables: dict[str, Any] | None = None,
     ) -> RuntimeResult:
+        snapshot = with_baseline_tools(snapshot)
         skills = await self._resolve_skills(snapshot, user)
         chunks: list[RetrievalChunk] = []
         if snapshot.retrieval_enabled and snapshot.knowledge_base_ids and user_text.strip():

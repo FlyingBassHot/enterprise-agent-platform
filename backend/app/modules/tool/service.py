@@ -35,6 +35,7 @@ from app.core.policy import (
     decide_tool_call,
 )
 from app.modules.tool.adapters.http import execute_http_tool
+from app.modules.tool.builtin import BASELINE_TOOL_NAMES
 from app.modules.tool.exceptions import (
     ToolDefinitionError,
     ToolExecutionError,
@@ -858,6 +859,7 @@ class ToolService(ToolGateway):
             permission_scope=list(tool.permission_scope or []),
             requires_approval=tool.requires_approval,
             enabled=tool.enabled,
+            is_baseline=tool.name in BASELINE_TOOL_NAMES,
             config={} if redact_config else (tool.config or {}),
             sensitive_fields=list(tool.sensitive_fields or []),
             created_by=tool.created_by,

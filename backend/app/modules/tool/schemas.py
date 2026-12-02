@@ -237,6 +237,7 @@ class ToolOut(BaseModel):
     permission_scope: list[str] = Field(default_factory=list)
     requires_approval: bool
     enabled: bool
+    is_baseline: bool = False
     config: dict[str, Any] = Field(default_factory=dict)
     sensitive_fields: list[str] = Field(default_factory=list)
     created_by: str | None = None

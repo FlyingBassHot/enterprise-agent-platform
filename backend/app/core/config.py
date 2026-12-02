@@ -43,6 +43,12 @@ class Settings(BaseSettings):
     http_tool_allowed_hosts: Annotated[list[str], NoDecode] = []
     http_tool_max_response_kb: int = 256
 
+    # SearXNG-compatible JSON endpoint for platform_web_search. Empty disables it.
+    search_url: str = ""
+    search_api_key: str = ""
+    search_timeout_seconds: int = 20
+    search_max_results: int = 5
+
     bootstrap_admin_username: str | None = None
     bootstrap_admin_password: str | None = None
     bootstrap_token: str | None = None
