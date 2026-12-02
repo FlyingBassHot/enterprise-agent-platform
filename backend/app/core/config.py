@@ -87,10 +87,16 @@ class Settings(BaseSettings):
 
     # Optional OpenAI-compatible endpoint used by the demo/seed provider.
     llm_base_url: str = "http://127.0.0.1:8000/v1"
+    # Host directories exposed to the server-side workspace picker. In Docker
+    # these correspond to bind mounts; native dev can set APP_WORKSPACE_ROOTS=$HOME.
+    workspace_roots: Annotated[list[str], NoDecode] = []
+
     llm_api_key: str = "not-needed"
     llm_model: str = "local-model"
 
-    @field_validator("cors_origins", "http_tool_allowed_hosts", mode="before")
+    @field_validator(
+        "cors_origins", "http_tool_allowed_hosts", "workspace_roots", mode="before"
+    )
     @classmethod
     def _split_csv(cls, value: object) -> object:
         if isinstance(value, str):

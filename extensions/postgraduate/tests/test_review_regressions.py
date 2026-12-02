@@ -166,7 +166,7 @@ async def test_uninstall_does_not_delete_a_prompt_referenced_by_another_agent(db
     prompts = PromptService(db)
     owned = await prompts.create_prompt(
         PromptCreate(
-            name="postgrad-university-advisor-system",
+            name="postgrad-exam-coach-system",
             description="postgraduate extension owned prompt",
         )
     )
@@ -189,7 +189,7 @@ async def test_uninstall_does_not_delete_a_prompt_referenced_by_another_agent(db
     await manage.uninstall(db, actor)
 
     remaining = {prompt.name for prompt in await prompts.list_prompts()}
-    assert "postgrad-university-advisor-system" in remaining
+    assert "postgrad-exam-coach-system" in remaining
 
 
 def test_past_paper_without_copyright_note_is_rejected(tmp_path):
@@ -246,15 +246,11 @@ def test_past_paper_without_copyright_note_is_rejected(tmp_path):
 def test_manage_read_tools_match_every_advertised_surface(tmp_path):
     """The strict install contract must hold before registration touches a DB."""
 
-    import admission_ml
     import exam_knowledge
-    import university_data
 
     from extensions.postgraduate import manage
 
     servers = {
-        "postgrad-university-data": university_data.mcp,
-        "postgrad-admission-ml": admission_ml.mcp,
         "postgrad-exam-knowledge": exam_knowledge.build_server(
             data_dir=tmp_path / "knowledge", allow_review=False
         ),

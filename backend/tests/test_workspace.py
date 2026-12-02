@@ -4,6 +4,7 @@ import asyncio
 import uuid
 from pathlib import Path
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,14 +28,18 @@ async def wait_for_execution(
     """Let scheduled runs finish so they do not hold SQLite locks into later tests."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
+    status = "unknown"
     while loop.time() < deadline:
         response = await client.get(f"{API}/executions/{execution_id}", headers=headers)
         assert response.status_code == 200, response.text
         detail = response.json()
-        if detail["status"] in TERMINAL:
+        status = detail["status"]
+        if status in TERMINAL:
             return detail
         await asyncio.sleep(0.05)
-    raise AssertionError(f"execution {execution_id} did not finish in {timeout}s")
+    raise AssertionError(
+        f"execution {execution_id} did not finish in {timeout}s (status={status})"
+    )
 
 
 def unique_name(prefix: str) -> str:
@@ -824,3 +829,419 @@ async def test_conversations_and_runs_bind_file_root_workspaces(
         json={"title": "denied", "root_id": ungranted["id"]},
     )
     assert denied.status_code == 404, denied.text
+
+
+async def test_local_directory_picker_and_registration(
+    client: AsyncClient, admin: dict[str, str], tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(get_settings(), "workspace_roots", [str(tmp_path)])
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+
+    listing = await client.get(f"{API}/file-system/directories", headers=admin)
+    assert listing.status_code == 200, listing.text
+    body = listing.json()
+    assert body["roots"] == [str(tmp_path)]
+    assert [entry["name"] for entry in body["entries"]] == ["repo"]
+
+    nested = await client.get(
+        f"{API}/file-system/directories",
+        headers=admin,
+        params={"path": str(repo)},
+    )
+    assert nested.status_code == 200, nested.text
+    assert [entry["name"] for entry in nested.json()["entries"]] == ["src"]
+
+    registered = await client.post(
+        f"{API}/file-roots/register",
+        headers=admin,
+        json={"path": str(repo), "name": "本地仓库"},
+    )
+    assert registered.status_code == 201, registered.text
+    root = registered.json()
+    assert root["name"] == "本地仓库"
+
+    again = await client.post(
+        f"{API}/file-roots/register",
+        headers=admin,
+        json={"path": str(repo)},
+    )
+    assert again.status_code == 201, again.text
+    assert again.json()["id"] == root["id"]
+
+    outside = await client.get(
+        f"{API}/file-system/directories",
+        headers=admin,
+        params={"path": "/etc"},
+    )
+    assert outside.status_code == 404, outside.text
+
+
+async def test_workspace_file_tools_are_root_scoped(tmp_path: Path) -> None:
+    from app.core.contracts import ToolContext, UserContext
+    from app.core.exceptions import ToolError
+    from app.modules.tool.builtin.files import (
+        delete_file_tool,
+        list_files_tool,
+        read_file_tool,
+        replace_in_file_tool,
+        write_file_tool,
+    )
+
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.txt").write_text("hello\nworld", encoding="utf-8")
+    ctx = ToolContext(
+        user=UserContext(user_id="u", username="u", is_superuser=True),
+        tool_name="platform_read_file",
+        workspace_path=str(tmp_path),
+        workspace_writable=True,
+    )
+
+    listed = await list_files_tool({"path": "docs"}, ctx)
+    assert [entry["name"] for entry in listed["entries"]] == ["a.txt"]
+    assert listed["writable"] is True
+
+    read = await read_file_tool({"path": "docs/a.txt"}, ctx)
+    assert "world" in read["content"]
+
+    written = await write_file_tool(
+        {"path": "docs/b.txt", "content": "new file"}, ctx
+    )
+    assert written["created"] is True
+    assert (tmp_path / "docs" / "b.txt").read_text(encoding="utf-8") == "new file"
+
+    replaced = await replace_in_file_tool(
+        {"path": "docs/a.txt", "old": "world", "new": "there"}, ctx
+    )
+    assert replaced["replacements"] == 1
+    assert "there" in (tmp_path / "docs" / "a.txt").read_text(encoding="utf-8")
+
+    deleted = await delete_file_tool({"path": "docs/b.txt"}, ctx)
+    assert deleted["deleted"] is True
+    assert deleted["type"] == "file"
+    assert deleted["size"] == len("new file")
+    assert not (tmp_path / "docs" / "b.txt").exists()
+
+    for bad in ("../escape.txt", "/etc/passwd"):
+        with pytest.raises(ToolError, match="当前工作区|其他工作区|非工作区"):
+            await read_file_tool({"path": bad}, ctx)
+        with pytest.raises(ToolError, match="当前工作区|其他工作区|非工作区"):
+            await write_file_tool({"path": bad, "content": "x"}, ctx)
+        with pytest.raises(ToolError, match="当前工作区|其他工作区|非工作区"):
+            await delete_file_tool({"path": bad}, ctx)
+
+    with pytest.raises(ToolError, match="根目录"):
+        await delete_file_tool({"path": "."}, ctx)
+
+    outside = tmp_path.parent / f"outside-{uuid.uuid4().hex}.txt"
+    outside.write_text("keep", encoding="utf-8")
+    try:
+        inside_link = tmp_path / "docs" / "link.txt"
+        inside_link.symlink_to(tmp_path / "docs" / "a.txt")
+        with pytest.raises(ToolError, match="符号链接"):
+            await delete_file_tool({"path": "docs/link.txt"}, ctx)
+        assert inside_link.is_symlink()
+        assert (tmp_path / "docs" / "a.txt").exists()
+
+        outside_link = tmp_path / "docs" / "outside-link.txt"
+        outside_link.symlink_to(outside)
+        with pytest.raises(ToolError, match="当前工作区|其他工作区|非工作区"):
+            await delete_file_tool({"path": "docs/outside-link.txt"}, ctx)
+        assert outside_link.is_symlink()
+        assert outside.read_text(encoding="utf-8") == "keep"
+
+        (tmp_path / "docs" / "nested").mkdir()
+        (tmp_path / "docs" / "nested" / "c.txt").write_text(
+            "nested", encoding="utf-8"
+        )
+        deleted_dir = await delete_file_tool({"path": "docs"}, ctx)
+        assert deleted_dir["deleted"] is True
+        assert deleted_dir["type"] == "directory"
+        assert deleted_dir["recursive"] is True
+        assert not (tmp_path / "docs").exists()
+        # Recursive delete removes the symlink entry but never its target.
+        assert outside.read_text(encoding="utf-8") == "keep"
+    finally:
+        outside.unlink(missing_ok=True)
+
+    (tmp_path / "readonly.txt").write_text("x", encoding="utf-8")
+    readonly = ctx.model_copy(update={"workspace_writable": False})
+    with pytest.raises(ToolError, match="只读"):
+        await write_file_tool({"path": "readonly.txt", "content": "x"}, readonly)
+    with pytest.raises(ToolError, match="只读"):
+        await delete_file_tool({"path": "readonly.txt"}, readonly)
+
+    no_workspace = ctx.model_copy(update={"workspace_path": None})
+    with pytest.raises(ToolError, match="未绑定工作区"):
+        await delete_file_tool({"path": "readonly.txt"}, no_workspace)
+
+    replace_link = tmp_path / "replace-link.txt"
+    replace_link.symlink_to(tmp_path / "readonly.txt")
+    with pytest.raises(ToolError, match="符号链接"):
+        await replace_in_file_tool(
+            {"path": "replace-link.txt", "old": "x", "new": "y"}, ctx
+        )
+
+
+async def test_tool_service_resolves_conversation_workspace(
+    client: AsyncClient, admin: dict[str, str], db: AsyncSession
+) -> None:
+    from app.core.contracts import UserContext
+    from app.modules.execution.models import AgentExecution
+    from app.modules.tool.service import ToolService
+
+    agent = await published_agent(client, admin)
+    root = await create_root(client, admin)
+    await grant_agent(client, admin, root["id"], agent["id"], "write")
+    conversation = await client.post(
+        f"{WORKSPACES}/agents/{agent['id']}/conversations",
+        headers=admin,
+        json={"title": "workspace", "root_id": root["id"]},
+    )
+    assert conversation.status_code == 201, conversation.text
+    me = await client.get(f"{API}/auth/me", headers=admin)
+    actor = UserContext(
+        user_id=me.json()["id"], username="admin", is_superuser=True
+    )
+    execution = AgentExecution(
+        agent_id=agent["id"],
+        agent_version_id=agent["current_version_id"],
+        agent_version=1,
+        user_id=actor.user_id,
+        conversation_id=conversation.json()["id"],
+        mode="agent",
+        status="failed",
+        input_text="workspace",
+    )
+    db.add(execution)
+    await db.commit()
+
+    path, writable = await ToolService(db)._workspace_context(
+        execution.id, agent["id"], actor
+    )
+    assert path is not None
+    assert Path(path).name == root["id"]
+    assert writable is True
+
+    revoked = await client.delete(
+        f"{API}/file-roots/{root['id']}/permissions/{agent['id']}", headers=admin
+    )
+    assert revoked.status_code == 204, revoked.text
+    path, writable = await ToolService(db)._workspace_context(
+        execution.id, agent["id"], actor
+    )
+    assert path is None
+    assert writable is False
+
+
+async def test_agent_can_modify_files_in_selected_workspace(
+    client: AsyncClient, admin: dict[str, str]
+) -> None:
+    script = [
+        {
+            "tool_calls": [
+                {
+                    "name": "platform_write_file",
+                    "arguments": {"path": "notes/result.txt", "content": "written by agent"},
+                }
+            ]
+        },
+        {"content": "已写入"},
+    ]
+    provider = await client.post(
+        f"{API}/model-providers",
+        headers=admin,
+        json={"name": unique_name("file-provider"), "provider_type": "mock"},
+    )
+    assert provider.status_code == 201, provider.text
+    config = await client.post(
+        f"{API}/model-configs",
+        headers=admin,
+        json={
+            "name": unique_name("file-config"),
+            "provider_id": provider.json()["id"],
+            "model_name": "mock-agent",
+            "capabilities": {"supports_tools": True},
+            "extra": {"script": script},
+        },
+    )
+    assert config.status_code == 201, config.text
+    prompt_bundle = await create_prompt(client, admin)
+    agent = await create_agent(
+        client,
+        admin,
+        config_id=config.json()["id"],
+        prompt_id=prompt_bundle["prompt"]["id"],
+        tools=["platform_list_files", "platform_read_file", "platform_write_file"],
+        approval_risk_levels=["low"],
+    )
+    published = await client.post(f"{API}/agents/{agent['id']}/publish", headers=admin)
+    assert published.status_code == 200, published.text
+    root = await create_root(client, admin)
+    await grant_agent(client, admin, root["id"], agent["id"], "write")
+    conversation = await client.post(
+        f"{WORKSPACES}/agents/{agent['id']}/conversations",
+        headers=admin,
+        json={"title": "local edit", "root_id": root["id"]},
+    )
+    assert conversation.status_code == 201, conversation.text
+
+    execution = await client.post(
+        f"{API}/executions",
+        headers=admin,
+        json={
+            "agent_id": agent["id"],
+            "root_id": root["id"],
+            "conversation_id": conversation.json()["id"],
+            "input": "请创建 notes/result.txt",
+        },
+    )
+    assert execution.status_code == 201, execution.text
+    await wait_for_status(
+        client, admin, execution.json()["id"], {"waiting_approval"}
+    )
+    _, approver_headers, _ = await create_user(client, admin, role="approver")
+    approvals = await client.get(
+        f"{API}/approvals",
+        headers=approver_headers,
+        params={"execution_id": execution.json()["id"]},
+    )
+    assert approvals.status_code == 200, approvals.text
+    pending = [row for row in approvals.json() if row["status"] == "pending"]
+    assert pending, approvals.text
+    approved = await client.post(
+        f"{API}/approvals/{pending[0]['id']}/approve",
+        headers=approver_headers,
+        json={"comment": "test approval"},
+    )
+    assert approved.status_code == 200, approved.text
+
+    detail = await wait_for_execution(client, admin, execution.json()["id"], timeout=20)
+    assert detail["status"] == "completed", detail
+
+    target = (
+        Path(get_settings().storage_dir)
+        / "file_roots"
+        / root["id"]
+        / "notes"
+        / "result.txt"
+    )
+    assert target.read_text(encoding="utf-8") == "written by agent"
+
+
+async def test_agent_can_delete_files_in_selected_workspace(
+    client: AsyncClient, admin: dict[str, str]
+) -> None:
+    script = [
+        {
+            "tool_calls": [
+                {
+                    "name": "platform_delete_file",
+                    "arguments": {"path": "notes"},
+                }
+            ]
+        },
+        {"content": "已删除"},
+    ]
+    provider = await client.post(
+        f"{API}/model-providers",
+        headers=admin,
+        json={"name": unique_name("delete-provider"), "provider_type": "mock"},
+    )
+    assert provider.status_code == 201, provider.text
+    config = await client.post(
+        f"{API}/model-configs",
+        headers=admin,
+        json={
+            "name": unique_name("delete-config"),
+            "provider_id": provider.json()["id"],
+            "model_name": "mock-agent",
+            "capabilities": {"supports_tools": True},
+            "extra": {"script": script},
+        },
+    )
+    assert config.status_code == 201, config.text
+    prompt_bundle = await create_prompt(client, admin)
+    agent = await create_agent(
+        client,
+        admin,
+        config_id=config.json()["id"],
+        prompt_id=prompt_bundle["prompt"]["id"],
+        tools=["platform_list_files", "platform_read_file", "platform_delete_file"],
+        approval_risk_levels=["low"],
+    )
+    published = await client.post(f"{API}/agents/{agent['id']}/publish", headers=admin)
+    assert published.status_code == 200, published.text
+    root = await create_root(client, admin)
+    await grant_agent(client, admin, root["id"], agent["id"], "write")
+    uploaded = await upload(
+        client, admin, agent["id"], root["id"], "notes/old.txt", b"delete me"
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    nested = await upload(
+        client, admin, agent["id"], root["id"], "notes/sub/keep.txt", b"nested"
+    )
+    assert nested.status_code == 201, nested.text
+    conversation = await client.post(
+        f"{WORKSPACES}/agents/{agent['id']}/conversations",
+        headers=admin,
+        json={"title": "local delete", "root_id": root["id"]},
+    )
+    assert conversation.status_code == 201, conversation.text
+
+    execution = await client.post(
+        f"{API}/executions",
+        headers=admin,
+        json={
+            "agent_id": agent["id"],
+            "root_id": root["id"],
+            "conversation_id": conversation.json()["id"],
+            "input": "请递归删除 notes 目录",
+        },
+    )
+    assert execution.status_code == 201, execution.text
+    await wait_for_status(
+        client, admin, execution.json()["id"], {"waiting_approval"}
+    )
+    _, approver_headers, _ = await create_user(client, admin, role="approver")
+    approvals = await client.get(
+        f"{API}/approvals",
+        headers=approver_headers,
+        params={"execution_id": execution.json()["id"]},
+    )
+    assert approvals.status_code == 200, approvals.text
+    pending = [row for row in approvals.json() if row["status"] == "pending"]
+    assert pending, approvals.text
+    approved = await client.post(
+        f"{API}/approvals/{pending[0]['id']}/approve",
+        headers=approver_headers,
+        json={"comment": "test delete approval"},
+    )
+    assert approved.status_code == 200, approved.text
+
+    detail = await wait_for_execution(client, admin, execution.json()["id"], timeout=20)
+    assert detail["status"] == "completed", detail
+
+    target = Path(get_settings().storage_dir) / "file_roots" / root["id"] / "notes"
+    assert not target.exists()
+
+
+async def wait_for_status(
+    client: AsyncClient,
+    headers: dict[str, str],
+    execution_id: str,
+    statuses: set[str],
+    timeout: float = 10.0,
+) -> dict:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    status = "unknown"
+    while loop.time() < deadline:
+        response = await client.get(f"{API}/executions/{execution_id}", headers=headers)
+        assert response.status_code == 200, response.text
+        detail = response.json()
+        status = detail["status"]
+        if status in statuses:
+            return detail
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"execution {execution_id} stayed {status}, wanted {statuses}")

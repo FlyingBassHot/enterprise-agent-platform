@@ -18,6 +18,11 @@ class WorkspaceRepository:
     async def get_root_by_name(self, name: str) -> FileRoot | None:
         return await self.db.scalar(select(FileRoot).where(FileRoot.name == name))
 
+    async def get_root_by_storage_path(self, storage_path: str) -> FileRoot | None:
+        return await self.db.scalar(
+            select(FileRoot).where(FileRoot.storage_path == storage_path)
+        )
+
     async def list_roots(self) -> list[FileRoot]:
         return list((await self.db.scalars(select(FileRoot).order_by(FileRoot.name))).all())
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import ipaddress
 import uuid
 from datetime import datetime
@@ -8,8 +9,6 @@ from typing import Any
 
 import httpx
 import pytest
-from httpx import AsyncClient
-
 from app.core.config import get_settings
 from app.core.contracts import ToolContext, ToolDescriptor, UserContext
 from app.core.exceptions import PermissionDeniedError, ToolError
@@ -18,12 +17,13 @@ from app.modules.execution.service import _TASKS
 from app.modules.runtime.checkpoint import close_checkpointer
 from app.modules.tool.builtin import TOOL_NAMES, register_builtin_tools
 from app.modules.tool.builtin import http as builtin_http
-from app.modules.tool.builtin.artifacts import read_artifact_tool
+from app.modules.tool.builtin.artifacts import parse_artifact_tool, read_artifact_tool
 from app.modules.tool.builtin.plan import update_plan_tool
 from app.modules.tool.builtin.time import current_time_tool
 from app.modules.tool.models import Tool
 from app.modules.tool.registry import NativeToolRegistry
 from app.modules.tool.service import ToolService
+from httpx import AsyncClient
 
 API = "/api/v1"
 
@@ -54,6 +54,10 @@ async def test_builtin_descriptors_register() -> None:
     by_name = {descriptor.name: descriptor for descriptor in descriptors}
     assert by_name["platform_current_time"].risk_level == "low"
     assert by_name["platform_read_artifact"].risk_level == "low"
+    assert by_name["platform_parse_artifact"].risk_level == "low"
+    parse_schema = by_name["platform_parse_artifact"].input_schema
+    assert parse_schema["required"] == ["artifact_id"]
+    assert parse_schema["properties"]["max_chars"]["maximum"] == 20000
     assert by_name["platform_http_request"].risk_level == "medium"
     assert by_name["platform_http_request"].requires_approval is False
     http_schema = by_name["platform_http_request"].input_schema
@@ -131,6 +135,71 @@ async def test_read_artifact_returns_truncated_text(
     assert len(output["content"]) == 500
     assert output["total_chars"] > 500
     assert output["content"].startswith("col_a,col_b")
+
+
+async def test_parse_artifact_returns_located_sections_and_continuation(
+    client: AsyncClient, admin: dict[str, str], db
+) -> None:
+    import docx
+    from app.modules.permission.service import PermissionService
+
+    document = docx.Document()
+    document.add_heading("第一章 函数", level=1)
+    document.add_paragraph("函数定义。" * 120)
+    document.add_heading("第二章 极限", level=2)
+    document.add_paragraph("极限定义。")
+    buffer = io.BytesIO()
+    document.save(buffer)
+
+    upload = await client.post(
+        f"{API}/artifacts",
+        headers=admin,
+        files={
+            "file": (
+                "syllabus.docx",
+                buffer.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert upload.status_code == 201, upload.text
+    artifact = upload.json()
+
+    permissions = PermissionService(db)
+    user = await permissions.repo.get_user_by_username("admin")
+    assert user is not None
+    actor = await permissions.load_context(user.id)
+    ctx = _ctx(actor, tool_name="platform_parse_artifact")
+
+    first = await parse_artifact_tool(
+        {"artifact_id": artifact["id"], "max_chars": 500}, ctx
+    )
+    assert first["parser"] == "docx"
+    assert first["status"] == "ok"
+    assert first["sections"][0]["locator_type"] == "section"
+    assert first["sections"][0]["locator"] == "第一章 函数"
+    assert first["returned_sections"] == 1
+    assert first["truncated"] is True
+    assert first["next_section"] == 1
+    assert first["next_char_offset"] == 500
+
+    second = await parse_artifact_tool(
+        {
+            "artifact_id": artifact["id"],
+            "section_start": first["next_section"],
+            "char_offset": first["next_char_offset"],
+            "max_chars": 1000,
+        },
+        ctx,
+    )
+    assert second["status"] == "ok"
+    assert second["truncated"] is False
+    assert second["next_section"] is None
+    by_locator = {section["locator"]: section["text"] for section in second["sections"]}
+    assert "第一章 函数" in by_locator
+    assert "第二章 极限" in by_locator
+    assert by_locator["第一章 函数"].endswith("函数定义。")
+    assert "极限定义" in by_locator["第二章 极限"]
 
 
 async def test_read_artifact_denies_other_user(

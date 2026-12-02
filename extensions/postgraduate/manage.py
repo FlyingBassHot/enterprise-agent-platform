@@ -22,32 +22,16 @@ for platform_root in (REPOSITORY / "backend", REPOSITORY):
         break
 
 AGENTS = {
-    "university-advisor": "postgrad-university-advisor",
     "exam-coach": "postgrad-exam-coach",
+    "university-advisor": "postgrad-university-advisor",
 }
 SERVERS = {
-    "postgrad-university-data": "university_data.py",
-    "postgrad-admission-ml": "admission_ml.py",
     "postgrad-exam-knowledge": "exam_knowledge.py",
     "postgrad-notification": "notification.py",
     "postgrad-research": "research.py",
     "postgrad-documents": "documents.py",
 }
 READ_TOOLS = {
-    "postgrad-university-data": [
-        "ping",
-        "search_programs",
-        "get_admission_history",
-        "get_source_evidence",
-    ],
-    "postgrad-admission-ml": [
-        "list_models",
-        "get_model_info",
-        "predict_admission",
-        "compare_models",
-        "explain_prediction",
-        "get_validation_metrics",
-    ],
     "postgrad-exam-knowledge": [
         "ping",
         "get_syllabus",
@@ -67,6 +51,14 @@ READ_TOOLS = {
 
 def tool_names(servers: list[str]) -> list[str]:
     return [f"mcp__{server}__{name}" for server in servers for name in READ_TOOLS[server]]
+
+
+def agent_tool_names(spec: dict) -> list[str]:
+    """Expand MCP servers plus platform-native tools, honoring exclusions."""
+
+    names = tool_names(spec["servers"]) + list(spec.get("builtin_tools", []))
+    excluded = set(spec.get("exclude_tools", []))
+    return [name for name in dict.fromkeys(names) if name not in excluded]
 
 
 async def install(
@@ -227,17 +219,18 @@ async def install(
             latest = await prompts.create_version(
                 prompt.id, PromptVersionCreate(system_prompt=system), actor.user_id
             )
+        bound_tools = agent_tool_names(spec)
         config = AgentConfig.model_validate(
             {
                 "model": {"config_id": selected.id, "max_tokens": 4096, "temperature": 0.2},
                 "prompt": {"prompt_id": prompt.id, "version_id": latest.id},
-                "tools": [
-                    t for t in tool_names(spec["servers"]) if t not in spec.get("exclude_tools", [])
-                ],
+                "tools": bound_tools,
                 "skill_names": spec["skills"],
                 "retrieval": {"enabled": False},
                 "execution": {"max_iterations": 24, "timeout_seconds": 600},
-                "permissions": {"required_permissions": ["tools:execute"]},
+                "permissions": {
+                    "required_permissions": ["tools:execute"] if bound_tools else []
+                },
                 "metadata": {
                     "extension": "postgraduate",
                     "extension_version": "1.0.0",

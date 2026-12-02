@@ -18,8 +18,13 @@ services:
       APP_LLM_MODEL: ${APP_LLM_MODEL:-local-model}
       APP_HTTP_TOOL_ALLOWED_HOSTS: ${APP_HTTP_TOOL_ALLOWED_HOSTS:-}
       APP_HTTP_TOOL_MAX_RESPONSE_KB: ${APP_HTTP_TOOL_MAX_RESPONSE_KB:-256}
+      # Server-side folder picker may browse the host home mounted below.
+      APP_WORKSPACE_ROOTS: /host-home
     volumes:
       - platform-data:/data
+      # Any user who clones the repo can select projects under their own home
+      # without editing compose. Override with a narrower bind mount if needed.
+      - ${HOME:-/home}:/host-home
     ports:
       - "8000:8000"
     healthcheck:

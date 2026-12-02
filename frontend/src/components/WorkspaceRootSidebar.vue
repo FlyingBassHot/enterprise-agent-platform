@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Document, Folder, FolderOpened, Plus, Refresh } from '@element-plus/icons-vue'
-import { workspaceApi } from '@/api/platform'
-import type { ConversationInfo, FileRootAccess, FileRootEntry } from '@/types/api'
-import { formatBytes, formatDate } from '@/utils/format'
+import { FolderOpened, Plus, Refresh } from '@element-plus/icons-vue'
+import { fileRootsApi } from '@/api/platform'
+import DirectoryPicker from '@/components/DirectoryPicker.vue'
+import { useAuthStore } from '@/stores/auth'
+import type { ConversationInfo, FileRootAccess, FileRootInfo } from '@/types/api'
+import { formatDate } from '@/utils/format'
 
 const props = defineProps<{
   agentId: string
@@ -18,7 +20,6 @@ const emit = defineEmits<{
   'select-root': [rootId: string | null]
   'new-session': [rootId: string | null]
   'select-session': [session: ConversationInfo]
-  'select-file': [payload: { rootId: string; rootName: string; entry: FileRootEntry }]
   refresh: []
 }>()
 
@@ -28,18 +29,11 @@ interface RootOption {
   count: number
 }
 
-interface PathSegment {
-  name: string
-  path: string
-}
-
-const activeTab = ref<'sessions' | 'files'>('sessions')
-const filePath = ref('')
-const entries = ref<FileRootEntry[]>([])
-const entriesLoading = ref(false)
-const entriesError = ref('')
-
-let requestToken = 0
+const pickerVisible = ref(false)
+const directoryPickerVisible = ref(false)
+const visitedIds = ref<string[]>([])
+const auth = useAuthStore()
+const canAddWorkspace = computed(() => auth.has('agents:write'))
 
 const unarchivedSessionCount = computed(
   () => props.sessions.filter((session) => session.root_id === null).length,
@@ -67,107 +61,104 @@ const rootOptions = computed<RootOption[]>(() => {
   }
 
   if (props.roots.length === 0 || unarchivedSessionCount.value > 0) {
-    options.push({ id: null, name: '未归档', count: unarchivedSessionCount.value })
+    options.push({ id: null, name: '默认工作区', count: unarchivedSessionCount.value })
   }
 
   return options
 })
 
-const currentRoot = computed<FileRootAccess | null>(
-  () => props.roots.find((root) => root.id === props.activeRootId) ?? null,
-)
+function visitedStorageKey(): string {
+  return `workspace_visited:${auth.user?.id || 'anon'}:${props.agentId}`
+}
 
-const canBrowseFiles = computed(() => currentRoot.value !== null)
+function loadVisited() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(visitedStorageKey()) || '[]')
+    visitedIds.value = Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string')
+      : []
+  } catch {
+    visitedIds.value = []
+  }
+}
 
-const currentRootName = computed(() => currentRoot.value?.name ?? '文件根目录')
+function markVisited(rootId: string | null) {
+  if (!rootId || visitedIds.value.includes(rootId)) return
+  visitedIds.value = [rootId, ...visitedIds.value].slice(0, 50)
+  try {
+    localStorage.setItem(visitedStorageKey(), JSON.stringify(visitedIds.value))
+  } catch {
+    // Best-effort UI preference.
+  }
+}
+
+const visibleWorkspaces = computed<RootOption[]>(() => {
+  const defaultOption: RootOption = {
+    id: null,
+    name: '默认工作区',
+    count: unarchivedSessionCount.value,
+  }
+  const entered = rootOptions.value.filter(
+    (option) =>
+      option.id !== null &&
+      (visitedIds.value.includes(option.id) || option.count > 0),
+  )
+  return [defaultOption, ...entered]
+})
 
 const visibleSessions = computed(() =>
   props.sessions.filter((session) => session.root_id === props.activeRootId),
 )
 
-const pathSegments = computed<PathSegment[]>(() => {
-  let accumulated = ''
-  return filePath.value
-    .split('/')
-    .filter(Boolean)
-    .map((name) => {
-      accumulated = accumulated ? `${accumulated}/${name}` : name
-      return { name, path: accumulated }
-    })
-})
-
-function describeError(error: unknown): string {
-  if (typeof error === 'object' && error !== null && 'response' in error) {
-    const payload = error as {
-      response?: { data?: { message?: unknown; detail?: unknown } }
-    }
-    const message = payload.response?.data?.message
-    if (typeof message === 'string' && message) return message
-    const detail = payload.response?.data?.detail
-    if (typeof detail === 'string' && detail) return detail
-  }
-  if (error instanceof Error && error.message) return error.message
-  return '请求失败'
-}
-
-function resetFiles() {
-  requestToken += 1
-  filePath.value = ''
-  entries.value = []
-  entriesError.value = ''
-  entriesLoading.value = false
-}
-
-async function loadEntries() {
-  const rootId = props.activeRootId
-
-  if (!rootId || !currentRoot.value) {
-    requestToken += 1
-    entries.value = []
-    entriesError.value = ''
-    entriesLoading.value = false
-    return
-  }
-
-  const token = ++requestToken
-  entriesLoading.value = true
-  entriesError.value = ''
-
-  try {
-    const data = await workspaceApi.entries(props.agentId, rootId, filePath.value)
-    if (token === requestToken) {
-      entries.value = data
-    }
-  } catch (error) {
-    if (token === requestToken) {
-      entries.value = []
-      entriesError.value = describeError(error)
-    }
-  } finally {
-    if (token === requestToken) {
-      entriesLoading.value = false
-    }
-  }
-}
-
-watch(
-  [() => props.agentId, () => props.activeRootId],
-  () => {
-    resetFiles()
-    if (activeTab.value === 'files') {
-      void loadEntries()
-    }
-  },
+const hasActiveRoot = computed(
+  () =>
+    props.activeRootId !== null &&
+    props.roots.some((root) => root.id === props.activeRootId),
 )
 
-watch(activeTab, (tab) => {
-  if (tab === 'files') {
-    void loadEntries()
-  }
-})
+watch(
+  [() => props.agentId, () => auth.user?.id],
+  () => {
+    loadVisited()
+    if (props.activeRootId) markVisited(props.activeRootId)
+  },
+  { immediate: true },
+)
+
+watch(
+  () => props.activeRootId,
+  (rootId) => markVisited(rootId),
+)
 
 function selectRoot(rootId: string | null) {
+  markVisited(rootId)
   emit('select-root', rootId)
+}
+
+function chooseWorkspace(rootId: string | null) {
+  pickerVisible.value = false
+  selectRoot(rootId)
+}
+
+function openDirectoryPicker() {
+  pickerVisible.value = false
+  directoryPickerVisible.value = true
+}
+
+async function onRootCreated(root: FileRootInfo) {
+  try {
+    const grants = await fileRootsApi.grants(root.id)
+    if (!grants.some((grant) => grant.agent_id === props.agentId)) {
+      await fileRootsApi.grant(root.id, {
+        agent_id: props.agentId,
+        permission: 'write',
+      })
+    }
+  } catch {
+    // The root still exists; the admin can grant it from the file-root page.
+  }
+  emit('refresh')
+  chooseWorkspace(root.id)
 }
 
 function createSession() {
@@ -181,88 +172,102 @@ function selectSession(session: ConversationInfo) {
 function refresh() {
   emit('refresh')
 }
-
-function goToPath(path: string) {
-  if (!canBrowseFiles.value || filePath.value === path) return
-  filePath.value = path
-  void loadEntries()
-}
-
-function handleEntry(entry: FileRootEntry) {
-  if (entry.type === 'directory') {
-    goToPath(entry.path)
-    return
-  }
-
-  if (!props.activeRootId || !currentRoot.value) return
-  emit('select-file', {
-    rootId: props.activeRootId,
-    rootName: currentRootName.value,
-    entry,
-  })
-}
 </script>
 
 <template>
   <div class="workspace-root-sidebar">
     <header class="sidebar-header">
       <span class="sidebar-title">工作区</span>
-      <el-button
-        class="refresh-button"
-        text
-        circle
-        size="small"
-        :icon="Refresh"
-        aria-label="刷新工作区"
-        title="刷新"
-        @click="refresh"
-      />
+      <div class="header-actions">
+        <el-popover
+          v-model:visible="pickerVisible"
+          placement="bottom-end"
+          :width="250"
+          trigger="click"
+          popper-class="workspace-picker-popper"
+        >
+          <template #reference>
+            <button
+              type="button"
+              class="folder-button"
+              title="选择工作区"
+              aria-label="选择工作区"
+            >
+              <el-icon><FolderOpened /></el-icon>
+            </button>
+          </template>
+          <div class="workspace-picker">
+            <div class="picker-title">选择工作区</div>
+            <button
+              v-for="option in rootOptions"
+              :key="option.id ?? '__default__'"
+              type="button"
+              class="picker-item"
+              :class="{ active: option.id === activeRootId }"
+              @click="chooseWorkspace(option.id)"
+            >
+              <el-icon><FolderOpened /></el-icon>
+              <span class="picker-name">{{ option.name }}</span>
+              <span class="picker-count">{{ option.count }}</span>
+            </button>
+            <div v-if="!roots.length" class="picker-hint">
+              还没有授权文件根目录，可在“文件根目录”中创建并授权。
+            </div>
+            <button
+              v-if="canAddWorkspace"
+              type="button"
+              class="picker-add"
+              @click="openDirectoryPicker"
+            >
+              <el-icon><FolderOpened /></el-icon>
+              浏览本地目录…
+            </button>
+          </div>
+        </el-popover>
+        <el-button
+          class="refresh-button"
+          text
+          circle
+          size="small"
+          :icon="Refresh"
+          aria-label="刷新工作区"
+          title="刷新"
+          @click="refresh"
+        />
+      </div>
     </header>
 
-    <nav class="root-list" aria-label="文件根目录">
+    <nav class="workspace-list" aria-label="已进入的工作区">
       <button
-        v-for="option in rootOptions"
-        :key="option.id ?? '__unarchived__'"
+        v-for="option in visibleWorkspaces"
+        :key="option.id ?? '__default__'"
         type="button"
-        class="root-item"
+        class="workspace-item"
         :class="{ active: option.id === activeRootId }"
         :title="option.name"
-        @click="selectRoot(option.id)"
+        @click="chooseWorkspace(option.id)"
       >
-        <el-icon class="root-icon"><FolderOpened /></el-icon>
-        <span class="root-name">{{ option.name }}</span>
-        <span class="root-count">{{ option.count }}</span>
+        <el-icon class="workspace-icon"><FolderOpened /></el-icon>
+        <span class="workspace-name">{{ option.name }}</span>
+        <span class="workspace-count">{{ option.count }}</span>
+      </button>
+      <button
+        v-if="canAddWorkspace"
+        type="button"
+        class="workspace-add"
+        @click="openDirectoryPicker"
+      >
+        <el-icon><Plus /></el-icon>
+        打开本地目录
       </button>
     </nav>
 
-    <div class="tab-bar" role="tablist" aria-label="工作区视图">
-      <button
-        type="button"
-        role="tab"
-        class="tab-button"
-        :class="{ active: activeTab === 'sessions' }"
-        :aria-selected="activeTab === 'sessions'"
-        @click="activeTab = 'sessions'"
-      >
-        会话
-      </button>
-      <button
-        type="button"
-        role="tab"
-        class="tab-button"
-        :class="{ active: activeTab === 'files' }"
-        :aria-selected="activeTab === 'files'"
-        :disabled="!canBrowseFiles"
-        @click="canBrowseFiles && (activeTab = 'files')"
-      >
-        文件
-      </button>
-    </div>
+    <div class="panel-label">会话</div>
 
-    <section v-if="activeTab === 'sessions'" class="panel sessions-panel" role="tabpanel">
+    <section class="panel sessions-panel">
       <div v-loading="loadingSessions" class="sessions-body">
         <el-button
-          v-if="activeRootId === null || canBrowseFiles"
+          v-if="!activeRootId || hasActiveRoot"
           class="new-session"
           type="primary"
           size="small"
@@ -291,65 +296,10 @@ function handleEntry(entry: FileRootEntry) {
       </div>
     </section>
 
-    <section v-else class="panel files-panel" role="tabpanel">
-      <p v-if="!canBrowseFiles" class="empty-hint">
-        当前工作区没有可用的文件根目录
-      </p>
-
-      <template v-else>
-        <nav class="breadcrumbs" aria-label="目录路径">
-          <button
-            type="button"
-            class="crumb"
-            :class="{ current: filePath === '' }"
-            :title="currentRootName"
-            @click="goToPath('')"
-          >
-            {{ currentRootName }}
-          </button>
-          <template v-for="segment in pathSegments" :key="segment.path">
-            <span class="crumb-sep">/</span>
-            <button
-              type="button"
-              class="crumb"
-              :class="{ current: segment.path === filePath }"
-              :title="segment.name"
-              @click="goToPath(segment.path)"
-            >
-              {{ segment.name }}
-            </button>
-          </template>
-        </nav>
-
-        <div v-loading="entriesLoading" class="entries-body">
-          <button
-            v-for="entry in entries"
-            :key="entry.path"
-            type="button"
-            class="entry-item"
-            :title="entry.name"
-            :class="{ directory: entry.type === 'directory' }"
-            @click="handleEntry(entry)"
-          >
-            <el-icon class="entry-icon">
-              <Folder v-if="entry.type === 'directory'" />
-              <Document v-else />
-            </el-icon>
-            <span class="entry-main">
-              <span class="entry-name">{{ entry.name }}</span>
-              <span v-if="entry.type === 'file'" class="entry-meta">
-                {{ formatBytes(entry.size) }} · {{ formatDate(entry.modified_at) }}
-              </span>
-            </span>
-          </button>
-
-          <p v-if="entriesError" class="error-hint">{{ entriesError }}</p>
-          <p v-else-if="!entriesLoading && entries.length === 0" class="empty-hint">
-            当前目录为空
-          </p>
-        </div>
-      </template>
-    </section>
+    <DirectoryPicker
+      v-model="directoryPickerVisible"
+      @created="onRootCreated"
+    />
   </div>
 </template>
 
@@ -383,6 +333,211 @@ function handleEntry(entry: FileRootEntry) {
 .refresh-button {
   flex: none;
   color: var(--app-muted);
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.folder-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--app-muted);
+  font-size: 15px;
+  cursor: pointer;
+}
+
+.folder-button:hover {
+  background: var(--app-bg);
+  color: var(--el-color-primary);
+}
+
+.workspace-list {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 38%;
+  padding: 8px;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--app-border);
+}
+
+.workspace-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--app-text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.workspace-item:hover {
+  background: var(--app-bg);
+}
+
+.workspace-item.active {
+  background: var(--el-color-primary-light-9);
+  border-color: var(--el-color-primary-light-7);
+  color: var(--el-color-primary);
+}
+
+.workspace-icon {
+  flex: none;
+  color: var(--app-muted);
+}
+
+.workspace-item.active .workspace-icon {
+  color: var(--el-color-primary);
+}
+
+.workspace-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 550;
+}
+
+.workspace-count {
+  flex: none;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--app-bg);
+  color: var(--app-muted);
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+}
+
+.workspace-item.active .workspace-count {
+  background: var(--el-color-primary-light-8);
+  color: var(--el-color-primary);
+}
+
+.workspace-add {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  margin-top: 2px;
+  padding: 8px;
+  border: 1px dashed var(--app-border);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--el-color-primary);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.workspace-add:hover {
+  background: var(--el-color-primary-light-9);
+  border-color: var(--el-color-primary-light-5);
+}
+
+.workspace-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.picker-title {
+  padding: 2px 6px 6px;
+  color: var(--app-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.picker-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--app-text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.picker-item:hover {
+  background: var(--app-bg);
+}
+
+.picker-item.active {
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary);
+}
+
+.picker-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.picker-count {
+  flex: none;
+  min-width: 18px;
+  color: var(--app-muted);
+  font-size: 11px;
+  text-align: center;
+}
+
+.picker-hint {
+  padding: 6px;
+  color: var(--app-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.picker-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin-top: 2px;
+  padding: 8px;
+  border: 1px dashed var(--app-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--el-color-primary);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.picker-add:hover {
+  background: var(--el-color-primary-light-9);
+  border-color: var(--el-color-primary-light-5);
 }
 
 .root-list {
@@ -492,6 +647,15 @@ function handleEntry(entry: FileRootEntry) {
   border-radius: 1px;
   background: var(--el-color-primary);
   content: '';
+}
+
+.panel-label {
+  flex: none;
+  padding: 9px 14px 3px;
+  color: var(--app-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
 }
 
 .panel {

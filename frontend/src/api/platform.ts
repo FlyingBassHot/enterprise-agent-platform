@@ -46,6 +46,7 @@ import type {
   FileRootGrant,
   FileRootInfo,
   FileRootPermission,
+  DirectoryListing,
   TaskInfo,
 } from '@/types/api'
 
@@ -271,6 +272,12 @@ export const workspaceApi = {
 
 export const fileRootsApi = {
   list: () => client.get<FileRootInfo[]>('/file-roots').then((r) => r.data),
+  browse: (path?: string) =>
+    client
+      .get<DirectoryListing>('/file-system/directories', { params: { path } })
+      .then((r) => r.data),
+  registerPath: (payload: { path: string; name?: string }) =>
+    client.post<FileRootInfo>('/file-roots/register', payload).then((r) => r.data),
   create: (payload: { name: string; description?: string }) =>
     client.post<FileRootInfo>('/file-roots', payload).then((r) => r.data),
   grants: (rootId: string) =>

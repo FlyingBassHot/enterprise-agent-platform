@@ -135,6 +135,9 @@ make build       # 前端生产构建
 | `platform_read_artifact` | low | 读取当前用户有权访问的上传附件；文本类附件返回正文摘录，二进制附件只返回元数据 |
 | `platform_update_plan` | low | 维护本次任务的计划清单；计划作为 loop 状态每轮重新注入，不写入消息历史 |
 | `platform_http_request` | medium | 向管理员白名单内的服务发起 GET/POST；白名单为空时禁止出网，内网/保留地址一律拒绝，不自动跟随重定向 |
+| `platform_list_files` / `platform_read_file` | low | 查看当前工作区目录、读取 UTF-8 文本；路径限制在当前会话绑定的文件根目录 |
+| `platform_write_file` / `platform_replace_in_file` | high | 新建/覆盖或精确替换工作区文本文件；只读工作区拒绝，高风险默认触发人工审批 |
+| `platform_delete_file` | high | 删除当前工作区内文件，或递归删除子目录；拒绝根目录、挂载点、符号链接目标和越界路径，高风险默认触发人工审批 |
 
 出网白名单通过环境变量配置（逗号分隔，精确主机名或以 `.` 开头的后缀）：
 

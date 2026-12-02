@@ -1,5 +1,7 @@
 # 验收报告（2026-11-18）
 
+> 2026-11-23（晚间）：旧院校推荐实例已删除后重建 Phase 1，仅绑定 `user-profile`，当前发布 v2；旧 `university-data`/`admission-ml` 未恢复。下文历史测试数字不包含本次重建。
+
 ## 已执行
 
 | 检查 | 结果 |
@@ -39,3 +41,32 @@
 ## 结论
 
 仓库当前版平台上的两实例注册、发布、权限隔离与卸载 MVP 已验证；用户确认升级后，生产接入及 Mock 模型执行也已通过。不能将本报告表述为计划书 P0–P5 所有真实业务数据、模型和外部集成已验收。
+
+## 2026-11-23 学院数据能力增量
+
+- 扩展测试：**71 passed**（新增学校/校区/计划/统计导入与查询测试）。
+- 新增 MCP 工具：`search_schools`、`get_campus_location`、`get_enrollment_plan`、`get_admission_stats`；扩展 `search_programs`、`get_admission_history`。
+- 导入学校主数据：教育部 2026 全国普通高等学校名单 **2952 所**。
+- 导入招生数据：浙江工商大学 2026 年 **8 个专业**的专业目录计划与录取统计；**0 条分数线**。
+- 校区：浙江工商大学下沙校区地址 1 条；**无坐标**（`AMAP_API_KEY` 未配置）。
+- Agent：`postgrad-university-advisor` **v8**，26 个工具（18 MCP + 8 平台原生）、7 个 Skill。
+- 真实执行验证：查询 085404 计算机技术，调用 `search_schools`、`search_programs`、`get_enrollment_plan`、`get_admission_stats`、`get_campus_location`、`get_source_evidence`；返回计划 63、实际录取 74、校区地址，并明确标注专业培养校区未知、无坐标、无推免/统考拆分。
+- 未完成：10 所院校覆盖、2024/2025 历史数据、分数线、地图坐标、搜索/抓取 Key、引用校验。
+
+## 2026-11-23 院校推荐能力删除
+
+- 删除 `postgrad-university-advisor` Agent。
+- 删除 7 个 advisor Skill：`university-research`、`admission-extraction`、`source-verification`、`geo-analysis`、`admission-risk-analysis`、`school-recommendation`、`workspace-document-crud`。
+- 删除 MCP：`postgrad-university-data`、`postgrad-admission-ml`。
+- 删除 `/postgraduate-data/university_data.sqlite3`。
+- 保留 `postgrad-exam-coach` 及其 9 个 Skill；共享 MCP 保持不变。
+- 调整扩展测试为 coach-only：**46 passed**。
+
+## 2026-11-23 晚间 Phase 1 重建
+
+- 新增 `postgrad-university-advisor` Agent，绑定 `user-profile`，线上发布 **v2**。
+- 新增 `user-profile` Skill、`profile-schema.json`、`profile-example.json`。
+- 扩展测试：`test_advisor_skills.py`、`test_skills.py`、`test_integration.py` 共 **11 passed**。
+- Ruff 检查通过。
+- 真实执行验证：输入计算机专硕画像，执行 `completed`；返回 `candidate_profile`，JSON Schema 校验 **0 错误**；`score_scale` 为字符串 `"500"`，`cross_major` 为 `null`，未输出院校推荐或录取概率。
+- 当前限制：不联网、不查院校、不写工作区；后续 Skill 与联网检索底座尚未实现。

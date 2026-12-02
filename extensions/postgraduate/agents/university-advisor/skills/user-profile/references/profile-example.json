@@ -1,0 +1,77 @@
+{
+  "schema_version": "1.0.0",
+  "profile_status": "complete",
+  "identity": {
+    "undergraduate_school": "示例大学",
+    "undergraduate_major": "计算机科学与技术",
+    "undergraduate_year": 2023,
+    "cross_major": false
+  },
+  "target": {
+    "exam_year": 2027,
+    "degree_type": "professional",
+    "study_mode": "full_time",
+    "major_name": "计算机技术",
+    "major_code": null,
+    "target_regions": ["江苏省", "浙江省", "上海市"],
+    "target_schools": []
+  },
+  "ability": {
+    "estimated_total_score": 350,
+    "score_scale": "500",
+    "score_source": "user_estimate",
+    "subject_scores": []
+  },
+  "preferences": {
+    "budget": {
+      "amount": 30000,
+      "currency": "CNY",
+      "period": "year"
+    },
+    "risk_preference": "balanced",
+    "campus_preferences": [],
+    "city_preferences": [],
+    "other": []
+  },
+  "constraints": {
+    "hard": [
+      {
+        "text": "仅接受全日制",
+        "category": "study_mode",
+        "raw": "我只考全日制"
+      }
+    ],
+    "soft": [
+      {
+        "text": "优先江浙沪",
+        "category": "region",
+        "raw": "最好在江浙沪"
+      }
+    ]
+  },
+  "provenance": {
+    "user_reported": [
+      "identity.undergraduate_school",
+      "identity.undergraduate_major",
+      "identity.undergraduate_year",
+      "target.exam_year",
+      "target.degree_type",
+      "target.study_mode",
+      "target.major_name",
+      "target.target_regions",
+      "preferences.budget",
+      "preferences.risk_preference"
+    ],
+    "user_estimated": ["ability.estimated_total_score"],
+    "assumptions": []
+  },
+  "missing_fields": [
+    {
+      "field": "target.major_code",
+      "impact": "changes_recommendation",
+      "question": "你知道目标专业代码吗？不知道也可以先按专业名称匹配。"
+    }
+  ],
+  "clarification_questions": [],
+  "conflicts": []
+}

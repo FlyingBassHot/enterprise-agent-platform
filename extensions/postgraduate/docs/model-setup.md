@@ -1,5 +1,7 @@
 # OpenCode Go / DeepSeek 接入（2026-11-19）
 
+> 2026-11-23（晚间）：旧 `postgrad-university-advisor` 删除后已按新方案重建 Phase 1（仅 `user-profile`）。当前两个实例均使用本模型：`postgrad-exam-coach` v4 与 `postgrad-university-advisor` v2。旧 `university-data`/`admission-ml` 未恢复。
+
 已添加模型 `opencode-go-deepseek`，模型 ID `d5a44dbe-fc11-429e-8d65-ffc5cf0037cb`，上游实际模型 `deepseek-v4.1-flash`（DeepSeek V4.1 Flash 1017）。用户提供的 Key 通过 stdin 输入并由平台现有加密机制存入 model_providers；没有写入源文件、compose 或此文档。
 
 两个考研实例已从 Mock 切换至该模型并发布 v2；原审计实例仍绑定原 Mock，平台默认模型未改。

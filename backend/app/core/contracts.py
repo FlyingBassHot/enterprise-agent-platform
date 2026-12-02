@@ -252,6 +252,8 @@ class ToolContext(BaseModel):
     tool_name: str
     execution_id: str | None = None
     agent_id: str | None = None
+    workspace_path: str | None = None
+    workspace_writable: bool = False
 
 
 class ArtifactInfo(BaseModel):

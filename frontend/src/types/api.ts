@@ -185,6 +185,19 @@ export interface FileRootInfo {
   updated_at: string
 }
 
+export interface DirectoryEntry {
+  name: string
+  path: string
+}
+
+export interface DirectoryListing {
+  path: string
+  name: string
+  parent: string | null
+  roots: string[]
+  entries: DirectoryEntry[]
+}
+
 export interface FileRootAccess {
   id: string
   name: string

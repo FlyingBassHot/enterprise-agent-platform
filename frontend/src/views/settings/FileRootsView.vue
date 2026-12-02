@@ -3,6 +3,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { FolderOpened, Plus, Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import DirectoryPicker from '@/components/DirectoryPicker.vue'
 import { agentsApi, fileRootsApi } from '@/api/platform'
 import type { AgentInfo, FileRootGrant, FileRootInfo, FileRootPermission } from '@/types/api'
 import { formatDate, shortId } from '@/utils/format'
@@ -23,6 +24,7 @@ const loading = ref(false)
 const error = ref('')
 
 const createVisible = ref(false)
+const directoryVisible = ref(false)
 const creating = ref(false)
 const createForm = reactive<CreateForm>({ name: '', description: '' })
 
@@ -83,6 +85,15 @@ function openCreate() {
   createForm.name = ''
   createForm.description = ''
   createVisible.value = true
+}
+
+function openDirectoryPicker() {
+  directoryVisible.value = true
+}
+
+async function onRootCreated() {
+  directoryVisible.value = false
+  await load()
 }
 
 async function submitCreate() {
@@ -201,6 +212,7 @@ onMounted(load)
           刷新
         </el-button>
         <el-button type="primary" :icon="Plus" @click="openCreate">新建根目录</el-button>
+        <el-button :icon="FolderOpened" @click="openDirectoryPicker">从本地目录添加</el-button>
       </template>
     </PageHeader>
 
@@ -386,6 +398,8 @@ onMounted(load)
         <p class="muted revoke-hint">撤销授权后，该 Agent 对此根目录的后续读取将立即被拒绝。</p>
       </template>
     </el-drawer>
+
+    <DirectoryPicker v-model="directoryVisible" @created="onRootCreated" />
   </div>
 </template>
 

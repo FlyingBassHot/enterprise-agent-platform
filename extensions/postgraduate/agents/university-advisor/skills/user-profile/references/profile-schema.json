@@ -1,0 +1,356 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.local/postgrad/user-profile.schema.json",
+  "title": "Candidate Profile",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "profile_status",
+    "identity",
+    "target",
+    "ability",
+    "preferences",
+    "constraints",
+    "provenance",
+    "missing_fields",
+    "clarification_questions",
+    "conflicts"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "profile_status": {
+      "enum": ["complete", "partial", "needs_input", "conflict"]
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "undergraduate_school",
+        "undergraduate_major",
+        "undergraduate_year",
+        "cross_major"
+      ],
+      "properties": {
+        "undergraduate_school": {
+          "type": ["string", "null"]
+        },
+        "undergraduate_major": {
+          "type": ["string", "null"]
+        },
+        "undergraduate_year": {
+          "type": ["integer", "null"],
+          "minimum": 1990,
+          "maximum": 2100
+        },
+        "cross_major": {
+          "type": ["boolean", "null"]
+        }
+      }
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exam_year",
+        "degree_type",
+        "study_mode",
+        "major_name",
+        "major_code",
+        "target_regions",
+        "target_schools"
+      ],
+      "properties": {
+        "exam_year": {
+          "type": ["integer", "null"],
+          "minimum": 2000,
+          "maximum": 2100
+        },
+        "degree_type": {
+          "enum": ["academic", "professional", "any", "unknown"]
+        },
+        "study_mode": {
+          "enum": ["full_time", "part_time", "any", "unknown"]
+        },
+        "major_name": {
+          "type": ["string", "null"]
+        },
+        "major_code": {
+          "type": ["string", "null"],
+          "maxLength": 20
+        },
+        "target_regions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "target_schools": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "ability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "estimated_total_score",
+        "score_scale",
+        "score_source",
+        "subject_scores"
+      ],
+      "properties": {
+        "estimated_total_score": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "score_scale": {
+          "type": ["string", "null"]
+        },
+        "score_source": {
+          "enum": ["user_estimate", "mock_exam", "unknown"]
+        },
+        "subject_scores": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["subject_code", "subject_name", "score", "scale"],
+            "properties": {
+              "subject_code": {
+                "type": ["string", "null"]
+              },
+              "subject_name": {
+                "type": ["string", "null"]
+              },
+              "score": {
+                "type": ["number", "null"],
+                "minimum": 0
+              },
+              "scale": {
+                "type": ["string", "null"]
+              }
+            }
+          }
+        }
+      }
+    },
+    "preferences": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "budget",
+        "risk_preference",
+        "campus_preferences",
+        "city_preferences",
+        "other"
+      ],
+      "properties": {
+        "budget": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["amount", "currency", "period"],
+          "properties": {
+            "amount": {
+              "type": ["number", "null"],
+              "minimum": 0
+            },
+            "currency": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 3
+            },
+            "period": {
+              "enum": ["year", "month", "total", "unknown"]
+            }
+          }
+        },
+        "risk_preference": {
+          "enum": ["conservative", "balanced", "aggressive", "unknown"]
+        },
+        "campus_preferences": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "city_preferences": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "other": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "constraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hard", "soft"],
+      "properties": {
+        "hard": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["text", "category", "raw"],
+            "properties": {
+              "text": {
+                "type": "string",
+                "minLength": 1
+              },
+              "category": {
+                "enum": [
+                  "region",
+                  "degree_type",
+                  "study_mode",
+                  "score",
+                  "budget",
+                  "school",
+                  "other"
+                ]
+              },
+              "raw": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "soft": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["text", "category", "raw"],
+            "properties": {
+              "text": {
+                "type": "string",
+                "minLength": 1
+              },
+              "category": {
+                "enum": [
+                  "region",
+                  "degree_type",
+                  "study_mode",
+                  "score",
+                  "budget",
+                  "school",
+                  "other"
+                ]
+              },
+              "raw": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["user_reported", "user_estimated", "assumptions"],
+      "properties": {
+        "user_reported": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "user_estimated": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "missing_fields": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["field", "impact", "question"],
+        "properties": {
+          "field": {
+            "type": "string",
+            "minLength": 1
+          },
+          "impact": {
+            "enum": ["blocks_next_step", "changes_recommendation", "nice_to_have"]
+          },
+          "question": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "clarification_questions": {
+      "type": "array",
+      "maxItems": 4,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "conflicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["field", "values", "question"],
+        "properties": {
+          "field": {
+            "type": "string",
+            "minLength": 1
+          },
+          "values": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "question": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}
