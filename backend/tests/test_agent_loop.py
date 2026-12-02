@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Sequence
 from typing import Any
@@ -750,3 +751,217 @@ async def test_budget_fallback_ignores_previous_execution_history(checkpointer) 
     assert result.status == "failed"
     assert result.output_text is None
     assert result.error is not None and "token_budget" in result.error
+
+
+async def test_plan_reminder_is_updated_in_place(checkpointer) -> None:  # noqa: F811
+    plan_one = [{"id": "1", "title": "步骤一", "status": "in_progress"}]
+    plan_two = [{"id": "1", "title": "步骤一（已修订）", "status": "done"}]
+    sink = FakeSink()
+    tools = PlanTools([make_tool(PLAN_TOOL_NAME, "low"), make_tool("echo", "low")])
+    model = FakeModel(
+        [
+            {"tool_calls": [{"name": PLAN_TOOL_NAME, "arguments": {"plan": plan_one}}]},
+            {"tool_calls": [{"name": PLAN_TOOL_NAME, "arguments": {"plan": plan_two}}]},
+            {"tool_calls": [{"name": "echo", "arguments": {"n": 1}}]},
+            {"content": "done"},
+        ]
+    )
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-plan-cache",
+        snapshot=make_snapshot(tool_names=[PLAN_TOOL_NAME, "echo"], max_iterations=8),
+        user=USER,
+        user_text="go",
+    )
+
+    assert result.status == "completed"
+    first_with_plan = model.calls[1]["messages"]
+    revised = model.calls[2]["messages"]
+    after_echo = model.calls[3]["messages"]
+
+    def plan_messages(messages: Any) -> list[Any]:
+        return [
+            message
+            for message in messages
+            if message.role == "system" and message.content.startswith("## Current Plan")
+        ]
+
+    first_plan = plan_messages(first_with_plan)
+    revised_plan = plan_messages(revised)
+    assert len(first_plan) == 1 and len(revised_plan) == 1
+    assert first_with_plan.index(first_plan[0]) == revised.index(revised_plan[0])
+    assert "步骤一" in first_plan[0].content
+    assert "已修订" in revised_plan[0].content
+    # Everything before the reminder is byte-stable when only the plan changes.
+    plan_index = revised.index(revised_plan[0])
+    assert revised[:plan_index] == first_with_plan[:plan_index]
+    # And the unchanged plan keeps the whole previous prefix intact.
+    assert after_echo[: len(revised)] == revised
+
+    saved = await checkpointer.aget_tuple(
+        {"configurable": {"thread_id": "exec-plan-cache"}}
+    )
+    assert saved is not None
+    stored = (saved.checkpoint.get("channel_values") or {}).get("messages") or []
+    stored_plans = [
+        message
+        for message in stored
+        if message.get("role") == "system"
+        and str(message.get("content") or "").startswith("## Current Plan")
+    ]
+    assert len(stored_plans) == 1
+    assert "已修订" in stored_plans[0]["content"]
+
+
+class SlowTools(FakeTools):
+    def __init__(self, descriptors: Any, delays: dict[int, float]) -> None:
+        super().__init__(descriptors)
+        self.delays = delays
+        self.active = 0
+        self.max_active = 0
+        self.completion_order: list[int] = []
+
+    async def execute(self, invocation: ToolInvocation, user: UserContext) -> Any:
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            await asyncio.sleep(self.delays.get(invocation.arguments.get("n", 0), 0.05))
+            result = await super().execute(invocation, user)
+            self.completion_order.append(invocation.arguments.get("n", 0))
+            return result
+        finally:
+            self.active -= 1
+
+
+async def test_parallel_tool_calls_keep_call_order(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    # The second call finishes first; results must still be reported in order.
+    tools = SlowTools([make_tool("echo", "low")], delays={1: 0.2, 2: 0.02})
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {"id": "g", "name": "ghost", "arguments": {}},
+                    {"id": "a", "name": "echo", "arguments": {"n": 1}},
+                    {"id": "b", "name": "echo", "arguments": {"n": 2}},
+                ]
+            },
+            {"content": "done"},
+        ]
+    )
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-parallel",
+        snapshot=make_snapshot(tool_names=["echo"], max_iterations=6),
+        user=USER,
+        user_text="go",
+    )
+
+    assert result.status == "completed"
+    assert tools.max_active >= 2
+    assert tools.completion_order == [2, 1]
+
+    tool_messages = [
+        message for message in model.calls[1]["messages"] if message.role == "tool"
+    ]
+    assert [message.tool_call_id for message in tool_messages] == ["g", "a", "b"]
+    assert "tool_unavailable" in tool_messages[0].content
+    assert '"n": 1' in tool_messages[1].content
+    assert '"n": 2' in tool_messages[2].content
+
+    completed_ids = [
+        event["payload"]["tool_call_id"]
+        for event in sink.events
+        if event["type"] == "tool_call_completed"
+    ]
+    assert completed_ids == ["g", "a", "b"]
+
+
+async def test_entry_streak_counts_toward_the_batch_gate(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    tools = FakeTools([make_tool("echo", "low")])
+    model = FakeModel(
+        [
+            {"tool_calls": [{"id": "a1", "name": "echo", "arguments": {"n": 1}}]},
+            {
+                "tool_calls": [
+                    {"id": "a2", "name": "echo", "arguments": {"n": 1}},
+                    {"id": "a3", "name": "echo", "arguments": {"n": 1}},
+                ]
+            },
+        ]
+    )
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-entry-streak",
+        snapshot=make_snapshot(tool_names=["echo"], max_iterations=6),
+        user=USER,
+        user_text="go",
+    )
+
+    assert len(tools.invocations) == 2
+    assert result.output_payload["stop_reason"] == "no_progress"
+    assert "no_progress_detected" in sink.types()
+
+
+class CancellingTools(FakeTools):
+    async def execute(self, invocation: ToolInvocation, user: UserContext) -> Any:
+        if invocation.arguments.get("n") == 1:
+            raise asyncio.CancelledError()
+        await asyncio.sleep(0.05)
+        return await super().execute(invocation, user)
+
+
+async def test_cancelled_child_does_not_abandon_siblings(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    tools = CancellingTools([make_tool("echo", "low")])
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {"id": "a", "name": "echo", "arguments": {"n": 1}},
+                    {"id": "b", "name": "echo", "arguments": {"n": 2}},
+                ]
+            },
+            {"content": "done"},
+        ]
+    )
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-cancel-child",
+        snapshot=make_snapshot(tool_names=["echo"], max_iterations=6),
+        user=USER,
+        user_text="go",
+    )
+
+    assert result.status == "completed"
+    tool_messages = [
+        message for message in model.calls[1]["messages"] if message.role == "tool"
+    ]
+    assert len(tool_messages) == 2
+    assert "tool_cancelled" in tool_messages[0].content
+    assert '"n": 2' in tool_messages[1].content

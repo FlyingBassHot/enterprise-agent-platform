@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 PLAN_TOOL_NAME = "platform_update_plan"
+PLAN_SECTION_TITLE = "## Current Plan"
 PLAN_STATUSES = ("pending", "in_progress", "done", "blocked")
 MAX_PLAN_ITEMS = 20
 MAX_TITLE_CHARS = 200
@@ -55,7 +56,7 @@ def render_plan_section(plan: list[dict[str, str]]) -> str:
     if not plan:
         return ""
     lines = [
-        "## Current Plan (working memory, maintained by "
+        f"{PLAN_SECTION_TITLE} (working memory, maintained by "
         f"{PLAN_TOOL_NAME})",
         "Keep this list current: mark a step in_progress before starting it and done only "
         "when its result is verified. Update it whenever the approach changes. The plan is "

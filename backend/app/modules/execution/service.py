@@ -49,6 +49,7 @@ from app.modules.execution.schemas import (
     MessageOut,
 )
 from app.modules.execution.tasks import TaskService
+from app.modules.execution.tool_gateway import SessionToolGateway
 from app.modules.execution.verification import TaskVerifier
 from app.modules.permission.service import PermissionService
 from app.modules.runtime.context import render_user_text
@@ -72,12 +73,6 @@ def _agent_service(db: AsyncSession) -> AgentLoader:
     from app.modules.agent.service import AgentService
 
     return AgentService(db)
-
-
-def _tool_service(db: AsyncSession) -> ToolGateway:
-    from app.modules.tool.service import ToolService
-
-    return ToolService(db)
 
 
 def _model_service(db: AsyncSession) -> ModelGateway:
@@ -987,7 +982,7 @@ class ExecutionService:
             )
         db = await stack.enter_async_context(self.session_factory())
         model_gateway = self._model_gateway or _model_service(db)
-        tool_gateway = self._tool_gateway or _tool_service(db)
+        tool_gateway = self._tool_gateway or SessionToolGateway(self.session_factory)
         loader = self._agent_loader or _agent_service(db)
         if self._skill_gateway is None:
             from app.modules.skill.service import SkillService
@@ -1237,4 +1232,19 @@ class ExecutionService:
         raise ExecutionError(f"execution {execution_id} did not finish within {timeout}s")
 
 
-__all__ = ["ExecutionService"]
+async def shutdown_executions() -> None:
+    """Cancel in-flight executions and wait for their cleanup before shutdown.
+
+    Without this, closing the checkpointer under a running worker can leave a
+    database transaction open; the next startup then stalls on the write lock.
+    """
+
+    tasks = [task for task in _TASKS.values() if not task.done()]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _TASKS.clear()
+
+
+__all__ = ["ExecutionService", "shutdown_executions"]

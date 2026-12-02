@@ -56,7 +56,7 @@ Agent 执行链路：
 | MCP | stdio / Streamable HTTP Server、工具发现与同步、管理员权限、调用超时 |
 | Workflow | 版本化 JSON 定义、Start/LLM/Agent/Tool/Knowledge/Condition/Approval/End、LangGraph 执行、审批/恢复/重试、Agent `workflow`/`hybrid` 模式 |
 | Governance | RBAC + ABAC 策略、操作员/审批人角色、审批分离、HTTP 审计日志、登录限流、用户存储配额、SQLite+文件备份/恢复 |
-| Runtime | LangGraph 状态图、流式输出、Tool Calling、计划状态、上下文压缩、结构化工具错误、无进展检测、工具幂等重放、完成校验、环境声明、统一策略决策、RAG 引用、Skill 注入、工具绑定校验 |
+| Runtime | LangGraph 状态图、流式输出、Tool Calling、并行工具调用、计划状态、缓存友好的上下文布局、上下文压缩、结构化工具错误、无进展检测、工具幂等重放、完成校验、环境声明、统一策略决策、RAG 引用、Skill 注入、工具绑定校验 |
 | Execution | execution_id、状态机（含 `incomplete` 未完成态）、事件序号、SSE 断线重连、取消、失败恢复、预算追加续跑 |
 | Task | 任务实体（目标/约束/成功标准）、计划步骤持久化、跨执行续跑（`task_id`） |
 | Approval | 高风险工具人工审批、拒绝回传、批准后恢复、禁止非管理员自批 |
@@ -153,7 +153,8 @@ APP_HTTP_TOOL_MAX_RESPONSE_KB=256   # 单次响应截断上限，默认 256 KB
 单次执行是一个 ReAct 循环：模型决策 → 工具执行（含审批）→ 观察结果 → 再决策，直到模型不再调用工具。
 
 - **工具固定**：工具描述符在 `run` 入口解析一次并写入执行状态，之后每轮复用，保证模型看到的工具前缀稳定（利于 provider prompt cache），也避免每轮一次数据库查询。
-- **计划状态**：`platform_update_plan` 的返回值写入执行状态的 `plan` 字段，**同时持久化到 Task 的 `task_steps`**（`agent_tasks` / `task_steps`），并在每轮模型调用前重新注入为一条独立的系统消息；它不写入会话历史，因此不会被上下文裁剪丢掉，也不会污染多轮对话。同一任务可以用 `POST /executions` 携带 `task_id` 开新执行继续做，计划不会被重置。
+- **并行工具**：同一轮多个 tool_call 并发执行（每个调用独立 DB session，默认并发上限 `APP_TOOL_MAX_PARALLEL=8`），结果与事件严格按调用顺序处理；审批在并发前逐条解析。
+- **计划状态**：计划提醒以 system 消息保存在执行转录中并**原地更新**，计划不变时前缀字节稳定，便于 provider prompt cache 命中；`platform_update_plan` 的返回值写入执行状态的 `plan` 字段，**同时持久化到 Task 的 `task_steps`**（`agent_tasks` / `task_steps`），并在每轮模型调用前重新注入为一条独立的系统消息；它不写入会话历史，因此不会被上下文裁剪丢掉，也不会污染多轮对话。同一任务可以用 `POST /executions` 携带 `task_id` 开新执行继续做，计划不会被重置。
 - **预算与降级**：`execution.max_iterations` 用尽时，如果已经有模型文本，执行进入 `incomplete`（未完成）而非 `failed`，保留部分答案并发出 `execution_incomplete` 事件；此时可以 `POST /executions/{id}/resume` 带 `extra_iterations` 追加预算继续同一个 checkpoint。没有任何文本才判定失败。
 - **上限**：追加后的预算上限为 200 次模型调用；整个执行另受 `execution.timeout_seconds` 约束。
 - **上下文预算**：`APP_CONTEXT_CHAR_BUDGET`（默认 60000 字符）是模型上下文的字符替代指标。超出后，较早的工具结果被替换为确定性摘要（保留 status / error_code / output 键名 / 原文 digest / 原始长度），最近 `APP_CONTEXT_KEEP_RECENT_MESSAGES`（默认 6）条消息保持原样；再不够才压缩较早的 assistant 文本。压缩只作用于本轮发给模型的投影，持久化的会话历史不变，并发出 `context_compacted` 事件。
@@ -267,7 +268,7 @@ npx vue-tsc --noEmit -p tsconfig.app.json
 npm run build
 ```
 
-当前结果：**240 个后端测试通过**，前端类型检查与生产构建通过。测试不依赖真实模型、PostgreSQL、Redis 或 MinIO。
+当前结果：**263 个后端测试通过**，前端类型检查与生产构建通过。测试不依赖真实模型、PostgreSQL、Redis 或 MinIO。
 
 ---
 
@@ -300,6 +301,7 @@ npm run build
 - ABAC 已支持按主体角色/部门/租户与资源 ID 匹配的 allow/deny 策略，deny 优先于 owner/grant；复杂条件表达式与属性来源扩展尚未实现。
 - 出站白名单仅覆盖内置 `platform_http_request`；管理员登记的 HTTP Tool 与 MCP HTTP 尚无域名/IP allowlist。内置工具存在 DNS rebinding 时间窗。
 - 当前为单进程内文档处理与执行 Runner；生产建议拆 Worker。
+- 服务关闭时会先取消并等待在途执行（状态记为 `cancelled`），再关闭 checkpointer；这避免了重启后新进程启动时被残留写事务阻塞，但关闭瞬间的运行不会自动续跑。
 - Embedding 默认离线 Hash 模型，语义质量有限；生产建议切换到真实 Embedding Provider。
 - 模型 Provider 配置尚未按 Agent 快照固定；生产建议由管理员统一管理并审计变更。
 - 分布式 Worker / Redis 队列未接入；当前为单进程内 Runner。

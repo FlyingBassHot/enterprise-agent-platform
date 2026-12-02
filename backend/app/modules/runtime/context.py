@@ -20,6 +20,8 @@ from app.core.contracts import (
     SkillContext,
 )
 
+PLAN_REMINDER_FLAG = "_plan_reminder"
+
 MAX_TOOL_RESULT_CHARS = 20_000
 
 
@@ -460,6 +462,36 @@ def compact_messages(
         message["content"] = trimmed
 
     return result, saved
+
+
+def sync_plan_message(
+    messages: Sequence[dict[str, Any]], plan_text: str
+) -> list[dict[str, Any]]:
+    """Keep one plan reminder in the transcript, updated in place.
+
+    In-place updates preserve the byte prefix between turns as long as the plan
+    did not change, which is what prompt caching needs.
+    """
+
+    indexes = [
+        index
+        for index, message in enumerate(messages)
+        if message.get(PLAN_REMINDER_FLAG)
+    ]
+    if not plan_text:
+        if not indexes:
+            return list(messages)
+        drop = set(indexes)
+        return [message for index, message in enumerate(messages) if index not in drop]
+    if indexes:
+        first, *rest = indexes
+        updated = [dict(message) for message in messages]
+        updated[first]["content"] = plan_text
+        drop = set(rest)
+        return [message for index, message in enumerate(updated) if index not in drop]
+    return list(messages) + [
+        {"role": "system", "content": plan_text, PLAN_REMINDER_FLAG: True}
+    ]
 
 
 def completion_feedback(issues: Sequence[dict[str, Any]]) -> str:
