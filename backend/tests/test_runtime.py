@@ -256,7 +256,9 @@ async def test_agent_completes_without_tools(checkpointer) -> None:
     assert sink.llm_calls[0].provider == "fake-provider"
     assert sink.llm_calls[0].status == "success"
     assert model.calls[0]["messages"][0].role == "system"
-    assert model.calls[0]["messages"][-1].content == "hi there"
+    assert model.calls[0]["messages"][-2].content == "hi there"
+    assert model.calls[0]["messages"][-1].role == "system"
+    assert "平台上下文" in model.calls[0]["messages"][-1].content
 
 
 async def test_low_risk_tool_call_executes_and_answers(checkpointer) -> None:

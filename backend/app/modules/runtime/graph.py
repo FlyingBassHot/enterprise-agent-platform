@@ -21,6 +21,7 @@ from langgraph.types import interrupt
 from app.core.config import get_settings
 from app.core.contracts import (
     AgentSnapshot,
+    ChatMessage,
     ModelGateway,
     SkillContext,
     ToolCall,
@@ -39,6 +40,7 @@ from app.modules.runtime.context import (
     compact_messages,
     completion_feedback,
     mask_arguments,
+    render_platform_context,
     sync_plan_message,
     to_chat_messages,
     tool_error_content,
@@ -199,6 +201,14 @@ def build_agent_graph(
                 },
             )
         chat_messages = to_chat_messages(compacted)
+        chat_messages.append(
+            ChatMessage(
+                role="system",
+                content=render_platform_context(
+                    user=user, execution_id=execution_id, snapshot=snapshot
+                ),
+            )
+        )
 
         stored = state.get("tool_descriptors")
         if stored is None:

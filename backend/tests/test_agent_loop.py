@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Sequence
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -17,6 +19,7 @@ from app.core.contracts import (
     UserContext,
 )
 from app.core.plan import PLAN_TOOL_NAME, normalize_plan
+from app.modules.runtime.context import render_platform_context
 from app.modules.runtime.service import RuntimeService
 from tests.test_runtime import (
     USER,
@@ -795,6 +798,58 @@ async def test_cross_turn_reused_call_id_is_renamed(checkpointer) -> None:  # no
     assert sorted(ids) == sorted(replies)
 
 
+def test_render_platform_context_formats_fixed_time() -> None:
+    now = datetime(2026, 12, 2, 21, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+    text = render_platform_context(
+        user=USER,
+        execution_id="exec-context",
+        snapshot=make_snapshot(),
+        now=now,
+    )
+
+    assert "2026-12-02T21:05:00+08:00" in text
+    assert "周三" in text
+    assert "UTC+08:00" in text
+    assert "Tester" in text
+    assert USER.user_id in text
+    assert "exec-context" in text
+
+
+async def test_platform_context_is_injected_but_not_persisted(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    tools = FakeTools([make_tool("echo", "low")])
+    model = FakeModel([{"content": "ok"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-l0",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="hello",
+    )
+
+    assert result.status == "completed"
+    context = [
+        message.content
+        for message in model.calls[0]["messages"]
+        if message.role == "system" and "平台上下文" in message.content
+    ]
+    assert len(context) == 1
+    assert "当前时间" in context[0]
+    assert USER.user_id in context[0]
+    assert "exec-l0" in context[0]
+
+    stored = await checkpointer.aget_tuple({"configurable": {"thread_id": "exec-l0"}})
+    assert stored is not None
+    saved = stored.checkpoint["channel_values"]["messages"]
+    assert all("平台上下文" not in (message.get("content") or "") for message in saved)
+
+
 class IncrementingTools(FakeTools):
     def __init__(self, descriptors: Any) -> None:
         super().__init__(descriptors)
@@ -1054,8 +1109,21 @@ async def test_plan_reminder_is_updated_in_place(checkpointer) -> None:  # noqa:
     # Everything before the reminder is byte-stable when only the plan changes.
     plan_index = revised.index(revised_plan[0])
     assert revised[:plan_index] == first_with_plan[:plan_index]
-    # And the unchanged plan keeps the whole previous prefix intact.
-    assert after_echo[: len(revised)] == revised
+    # The unchanged plan keeps the persisted prefix intact; the transient L0
+    # context block is appended per call and is intentionally not persisted.
+    def persisted(messages: Any) -> list[Any]:
+        return [
+            message
+            for message in messages
+            if not (
+                message.role == "system"
+                and "平台上下文" in (message.content or "")
+            )
+        ]
+
+    stable_revised = persisted(revised)
+    stable_after_echo = persisted(after_echo)
+    assert stable_after_echo[: len(stable_revised)] == stable_revised
 
     saved = await checkpointer.aget_tuple(
         {"configurable": {"thread_id": "exec-plan-cache"}}

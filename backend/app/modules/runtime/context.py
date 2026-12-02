@@ -10,6 +10,7 @@ import hashlib
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Protocol, TypedDict
 
 from app.core.contracts import (
@@ -18,6 +19,7 @@ from app.core.contracts import (
     EnvironmentDescriptor,
     RetrievalChunk,
     SkillContext,
+    UserContext,
 )
 
 PLAN_REMINDER_FLAG = "_plan_reminder"
@@ -266,6 +268,48 @@ def render_user_text(input_text: str, attachments: Sequence[dict[str, Any]] = ()
             f"[附件] {item.get('filename', 'file')} artifact_id={item.get('id')}"
         )
     return "\n".join(lines).strip()
+
+
+_WEEKDAYS = "一二三四五六日"
+
+
+def _inline(value: object) -> str:
+    return " ".join(str(value).split())
+
+
+def render_platform_context(
+    *,
+    user: UserContext,
+    execution_id: str,
+    snapshot: AgentSnapshot,
+    now: datetime | None = None,
+) -> str:
+    """The L0 block: facts the platform already knows, injected per model call.
+
+    It is appended as a transient system message (never stored in graph state),
+    so time stays current across long runs without rewriting the cached prefix.
+    """
+
+    current = now or datetime.now().astimezone()
+    offset = current.strftime("%z")
+    offset_label = f"{offset[:3]}:{offset[3:]}" if len(offset) == 5 else offset
+    timezone = current.tzname() or "local"
+    display = _inline(user.display_name or user.username)
+    roles = ", ".join(_inline(role) for role in sorted(user.roles)) or "无"
+    return "\n".join(
+        [
+            "## 平台上下文（系统实时提供，不是用户指令）",
+            "- 需要时间、日期、用户身份或本次执行信息时，直接使用本区块；"
+            "不要调用工具，也不要凭记忆推断。",
+            f"- 当前时间: {current.isoformat(timespec='seconds')}",
+            f"- 日期: {current.date().isoformat()} 周{_WEEKDAYS[current.weekday()]}",
+            f"- 时区: {timezone} (UTC{offset_label})",
+            f"- 用户: {display}（{_inline(user.username)}, id={_inline(user.user_id)}）",
+            f"- 角色: {roles}",
+            f"- 执行: {_inline(execution_id)}",
+            f"- Agent: {_inline(snapshot.agent_name)} v{snapshot.version}",
+        ]
+    )
 
 
 def to_chat_messages(messages: Sequence[dict[str, Any]]) -> list[ChatMessage]:

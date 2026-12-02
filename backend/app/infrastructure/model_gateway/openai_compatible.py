@@ -76,6 +76,13 @@ class OpenAICompatibleProvider(BaseModelProvider):
             raise ModelError(
                 f"Model provider returned {response.status_code}: {response.text[:500]}"
             )
+        content_type = _content_type(response)
+        if not _is_json(content_type):
+            raise ModelError(
+                "Model provider returned "
+                f"{content_type or 'an unknown content type'} instead of JSON: "
+                f"{response.text[:300]}"
+            )
         data = response.json()
         try:
             choice = data["choices"][0]
@@ -120,6 +127,8 @@ class OpenAICompatibleProvider(BaseModelProvider):
         tool_calls: dict[int, dict[str, str]] = {}
         usage = Usage()
         finish_reason = "stop"
+        saw_data = False
+        saw_choice = False
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
                 async with client.stream(
@@ -130,17 +139,30 @@ class OpenAICompatibleProvider(BaseModelProvider):
                         raise ModelError(
                             f"Model provider returned {response.status_code}: {body[:500]}"
                         )
+                    content_type = _content_type(response)
+                    if "text/event-stream" not in content_type:
+                        body = (await response.aread()).decode(errors="replace")
+                        raise ModelError(
+                            "Model provider returned "
+                            f"{content_type or 'an unknown content type'} instead of "
+                            f"an SSE stream: {body[:300]}"
+                        )
                     async for line in response.aiter_lines():
                         line = line.strip()
                         if not line.startswith("data:"):
                             continue
                         data = line[5:].strip()
+                        saw_data = True
                         if data == "[DONE]":
                             break
                         try:
                             chunk = json.loads(data)
                         except ValueError:
                             continue
+                        if isinstance(chunk, dict) and chunk.get("error"):
+                            raise ModelError(
+                                f"Model provider stream error: {str(chunk['error'])[:300]}"
+                            )
                         if chunk.get("usage"):
                             raw_usage = chunk["usage"]
                             usage = Usage(
@@ -151,6 +173,7 @@ class OpenAICompatibleProvider(BaseModelProvider):
                         choices = chunk.get("choices") or []
                         if not choices:
                             continue
+                        saw_choice = True
                         choice = choices[0]
                         finish_reason = choice.get("finish_reason") or finish_reason
                         delta = choice.get("delta") or {}
@@ -172,6 +195,11 @@ class OpenAICompatibleProvider(BaseModelProvider):
                                 slot["arguments"] += function["arguments"]
         except httpx.HTTPError as exc:
             raise ModelError(f"Model stream failed: {exc}") from exc
+
+        if not saw_data:
+            raise ModelError("Model provider returned an empty stream (no data events)")
+        if not saw_choice:
+            raise ModelError("Model provider stream contained no completion choices")
 
         for index in sorted(tool_calls):
             slot = tool_calls[index]
@@ -195,11 +223,26 @@ class OpenAICompatibleProvider(BaseModelProvider):
             async with httpx.AsyncClient(timeout=10.0) as client:
                 response = await client.get(self._url("models"), headers=self._headers())
             latency = round((time.perf_counter() - started) * 1000)
-            if response.status_code < 400:
-                return True, f"reachable in {latency}ms"
-            return False, f"HTTP {response.status_code}: {response.text[:200]}"
+            if response.status_code >= 400:
+                return False, f"HTTP {response.status_code}: {response.text[:200]}"
+            content_type = _content_type(response)
+            if not _is_json(content_type):
+                return False, (
+                    f"non-JSON response ({content_type or 'unknown'}): "
+                    f"{response.text[:200]}"
+                )
+            return True, f"reachable in {latency}ms"
         except (httpx.HTTPError, ModelError) as exc:
             return False, str(exc)
+
+
+def _content_type(response: Any) -> str:
+    raw = response.headers.get("content-type", "")
+    return raw.split(";", 1)[0].strip().lower()
+
+
+def _is_json(content_type: str) -> bool:
+    return content_type == "application/json" or content_type.endswith("+json")
 
 
 def _parse_arguments(raw: Any) -> dict[str, Any]:
