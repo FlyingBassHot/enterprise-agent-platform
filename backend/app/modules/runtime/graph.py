@@ -12,6 +12,7 @@ import hashlib
 import json
 import time
 import weakref
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from langgraph.graph import END, START, StateGraph
@@ -66,6 +67,24 @@ def _tool_semaphore(limit: int) -> asyncio.Semaphore:
         semaphore = asyncio.Semaphore(max(1, limit))
         _TOOL_SEMAPHORES[loop] = semaphore
     return semaphore
+
+
+def _transcript_call_ids(messages: Sequence[dict[str, Any]]) -> set[str]:
+    """Every tool-call id already present in the transcript."""
+
+    used: set[str] = set()
+    for message in messages:
+        if message.get("role") == "assistant":
+            for raw in message.get("tool_calls") or []:
+                if isinstance(raw, dict):
+                    call_id = raw.get("id")
+                else:
+                    call_id = getattr(raw, "id", None)
+                if call_id:
+                    used.add(str(call_id))
+        elif message.get("role") == "tool" and message.get("tool_call_id"):
+            used.add(str(message["tool_call_id"]))
+    return used
 
 
 def _tool_signature(name: str, arguments: Any) -> str:
@@ -268,8 +287,10 @@ def build_agent_graph(
         text = "".join(text_parts)
         if tool_calls:
             # Provider ids are untrusted and must be unique/pairable in the
-            # transcript; rewrite duplicates or empties before recording them.
-            used_ids: set[str] = set()
+            # whole transcript, not just this batch: tool execution replay is
+            # keyed by (execution_id, tool_call_id), so a provider that reuses
+            # an id in a later turn must not alias two distinct calls.
+            used_ids = _transcript_call_ids(messages)
             normalized_calls: list[ToolCall] = []
             for index, call in enumerate(tool_calls):
                 call_id = call.id
@@ -284,6 +305,31 @@ def build_agent_graph(
         if tool_calls:
             assistant_message["tool_calls"] = [call.model_dump() for call in tool_calls]
         messages.append(assistant_message)
+
+        def _abandon_tool_calls(reason: str, *, hint: str, retryable: bool) -> None:
+            """Pair calls we will not execute, so the saved transcript stays valid."""
+
+            for call in tool_calls:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "name": call.name,
+                        "content": truncate_tool_output(
+                            json.dumps(
+                                tool_error_content(
+                                    "cancelled",
+                                    error=reason,
+                                    tool=call.name,
+                                    hint=hint,
+                                    retryable=retryable,
+                                ),
+                                ensure_ascii=False,
+                                default=str,
+                            )
+                        ),
+                    }
+                )
 
         await sink.emit(
             "message_completed",
@@ -305,6 +351,11 @@ def build_agent_graph(
                     "limit": int(token_budget),
                 },
             )
+            _abandon_tool_calls(
+                "tool call not executed: token budget exhausted",
+                hint="额度已用尽，本次调用未执行；补充额度后可重新发起。",
+                retryable=False,
+            )
             return {
                 "messages": messages,
                 "steps": next_steps,
@@ -315,6 +366,11 @@ def build_agent_graph(
                 "usage": usage,
             }
         if error:
+            _abandon_tool_calls(
+                f"tool call not executed: {error}",
+                hint="模型调用失败，本次调用未执行；恢复后重新发起。",
+                retryable=True,
+            )
             return {
                 "messages": messages,
                 "steps": next_steps,

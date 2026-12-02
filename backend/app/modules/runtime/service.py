@@ -292,7 +292,14 @@ class RuntimeService:
             # Raising the budget before resuming is what turns an exhausted run
             # into progress instead of an immediate second stop. The graph ended
             # on the agent node, so re-enter through "tools" to schedule it again.
-            updates: dict[str, Any] = {"stop_reason": None, "final_output": None}
+            # `error` must be cleared too: a max_iterations stop without partial
+            # text stores one, and both routing functions end the graph on it.
+            updates: dict[str, Any] = {
+                "stop_reason": None,
+                "final_output": None,
+                "error": None,
+                "pending_tool_calls": [],
+            }
             if self.task_gateway is not None:
                 try:
                     fresh_plan = await self.task_gateway.steps_for_execution(execution_id)

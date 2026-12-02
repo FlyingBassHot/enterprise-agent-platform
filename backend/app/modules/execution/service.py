@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -60,14 +61,64 @@ logger = get_logger(__name__)
 _TASKS: dict[str, asyncio.Task[Any]] = {}
 _SHUTTING_DOWN = False
 _EXECUTION_LOCKS: dict[str, asyncio.Lock] = {}
+_RESUME_LOCKS: dict[str, asyncio.Lock] = {}
+_RESUME_DRAINS: set[asyncio.Task[Any]] = {}
+
+
+@dataclass(slots=True)
+class _DeferredResume:
+    """A resume that arrived while the execution's worker was still finishing."""
+
+    actor: UserContext
+    decision: dict[str, Any] | None
+    interrupt_id: str | None
+    extra_iterations: int | None = None
+    extra_tokens: int | None = None
+
+
+# One pending auto-resume per execution; later resolutions overwrite earlier ones.
+_DEFERRED_RESUMES: dict[str, _DeferredResume] = {}
+
+# Re-applying an already committed result (shutdown cancellation) must not
+# duplicate the assistant message or terminal event.
+_RESULT_TO_EXECUTION_STATUS: dict[str, str] = {
+    "completed": ExecutionStatus.COMPLETED.value,
+    "incomplete": ExecutionStatus.INCOMPLETE.value,
+    "failed": ExecutionStatus.FAILED.value,
+    "waiting_approval": ExecutionStatus.WAITING_APPROVAL.value,
+}
 
 
 def _execution_lock(execution_id: str) -> asyncio.Lock:
     return _EXECUTION_LOCKS.setdefault(execution_id, asyncio.Lock())
 
 
+def _resume_lock(execution_id: str) -> asyncio.Lock:
+    return _RESUME_LOCKS.setdefault(execution_id, asyncio.Lock())
+
+
+async def _load_owner_context(
+    db: AsyncSession, user_id: str, *, fallback: UserContext
+) -> UserContext:
+    """Load the execution owner for a deferred resume without the request session."""
+
+    try:
+        return await PermissionService(db).load_context(user_id)
+    except Exception:  # noqa: BLE001 - the owner may have been deleted
+        return fallback
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _resume_drain_done(task: asyncio.Task[Any]) -> None:
+    _RESUME_DRAINS.discard(task)
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.error("deferred resume failed", exc_info=error)
 
 
 def _agent_service(db: AsyncSession) -> AgentLoader:
@@ -714,35 +765,42 @@ class ExecutionService:
         approval.resolved_by = actor.user_id
         approval.comment = comment or None
 
-        remaining = await self.repo.list_pending_approvals(execution.id)
         sink = ExecutionEventSink(self.session_factory, execution.id, broker=self.broker)
         interrupt_id = (approval.payload or {}).get("interrupt_id")
-        if not remaining and execution.status == ExecutionStatus.WAITING_APPROVAL.value:
-            self._schedule(
-                execution.id,
-                owner,
-                mode="resume",
-                decision={"approved": approved, "comment": comment},
-                interrupt_id=interrupt_id,
-            )
-        else:
-            await sink.emit(
-                "approval_resolved",
-                {
-                    "approval_id": approval.id,
-                    "tool_name": approval.tool_name,
-                    "approved": approved,
-                    "comment": comment,
-                    "by": actor.user_id,
-                },
-            )
+        # Serialize the "last approval resolved" decision so two approvals
+        # resolved at once cannot both schedule a resume.
+        async with _resume_lock(execution.id):
+            await self.db.refresh(execution)
+            remaining = await self.repo.list_pending_approvals(execution.id)
+            # The pause commit may not have landed yet (status still RUNNING),
+            # or the worker task may still be finishing; _schedule defers the
+            # resume until that task stops instead of dropping it.
+            if not remaining and execution.status in {
+                ExecutionStatus.RUNNING.value,
+                ExecutionStatus.WAITING_APPROVAL.value,
+            }:
+                self._schedule(
+                    execution.id,
+                    owner,
+                    mode="resume",
+                    decision={"approved": approved, "comment": comment},
+                    interrupt_id=interrupt_id,
+                )
+            else:
+                await sink.emit(
+                    "approval_resolved",
+                    {
+                        "approval_id": approval.id,
+                        "tool_name": approval.tool_name,
+                        "approved": approved,
+                        "comment": comment,
+                        "by": actor.user_id,
+                    },
+                )
         return ApprovalOut.model_validate(approval)
 
     async def _owner_context(self, user_id: str, *, fallback: UserContext) -> UserContext:
-        try:
-            return await PermissionService(self.db).load_context(user_id)
-        except Exception:  # noqa: BLE001 - the owner may have been deleted
-            return fallback
+        return await _load_owner_context(self.db, user_id, fallback=fallback)
 
     # ------------------------------------------------------------------ recovery
 
@@ -787,6 +845,21 @@ class ExecutionService:
             return
         running = _TASKS.get(execution_id)
         if running is not None and not running.done():
+            if mode == "resume":
+                # Never drop a resume just because the worker has not stopped
+                # yet (pause commit or task teardown in flight). The task's
+                # done callback re-checks the paused state and schedules it.
+                _DEFERRED_RESUMES[execution_id] = _DeferredResume(
+                    actor=actor,
+                    decision=dict(decision) if decision is not None else None,
+                    interrupt_id=interrupt_id,
+                    extra_iterations=extra_iterations,
+                    extra_tokens=extra_tokens,
+                )
+                logger.info(
+                    "execution resume deferred until worker stops",
+                    extra={"execution_id": execution_id},
+                )
             return
         task = asyncio.create_task(
             self._execute_task(
@@ -802,10 +875,50 @@ class ExecutionService:
         _TASKS[execution_id] = task
 
         def _cleanup(done: asyncio.Task[Any]) -> None:
-            if _TASKS.get(execution_id) is done:
-                _TASKS.pop(execution_id, None)
+            if _TASKS.get(execution_id) is not done:
+                return
+            _TASKS.pop(execution_id, None)
+            deferred = _DEFERRED_RESUMES.pop(execution_id, None)
+            if deferred is None or _SHUTTING_DOWN:
+                return
+            drain = asyncio.create_task(self._resume_deferred(execution_id, deferred))
+            _RESUME_DRAINS.add(drain)
+            drain.add_done_callback(_resume_drain_done)
 
         task.add_done_callback(_cleanup)
+
+    async def _resume_deferred(
+        self, execution_id: str, deferred: _DeferredResume
+    ) -> None:
+        """Resume once the worker has stopped if the execution is still paused."""
+
+        if _SHUTTING_DOWN:
+            return
+        async with _resume_lock(execution_id):
+            async with self.session_factory() as db:
+                repo = ExecutionRepository(db)
+                execution = await repo.get_execution(execution_id)
+                if execution is None or execution.status not in {
+                    ExecutionStatus.RUNNING.value,
+                    ExecutionStatus.WAITING_APPROVAL.value,
+                }:
+                    return
+                if await repo.list_pending_approvals(execution_id):
+                    return
+                if _SHUTTING_DOWN:
+                    return
+                owner = await _load_owner_context(
+                    db, execution.user_id, fallback=deferred.actor
+                )
+                self._schedule(
+                    execution_id,
+                    owner,
+                    mode="resume",
+                    decision=deferred.decision,
+                    interrupt_id=deferred.interrupt_id,
+                    extra_iterations=deferred.extra_iterations,
+                    extra_tokens=deferred.extra_tokens,
+                )
 
     async def _execute_task(
         self,
@@ -872,6 +985,7 @@ class ExecutionService:
         await self.db.commit()
 
         sink = ExecutionEventSink(self.session_factory, execution_id, broker=self.broker)
+        result: RuntimeResult | None = None
         try:
             if mode == "start":
                 await sink.emit(
@@ -963,12 +1077,42 @@ class ExecutionService:
             # Release this worker's transaction before another session writes
             # the terminal status; otherwise SQLite cancels wait on the lock.
             await self.db.rollback()
-            await self._ensure_cancelled(execution_id)
+            if result is not None and _SHUTTING_DOWN:
+                # Shutdown cancelled us after the answer was produced. Finish
+                # committing it instead of discarding it as a cancel; a user
+                # cancellation still wins because it marks the row CANCELLED.
+                await self._persist_result_after_shutdown_cancel(
+                    execution_id, result, sink
+                )
+            else:
+                await self._ensure_cancelled(execution_id)
             raise
         except Exception as exc:  # noqa: BLE001 - any crash marks the execution failed
             logger.exception("execution crashed", extra={"execution_id": execution_id})
             await self.db.rollback()
             await self._ensure_failed(execution_id, str(exc), sink)
+
+    async def _persist_result_after_shutdown_cancel(
+        self, execution_id: str, result: RuntimeResult, sink: ExecutionEventSink
+    ) -> None:
+        """Commit an already-produced result after shutdown cancellation."""
+
+        try:
+            execution = await self.repo.get_execution(execution_id)
+            if execution is None:
+                return
+            await self.db.refresh(execution)
+            if execution.status == ExecutionStatus.CANCELLED.value:
+                return
+            await self._apply_result(execution_id, result, sink)
+        except Exception:  # noqa: BLE001 - never mask the cancellation
+            logger.exception(
+                "failed to persist result during shutdown",
+                extra={"execution_id": execution_id},
+            )
+            await self._ensure_failed(
+                execution_id, "failed to persist result during shutdown", sink
+            )
 
     async def _gateways(
         self, stack: contextlib.AsyncExitStack
@@ -1088,6 +1232,10 @@ class ExecutionService:
             return
         await self.db.refresh(execution)
         if execution.status == ExecutionStatus.CANCELLED.value:
+            return
+        if execution.status == _RESULT_TO_EXECUTION_STATUS.get(result.status):
+            # A shutdown cancellation re-applies a result whose commit already
+            # landed; do not duplicate the assistant message or terminal event.
             return
 
         execution.token_usage = dict(result.usage or {})
@@ -1244,6 +1392,7 @@ def start_executions() -> None:
 
     global _SHUTTING_DOWN
     _SHUTTING_DOWN = False
+    _DEFERRED_RESUMES.clear()
 
 
 async def shutdown_executions(timeout: float = 5.0) -> None:
@@ -1258,6 +1407,7 @@ async def shutdown_executions(timeout: float = 5.0) -> None:
     global _SHUTTING_DOWN
     _SHUTTING_DOWN = True
     tasks = [task for task in _TASKS.values() if not task.done()]
+    tasks.extend(task for task in _RESUME_DRAINS if not task.done())
     for task in tasks:
         task.cancel()
     if tasks:
@@ -1268,6 +1418,8 @@ async def shutdown_executions(timeout: float = 5.0) -> None:
                 extra={"task": task.get_name()},
             )
     _TASKS.clear()
+    _RESUME_DRAINS.clear()
+    _DEFERRED_RESUMES.clear()
 
 
 __all__ = ["ExecutionService", "shutdown_executions", "start_executions"]

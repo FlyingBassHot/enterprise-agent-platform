@@ -465,3 +465,170 @@ async def test_shutdown_is_bounded_for_stubborn_tasks(client: AsyncClient) -> No
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
     _TASKS.pop("stubborn-test", None)
+
+
+async def test_resolve_before_pause_commit_resumes(
+    client: AsyncClient,
+    admin: dict[str, str],
+    install_runtime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_apply_locked = ExecutionService._apply_result_locked
+    pause_blocked = asyncio.Event()
+    release_pause = asyncio.Event()
+    blocked = False
+
+    async def blocking_apply_locked(self, execution_id, result, sink):
+        nonlocal blocked
+        if result.status == "waiting_approval" and not blocked:
+            blocked = True
+            pause_blocked.set()
+            await release_pause.wait()
+        return await real_apply_locked(self, execution_id, result, sink)
+
+    monkeypatch.setattr(
+        ExecutionService, "_apply_result_locked", blocking_apply_locked
+    )
+
+    model = FakeModel(
+        [
+            {"tool_calls": [{"name": "wire", "arguments": {"amount": 1}}]},
+            {"content": "resumed after approval"},
+        ]
+    )
+    install_runtime(
+        model=model,
+        tools=FakeTools([make_tool("wire", "high", requires_approval=True)]),
+        loader=FakeLoader(make_snapshot(tool_names=["wire"])),
+    )
+
+    execution = await _create_execution(client, admin, input="needs approval")
+    await asyncio.wait_for(pause_blocked.wait(), 5)
+
+    # The worker has created the approval but has not committed the pause yet.
+    detail = (
+        await client.get(f"{API}/executions/{execution['id']}", headers=admin)
+    ).json()
+    assert detail["status"] == "running"
+    approval = next(
+        item for item in detail["approvals"] if item["status"] == "pending"
+    )
+    approved = await client.post(
+        f"{API}/approvals/{approval['id']}/approve",
+        headers=admin,
+        json={"comment": "ok"},
+    )
+    assert approved.status_code == 200, approved.text
+
+    release_pause.set()
+    finished = await _wait_for_status(
+        client, admin, execution["id"], {"completed"}, timeout=10
+    )
+    assert finished["output_text"] == "resumed after approval"
+    assert len(model.calls) == 2
+
+
+async def test_resolve_while_task_running_resumes(
+    client: AsyncClient,
+    admin: dict[str, str],
+    install_runtime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_apply = ExecutionService._apply_result
+    pause_committed = asyncio.Event()
+    release_task = asyncio.Event()
+    held = False
+
+    async def blocking_apply(self, execution_id, result, sink):
+        nonlocal held
+        await real_apply(self, execution_id, result, sink)
+        if result.status == "waiting_approval" and not held:
+            held = True
+            pause_committed.set()
+            await release_task.wait()
+
+    monkeypatch.setattr(ExecutionService, "_apply_result", blocking_apply)
+
+    model = FakeModel(
+        [
+            {"tool_calls": [{"name": "wire", "arguments": {"amount": 1}}]},
+            {"content": "resumed after approval"},
+        ]
+    )
+    install_runtime(
+        model=model,
+        tools=FakeTools([make_tool("wire", "high", requires_approval=True)]),
+        loader=FakeLoader(make_snapshot(tool_names=["wire"])),
+    )
+
+    execution = await _create_execution(client, admin, input="needs approval")
+    await asyncio.wait_for(pause_committed.wait(), 5)
+
+    # The pause is committed but the worker task is still running.
+    detail = (
+        await client.get(f"{API}/executions/{execution['id']}", headers=admin)
+    ).json()
+    assert detail["status"] == "waiting_approval"
+    approval = next(
+        item for item in detail["approvals"] if item["status"] == "pending"
+    )
+    approved = await client.post(
+        f"{API}/approvals/{approval['id']}/approve",
+        headers=admin,
+        json={"comment": "ok"},
+    )
+    assert approved.status_code == 200, approved.text
+
+    release_task.set()
+    finished = await _wait_for_status(
+        client, admin, execution["id"], {"completed"}, timeout=10
+    )
+    assert finished["output_text"] == "resumed after approval"
+    assert len(model.calls) == 2
+
+
+async def test_shutdown_cancel_during_result_apply_preserves_output(
+    client: AsyncClient,
+    admin: dict[str, str],
+    install_runtime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.execution.service import shutdown_executions, start_executions
+
+    real_apply = ExecutionService._apply_result
+    applying = asyncio.Event()
+    calls = 0
+
+    async def blocking_apply(self, execution_id, result, sink):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            applying.set()
+            # Shutdown cancels this await; the result already exists.
+            await asyncio.Event().wait()
+        return await real_apply(self, execution_id, result, sink)
+
+    monkeypatch.setattr(ExecutionService, "_apply_result", blocking_apply)
+
+    install_runtime(
+        model=FakeModel([{"content": "preserve me"}]), tools=FakeTools()
+    )
+    execution = await _create_execution(client, admin, input="finish")
+    await asyncio.wait_for(applying.wait(), 5)
+
+    try:
+        await shutdown_executions(timeout=2)
+    finally:
+        start_executions()
+
+    assert calls == 2
+    finished = await _wait_for_status(
+        client, admin, execution["id"], {"completed"}, timeout=5
+    )
+    assert finished["output_text"] == "preserve me"
+    events = (
+        await client.get(f"{API}/executions/{execution['id']}/events", headers=admin)
+    ).json()
+    types = [event["type"] for event in events]
+    assert "execution_completed" in types
+    assert "execution_cancelled" not in types

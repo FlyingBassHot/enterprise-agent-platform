@@ -711,6 +711,14 @@ async def test_reused_model_tool_call_id_requires_fresh_approval(checkpointer) -
     )
     assert done.status == "completed"
     assert len(tools.invocations) == 2
+    assert tools.invocations[0].tool_call_id != tools.invocations[1].tool_call_id
+    transcript_ids = [
+        call.id
+        for message in model.calls[-1]["messages"]
+        if message.role == "assistant"
+        for call in message.tool_calls
+    ]
+    assert len(transcript_ids) == len(set(transcript_ids)) == 2
 
 
 async def test_literal_braces_in_prompt_do_not_crash(checkpointer) -> None:
