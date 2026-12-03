@@ -18,6 +18,7 @@ from app.modules.tool.builtin.http import http_request_tool
 from app.modules.tool.builtin.plan import update_plan_tool
 from app.modules.tool.builtin.search import web_search_tool
 from app.modules.tool.builtin.time import current_time_tool
+from app.modules.tool.builtin.tool_search import search_tools_tool
 
 TOOL_NAMES = (
     "platform_current_time",
@@ -26,7 +27,10 @@ TOOL_NAMES = (
     "platform_http_request",
     "platform_calculator",
     "platform_web_search",
+    "platform_search_tools",
 )
+
+SEARCH_TOOL_NAME = "platform_search_tools"
 
 # L1 baseline: code-owned capabilities every Agent gets unless the platform
 # disables the descriptor. Time is deliberately absent: it is L0 context.
@@ -36,6 +40,7 @@ BASELINE_TOOL_NAMES = (
     "platform_http_request",
     "platform_web_search",
     "platform_calculator",
+    SEARCH_TOOL_NAME,
 )
 
 _CALLABLE = Callable[[dict[str, Any], Any], Awaitable[Any]]
@@ -109,6 +114,35 @@ _SEARCH_OUTPUT: dict[str, Any] = {
         },
     },
     "required": ["query", "count", "results"],
+}
+
+_SEARCH_TOOLS_OUTPUT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "query": {"type": "string"},
+        "count": {"type": "integer"},
+        "tools": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "display_name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "risk_level": {"type": "string"},
+                    "source_type": {"type": "string"},
+                },
+                "required": [
+                    "name",
+                    "display_name",
+                    "description",
+                    "risk_level",
+                    "source_type",
+                ],
+            },
+        },
+    },
+    "required": ["query", "count", "tools"],
 }
 
 
@@ -346,6 +380,41 @@ def build_descriptors() -> list[ToolDescriptor]:
             requires_approval=False,
             enabled=True,
         ),
+        ToolDescriptor(
+            name=SEARCH_TOOL_NAME,
+            description=(
+                "在当前 Agent 已授权的高阶工具中检索。需要某项外部能力但工具列表里"
+                "没有时，先用本工具查找；命中工具会在下一轮自动加入可用工具列表。"
+                "查询用自然语言描述任务，不要用它调用业务工具。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "description": "描述需要的能力或任务，例如：查询订单数据库",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10,
+                        "description": "最多返回多少个候选工具",
+                    },
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+            output_schema=_SEARCH_TOOLS_OUTPUT,
+            version="1.0.0",
+            source_type="native",
+            risk_level="low",
+            timeout_seconds=5,
+            permission_scope=[],
+            requires_approval=False,
+            enabled=True,
+        ),
     ]
 
 
@@ -357,6 +426,7 @@ def tool_handlers() -> dict[str, _CALLABLE]:
         "platform_http_request": http_request_tool,
         "platform_calculator": calculator_tool,
         "platform_web_search": web_search_tool,
+        SEARCH_TOOL_NAME: search_tools_tool,
     }
 
 

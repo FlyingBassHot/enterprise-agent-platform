@@ -21,6 +21,7 @@ from app.core.contracts import (
 from app.core.plan import PLAN_TOOL_NAME, normalize_plan
 from app.modules.runtime.context import render_platform_context
 from app.modules.runtime.service import RuntimeService
+from app.modules.tool.builtin import SEARCH_TOOL_NAME
 from tests.test_runtime import (
     USER,
     FakeModel,
@@ -924,6 +925,82 @@ async def test_baseline_tool_executes_with_pinned_agent_tools(checkpointer) -> N
         if event["type"] == "tool_call_completed"
     ]
     assert completed and completed[0]["status"] == "success"
+
+
+class DiscoveringTools(FakeTools):
+    async def execute(self, invocation, user):  # type: ignore[no-untyped-def]
+        if invocation.tool_name == SEARCH_TOOL_NAME:
+            self.invocations.append(invocation)
+            return ToolExecutionResult(
+                ok=True,
+                status="success",
+                output={
+                    "query": invocation.arguments.get("query", ""),
+                    "count": 1,
+                    "tools": [
+                        {
+                            "name": "calc",
+                            "display_name": "calc",
+                            "description": "calculator",
+                            "risk_level": "low",
+                            "source_type": "native",
+                        }
+                    ],
+                },
+                duration_ms=1,
+            )
+        return await super().execute(invocation, user)
+
+
+async def test_search_tools_discovers_and_executes_authorized_tool(checkpointer) -> None:  # noqa: F811
+    from app.modules.tool.builtin import build_descriptors
+
+    sink = FakeSink()
+    echo = make_tool("echo", "low")
+    calc = make_tool("calc", "low")
+    tools = DiscoveringTools([echo, calc, *build_descriptors()])
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "id": "search-1",
+                        "name": SEARCH_TOOL_NAME,
+                        "arguments": {"query": "calculator"},
+                    }
+                ]
+            },
+            {
+                "tool_calls": [
+                    {"id": "calc-1", "name": "calc", "arguments": {"expression": "2+3"}}
+                ]
+            },
+            {"content": "done"},
+        ]
+    )
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-discovery",
+        snapshot=make_snapshot(
+            tool_names=[echo.name],
+            tool_versions={echo.name: echo.version},
+        ),
+        user=USER,
+        user_text="calculate",
+    )
+
+    assert result.status == "completed"
+    assert [invocation.tool_name for invocation in tools.invocations] == [
+        SEARCH_TOOL_NAME,
+        "calc",
+    ]
+    assert "calc" in model.calls[1]["tools"]
 
 
 class IncrementingTools(FakeTools):

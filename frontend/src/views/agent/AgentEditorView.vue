@@ -33,6 +33,7 @@ interface ToolOption {
   risk_level: string
   source_type: string
   requires_approval: boolean
+  is_baseline: boolean
 }
 
 const route = useRoute()
@@ -108,14 +109,32 @@ const promptVariables = computed(() => selectedPromptVersion.value?.variables ||
 
 const selectableTools = computed(() => {
   const selected = new Set(config.value.tools)
-  return tools.value.filter((tool) => tool.enabled || selected.has(tool.name))
+  return tools.value.filter(
+    (tool) =>
+      !isPlatformManaged(tool) && (tool.enabled || selected.has(tool.name)),
+  )
 })
 
 const selectedToolList = computed(() =>
   config.value.tools
     .map((toolName) => tools.value.find((tool) => tool.name === toolName))
-    .filter((tool): tool is ToolOption => Boolean(tool)),
+    .filter(
+      (tool): tool is ToolOption =>
+        tool !== undefined && !isPlatformManaged(tool),
+    ),
 )
+
+function isPlatformManaged(tool: ToolOption): boolean {
+  return tool.is_baseline || tool.name.startsWith('platform_')
+}
+
+function stripPlatformToolSelections(): void {
+  const managed = new Set(
+    tools.value.filter(isPlatformManaged).map((tool) => tool.name),
+  )
+  if (!managed.size) return
+  config.value.tools = config.value.tools.filter((name) => !managed.has(name))
+}
 
 const selectableKnowledgeBases = computed(() => {
   const selected = new Set(config.value.knowledge_base_ids)
@@ -220,6 +239,7 @@ async function loadOptions() {
   promptsLoading.value = false
 
   if (toolResult.status === 'fulfilled') tools.value = toolResult.value
+  stripPlatformToolSelections()
   toolsLoading.value = false
 
   if (knowledgeResult.status === 'fulfilled') knowledgeBases.value = knowledgeResult.value
@@ -296,6 +316,7 @@ async function loadAgent(id: string) {
     name.value = data.name
     description.value = data.description
     config.value = structuredClone(data.draft_config)
+    stripPlatformToolSelections()
     await loadPromptVersions(data.draft_config.prompt.prompt_id)
     syncPromptVariables()
   } catch (err) {
@@ -327,6 +348,7 @@ async function saveDraft(silent = false): Promise<boolean> {
     return false
   }
   if (!validateForm()) return false
+  stripPlatformToolSelections()
   saving.value = true
   try {
     const payload = {
@@ -699,6 +721,9 @@ onMounted(async () => {
             </div>
           </el-option>
         </el-select>
+        <div class="inline-hint muted">
+          基础能力由平台内置并始终启用，无需在此选择。
+        </div>
         <div v-if="selectedToolList.length" class="tool-chips">
           <div v-for="tool in selectedToolList" :key="tool.name" class="tool-chip">
             <span class="tool-name">{{ tool.display_name || tool.name }}</span>
@@ -710,8 +735,8 @@ onMounted(async () => {
             <el-tag v-if="!tool.enabled" size="small" type="info" effect="plain">已停用</el-tag>
           </div>
         </div>
-        <div v-if="!toolsLoading && !tools.length" class="inline-hint muted">
-          暂无可用工具。
+        <div v-if="!toolsLoading && !selectableTools.length" class="inline-hint muted">
+          暂无扩展工具；基础能力始终可用。
         </div>
       </div>
 

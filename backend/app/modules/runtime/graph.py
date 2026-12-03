@@ -46,7 +46,7 @@ from app.modules.runtime.context import (
     tool_error_content,
     truncate_tool_output,
 )
-from app.modules.tool.builtin import BASELINE_TOOL_NAMES
+from app.modules.tool.builtin import BASELINE_TOOL_NAMES, SEARCH_TOOL_NAME
 
 if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
@@ -415,9 +415,14 @@ def build_agent_graph(
         execution_id = state.get("execution_id", "")
         pending: list[dict[str, Any]] = list(state.get("pending_tool_calls") or [])
         messages = list(state.get("messages", []))
-        bound_tools = set(snapshot.tool_names)
+        discovered = list(state.get("discovered_tool_names") or [])
+        bound_tools = set(snapshot.tool_names) | set(discovered)
 
         pinned_versions = dict(snapshot.tool_versions or {})
+        stored_descriptors = [
+            ToolDescriptor.model_validate(raw)
+            for raw in state.get("tool_descriptors") or []
+        ]
         descriptor_map: dict[str, Any] = {}
         plan = list(state.get("plan") or [])
         plan_changed = False
@@ -426,12 +431,13 @@ def build_agent_graph(
         no_progress = False
         if pending:
             pending_names = {str(call.get("name")) for call in pending}
-            stored = state.get("tool_descriptors") or []
-            for raw in stored:
-                descriptor = ToolDescriptor.model_validate(raw)
+            for descriptor in stored_descriptors:
                 if descriptor.name not in pending_names:
                     continue
-                if descriptor.name not in BASELINE_TOOL_NAMES:
+                if (
+                    descriptor.name not in BASELINE_TOOL_NAMES
+                    and descriptor.name not in discovered
+                ):
                     if pinned_versions and pinned_versions.get(descriptor.name) != descriptor.version:
                         continue
                 descriptor_map[descriptor.name] = descriptor
@@ -646,6 +652,7 @@ def build_agent_graph(
                         user_id=user.user_id,
                         agent_id=snapshot.agent_id,
                         approved=True,
+                        allowed_tool_names=sorted(bound_tools),
                     ),
                     user,
                 )
@@ -813,6 +820,29 @@ def build_agent_graph(
                     "error": result_error,
                 },
             )
+            if ok and name == SEARCH_TOOL_NAME and isinstance(output, dict):
+                wanted = [
+                    str(item.get("name"))
+                    for item in output.get("tools") or []
+                    if isinstance(item, dict) and item.get("name")
+                ]
+                known = {descriptor.name for descriptor in stored_descriptors}
+                new_names = [
+                    candidate
+                    for candidate in dict.fromkeys(wanted)
+                    if candidate not in known
+                ]
+                if new_names:
+                    try:
+                        found = await tool_gateway.describe(new_names, user)
+                    except Exception:  # noqa: BLE001 - stale results are not fatal
+                        found = []
+                    for descriptor in found:
+                        if descriptor.enabled and descriptor.name not in known:
+                            stored_descriptors.append(descriptor)
+                            descriptor_map[descriptor.name] = descriptor
+                            discovered.append(descriptor.name)
+                            known.add(descriptor.name)
             if ok and name == PLAN_TOOL_NAME and isinstance(output, dict):
                 normalized = normalize_plan(output.get("plan"))
                 if normalized is not None and normalized != plan:
@@ -829,6 +859,10 @@ def build_agent_graph(
             "pending_tool_calls": [],
             "error": None,
             "tool_call_counts": tool_counts,
+            "tool_descriptors": [
+                descriptor.model_dump() for descriptor in stored_descriptors
+            ],
+            "discovered_tool_names": discovered,
         }
         if plan_changed:
             update["plan"] = plan

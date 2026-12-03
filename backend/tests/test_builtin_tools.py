@@ -18,6 +18,7 @@ from app.modules.execution.service import _TASKS
 from app.modules.runtime.checkpoint import close_checkpointer
 from app.modules.tool.builtin import (
     BASELINE_TOOL_NAMES,
+    SEARCH_TOOL_NAME,
     TOOL_NAMES,
     effective_tool_names,
     register_builtin_tools,
@@ -467,6 +468,7 @@ def test_baseline_names_exclude_time_and_preserve_order() -> None:
         "platform_http_request",
         "platform_web_search",
         "platform_calculator",
+        SEARCH_TOOL_NAME,
     ]
     assert effective_tool_names(["echo", PLAN_TOOL_NAME]) == [
         *BASELINE_TOOL_NAMES,

@@ -107,6 +107,10 @@ START → agent(decide) ──有 tool_calls──→ tools(act) → agent …
 
 **L1 基线工具**：每次执行的有效工具集 = `BASELINE_TOOL_NAMES` ∪ Agent 绑定工具（去重）。基线为 `update_plan` / `read_artifact` / `http_request` / `web_search` / `calculator`，所有 Agent 默认可用，不需要逐条绑定；基线 descriptor 不参与 `snapshot.tool_versions` 的版本过滤（版本随平台代码），Agent 绑定工具仍按快照版本校验。基线调用同样经过权限、审批、超时与审计。
 
+基线不提供 per-Agent 开关：它是平台标准库，而不是可选插件。工具管理页只展示扩展工具（MCP、HTTP、领域插件）；Agent 编辑器不提供基线勾选。
+
+**工具发现（`platform_search_tools`）**：这是控制面工具，不是业务工具。候选范围严格限定为 Agent 已绑定工具 + 同一 MCP server 的其他工具；基线工具不参与检索。检索在进程内用轻量词法打分（名称/描述，中英文 token），返回 top-k 精简结果；命中的工具写入本次执行的 `discovered_tool_names`，下一轮模型调用才注入完整 schema。整个过程不额外调用 LLM，也不遍历全量工具目录。
+
 ---
 
 ## 6. 终止判定（顺序固定）
@@ -200,7 +204,8 @@ Environment 回答"这次运行在什么环境里工作"，Tool 回答"能做什
 **不变量 I17**：同一批 tool_call 并发执行（`tool_max_parallel` 为进程/事件循环级共享上限，而非每批）；tool 消息、`tool_call_completed`、计划更新严格按调用顺序处理；审批在任何执行之前逐条解析；任一子调用异常不会遗弃仍在运行的兄弟调用。
 **不变量 I18**：计划提醒在转录中唯一，且位置固定；计划不变时投影前缀逐字节稳定。
 **不变量 I20**：L0 平台上下文每次模型调用实时注入且不进入 checkpoint；provider 的非 JSON/非 SSE/空流响应必须显式失败，不得记为成功。
-**不变量 I21**：基线工具自动进入每次执行的有效工具集，无需 Agent 绑定；其 descriptor 不受快照版本过滤，但仍执行权限、审批、超时与审计策略。
+**不变量 I21**：基线工具自动进入每次执行的有效工具集，无需 Agent 绑定；其 descriptor 不受快照版本过滤，但仍执行权限、审批、超时与审计策略。基线没有 per-Agent 开关，工具管理面不展示基线。
+**不变量 I22**：工具发现只能返回当前 Agent 已授权范围内的工具；发现结果不直接执行，完整 schema 仅在下一轮注入，且仍受权限、审批、超时与审计约束。
 
 ## 8. 观察与错误契约
 
@@ -375,3 +380,5 @@ Verifier 通过 `VerifierGateway` 注入，runtime 不 import 领域模块；实
 | 2026-12-02 | 二次并发审查修复：tool_call_id 摄取时去重、签名计数门禁、审批前镜像重复检查、策略枚举 JSON 化、关闭等待有上限、并发信号量全局共享 |
 | 2026-12-02 | L0 平台上下文实时注入；provider 非 JSON/非 SSE/空流改为显式失败（不变量 I20） |
 | 2026-12-02 | L1 基线工具集（plan/read_artifact/http/web_search/calculator）自动注入；新增 calculator 与可配置 SearXNG web_search（不变量 I21） |
+| 2026-12-03 | 工具管理面只展示扩展工具；Agent 编辑器隐藏并清理基线选择；明确不做 per-Agent 基线开关 |
+| 2026-12-03 | 新增 `platform_search_tools` 控制面工具：授权范围内本地检索、延迟注入 schema（不变量 I22） |

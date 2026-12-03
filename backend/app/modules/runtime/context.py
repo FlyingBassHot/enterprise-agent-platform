@@ -40,6 +40,8 @@ class AgentState(TypedDict, total=False):
     # Tool descriptors are resolved once per run so every turn sees the same
     # tool prefix (provider prompt caching) and the loop spends no DB roundtrip.
     tool_descriptors: list[dict[str, Any]]
+    # High-level tools added by platform_search_tools; authorized for this run.
+    discovered_tool_names: list[str]
     # Current iteration budget; resume may raise it.
     max_iterations: int
     # Last-resort token cap for this execution; resume may raise it.

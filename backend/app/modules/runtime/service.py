@@ -227,6 +227,7 @@ class RuntimeService:
             "final_output": None,
             "error": None,
             "tool_descriptors": [descriptor.model_dump() for descriptor in descriptors],
+            "discovered_tool_names": [],
             "max_iterations": int(
                 snapshot.max_iterations or settings.execution_max_iterations
             ),

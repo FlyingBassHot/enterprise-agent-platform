@@ -260,6 +260,7 @@ export interface ToolInfo {
   permission_scope: string[]
   requires_approval: boolean
   enabled: boolean
+  is_baseline: boolean
   config: Record<string, unknown>
   sensitive_fields: string[]
   created_by: string | null

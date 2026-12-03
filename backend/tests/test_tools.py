@@ -777,3 +777,44 @@ async def test_developer_cannot_create_http_tools(
         },
     )
     assert response.status_code == 403
+
+
+async def test_tool_search_respects_agent_scope(clean_db) -> None:
+    service = ToolService(clean_db)
+
+    def make_tool(name: str, source: str, server_id: str | None, description: str) -> Tool:
+        return Tool(
+            name=name,
+            display_name=name,
+            description=description,
+            source_type=source,
+            enabled=True,
+            config={"server_id": server_id} if server_id else {},
+            input_schema={},
+            output_schema={},
+            risk_level="low",
+            timeout_seconds=5,
+            permission_scope=[],
+            requires_approval=False,
+            sensitive_fields=[],
+        )
+
+    clean_db.add_all(
+        [
+            make_tool("mcp__s1__bound", "mcp", "s1", "bound order tool"),
+            make_tool("mcp__s1__sibling", "mcp", "s1", "order lookup sibling"),
+            make_tool("mcp__s2__other", "mcp", "s2", "order other server"),
+            make_tool("native_bound", "native", None, "order native tool"),
+        ]
+    )
+    await clean_db.flush()
+
+    result = await service._search_tools(
+        {"query": "order"},
+        _actor(),
+        ["mcp__s1__bound", "native_bound"],
+    )
+
+    names = {item["name"] for item in result["tools"]}
+    assert names == {"mcp__s1__bound", "mcp__s1__sibling", "native_bound"}
+    assert "mcp__s2__other" not in names

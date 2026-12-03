@@ -101,6 +101,9 @@ const canManageMcp = computed(
 
 const filteredTools = computed(() =>
   tools.value.filter((tool) => {
+    // L1 baseline and platform-internal tools are always on; this page manages
+    // extensions only.
+    if (tool.is_baseline || tool.name.startsWith('platform_')) return false
     if (sourceFilter.value !== 'all' && tool.source_type !== sourceFilter.value) return false
     if (enabledFilter.value === 'enabled' && !tool.enabled) return false
     if (enabledFilter.value === 'disabled' && tool.enabled) return false
@@ -156,7 +159,7 @@ function describeError(value: unknown): string {
 }
 
 function sourceLabel(source: string): string {
-  if (source === 'native') return '原生注册'
+  if (source === 'native') return '代码注册'
   if (source === 'http') return 'HTTP 声明式'
   return source
 }
@@ -640,7 +643,7 @@ onMounted(() => {
 
 <template>
   <div class="page-stack">
-    <PageHeader title="工具管理" subtitle="工具注册表、风险与权限治理、声明式 HTTP 工具与 MCP 服务">
+    <PageHeader title="工具管理" subtitle="扩展工具、HTTP 与 MCP 服务；平台基础能力不在此处管理">
       <template #actions>
         <el-button
           :loading="activeTab === 'mcp' ? mcpLoading : loading"
@@ -673,7 +676,7 @@ onMounted(() => {
       type="info"
       :closable="false"
       show-icon
-      title="原生工具由代码/插件注册（重启或同步时自动入库），此处仅支持查看、启停与测试；HTTP 工具可在此创建和编辑。"
+      title="基础能力（计划、附件、HTTP、搜索、计算）由平台内置并始终启用，不在此管理。此处只管理扩展工具：MCP、HTTP 与领域插件工具。"
     />
 
     <el-alert v-if="activeTab === 'tools' && error" type="error" :closable="false" show-icon :title="error">
@@ -682,7 +685,7 @@ onMounted(() => {
 
     <div class="card">
       <el-tabs v-model="activeTab">
-        <el-tab-pane label="工具注册表" name="tools">
+        <el-tab-pane label="扩展工具" name="tools">
           <div class="toolbar filter-bar">
         <div class="filter-group">
           <el-select v-model="sourceFilter" size="small" class="filter-select">
@@ -780,7 +783,7 @@ onMounted(() => {
           </template>
         </el-table-column>
         <template #empty>
-          <el-empty description="暂无工具" :image-size="80" />
+          <el-empty description="暂无扩展工具" :image-size="80" />
         </template>
       </el-table>
         </el-tab-pane>

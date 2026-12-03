@@ -243,6 +243,9 @@ class ToolInvocation(BaseModel):
     user_id: str
     agent_id: str | None = None
     approved: bool = False
+    # Authorized high-level tools for this execution (bound + discovered).
+    # Used by the tool-search control tool; never trusted from the model.
+    allowed_tool_names: list[str] = Field(default_factory=list)
 
 
 class ToolContext(BaseModel):
