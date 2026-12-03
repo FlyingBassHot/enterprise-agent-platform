@@ -206,7 +206,10 @@ def build_agent_graph(
             ChatMessage(
                 role="system",
                 content=render_platform_context(
-                    user=user, execution_id=execution_id, snapshot=snapshot
+                    user=user,
+                    execution_id=execution_id,
+                    snapshot=snapshot,
+                    memory=state.get("memory_context", ""),
                 ),
             )
         )
@@ -652,7 +655,6 @@ def build_agent_graph(
                         user_id=user.user_id,
                         agent_id=snapshot.agent_id,
                         approved=True,
-                        allowed_tool_names=sorted(bound_tools),
                     ),
                     user,
                 )

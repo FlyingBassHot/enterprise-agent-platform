@@ -409,8 +409,8 @@ def build_descriptors() -> list[ToolDescriptor]:
         ToolDescriptor(
             name=SEARCH_TOOL_NAME,
             description=(
-                "在当前 Agent 已授权的高阶工具中检索。需要某项外部能力但工具列表里"
-                "没有时，先用本工具查找；命中工具会在下一轮自动加入可用工具列表。"
+                "在平台已启用的扩展工具中检索。需要某项外部能力但工具列表里没有时，"
+                "先用本工具查找；命中工具会在下一轮自动加入可用工具列表。"
                 "查询用自然语言描述任务，不要用它调用业务工具。"
             ),
             input_schema={

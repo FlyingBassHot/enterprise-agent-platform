@@ -5,7 +5,6 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, View } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
-import client from '@/api/client'
 import { agentsApi, knowledgeApi, modelsApi, promptsApi, skillsApi, usersApi, workflowApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
 import type {
@@ -23,18 +22,6 @@ import type {
   WorkflowInfo,
 } from '@/types/api'
 import { formatDate, shortId } from '@/utils/format'
-
-interface ToolOption {
-  id: string
-  name: string
-  display_name: string
-  description: string
-  enabled: boolean
-  risk_level: string
-  source_type: string
-  requires_approval: boolean
-  is_baseline: boolean
-}
 
 const route = useRoute()
 const router = useRouter()
@@ -59,8 +46,6 @@ const promptsLoading = ref(false)
 const promptVersions = ref<PromptVersion[]>([])
 const promptVersionsLoading = ref(false)
 const promptVersionsPromptId = ref('')
-const tools = ref<ToolOption[]>([])
-const toolsLoading = ref(false)
 const knowledgeBases = ref<KnowledgeBaseInfo[]>([])
 const knowledgeLoading = ref(false)
 const skills = ref<SkillInfo[]>([])
@@ -106,35 +91,6 @@ const selectedPromptVersion = computed(() => {
 })
 
 const promptVariables = computed(() => selectedPromptVersion.value?.variables || [])
-
-const selectableTools = computed(() => {
-  const selected = new Set(config.value.tools)
-  return tools.value.filter(
-    (tool) =>
-      !isPlatformManaged(tool) && (tool.enabled || selected.has(tool.name)),
-  )
-})
-
-const selectedToolList = computed(() =>
-  config.value.tools
-    .map((toolName) => tools.value.find((tool) => tool.name === toolName))
-    .filter(
-      (tool): tool is ToolOption =>
-        tool !== undefined && !isPlatformManaged(tool),
-    ),
-)
-
-function isPlatformManaged(tool: ToolOption): boolean {
-  return tool.is_baseline || tool.name.startsWith('platform_')
-}
-
-function stripPlatformToolSelections(): void {
-  const managed = new Set(
-    tools.value.filter(isPlatformManaged).map((tool) => tool.name),
-  )
-  if (!managed.size) return
-  config.value.tools = config.value.tools.filter((name) => !managed.has(name))
-}
 
 const selectableKnowledgeBases = computed(() => {
   const selected = new Set(config.value.knowledge_base_ids)
@@ -209,16 +165,14 @@ function describeError(value: unknown): string {
 async function loadOptions() {
   modelsLoading.value = true
   promptsLoading.value = true
-  toolsLoading.value = true
   knowledgeLoading.value = true
   skillsLoading.value = true
   workflowsLoading.value = true
 
-  const [modelResult, promptResult, toolResult, knowledgeResult, skillResult, workflowResult] =
+  const [modelResult, promptResult, knowledgeResult, skillResult, workflowResult] =
     await Promise.allSettled([
       modelsApi.configs(),
       promptsApi.list(),
-      client.get<ToolOption[]>('/tools').then((response) => response.data),
       knowledgeApi.listBases(),
       skillsApi.list(),
       workflowApi.list(),
@@ -237,10 +191,6 @@ async function loadOptions() {
 
   if (promptResult.status === 'fulfilled') prompts.value = promptResult.value
   promptsLoading.value = false
-
-  if (toolResult.status === 'fulfilled') tools.value = toolResult.value
-  stripPlatformToolSelections()
-  toolsLoading.value = false
 
   if (knowledgeResult.status === 'fulfilled') knowledgeBases.value = knowledgeResult.value
   knowledgeLoading.value = false
@@ -316,7 +266,6 @@ async function loadAgent(id: string) {
     name.value = data.name
     description.value = data.description
     config.value = structuredClone(data.draft_config)
-    stripPlatformToolSelections()
     await loadPromptVersions(data.draft_config.prompt.prompt_id)
     syncPromptVariables()
   } catch (err) {
@@ -348,7 +297,6 @@ async function saveDraft(silent = false): Promise<boolean> {
     return false
   }
   if (!validateForm()) return false
-  stripPlatformToolSelections()
   saving.value = true
   try {
     const payload = {
@@ -694,50 +642,11 @@ onMounted(async () => {
       <div class="card">
         <div class="section-head">
           <h3>工具</h3>
-          <span class="muted">仅可调用已启用且当前用户有权访问的工具</span>
+          <span class="muted">扩展工具由模型按需发现，无需逐个绑定</span>
         </div>
-        <el-select
-          v-model="config.tools"
-          multiple
-          filterable
-          :loading="toolsLoading"
-          placeholder="选择允许调用的工具"
-          class="full"
-        >
-          <el-option
-            v-for="tool in selectableTools"
-            :key="tool.id"
-            :label="tool.display_name || tool.name"
-            :value="tool.name"
-          >
-            <div class="option-row">
-              <span>{{ tool.display_name || tool.name }}</span>
-              <span class="mono muted">{{ tool.name }}</span>
-              <StatusTag :status="tool.risk_level" />
-              <el-tag v-if="tool.requires_approval" size="small" type="warning" effect="plain">
-                需审批
-              </el-tag>
-              <el-tag v-if="!tool.enabled" size="small" type="info" effect="plain">已停用</el-tag>
-            </div>
-          </el-option>
-        </el-select>
-        <div class="inline-hint muted">
-          基础能力由平台内置并始终启用，无需在此选择。
-        </div>
-        <div v-if="selectedToolList.length" class="tool-chips">
-          <div v-for="tool in selectedToolList" :key="tool.name" class="tool-chip">
-            <span class="tool-name">{{ tool.display_name || tool.name }}</span>
-            <span class="mono muted">{{ tool.name }}</span>
-            <StatusTag :status="tool.risk_level" />
-            <el-tag v-if="tool.requires_approval" size="small" type="warning" effect="plain">
-              审批
-            </el-tag>
-            <el-tag v-if="!tool.enabled" size="small" type="info" effect="plain">已停用</el-tag>
-          </div>
-        </div>
-        <div v-if="!toolsLoading && !selectableTools.length" class="inline-hint muted">
-          暂无扩展工具；基础能力始终可用。
-        </div>
+        <p class="inline-hint muted">
+          基础能力始终启用；扩展工具通过工具发现自动加载，不能在此手动选择。
+        </p>
       </div>
 
       <div class="card">

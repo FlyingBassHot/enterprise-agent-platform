@@ -349,7 +349,6 @@ class ToolService(ToolGateway):
             agent_id=invocation.agent_id,
             approved=invocation.approved,
             tool_call_id=invocation.tool_call_id,
-            allowed_tool_names=invocation.allowed_tool_names,
         )
 
     async def list_execution_records(self, execution_id: str) -> list[ToolExecutionOut]:
@@ -395,7 +394,6 @@ class ToolService(ToolGateway):
         approved: bool = False,
         enforce_scope: bool = True,
         tool_call_id: str | None = None,
-        allowed_tool_names: Sequence[str] = (),
     ) -> ToolExecutionResult:
         started = time.perf_counter()
         masked = mask_arguments(arguments, tool.sensitive_fields or [])
@@ -491,7 +489,6 @@ class ToolService(ToolGateway):
                     execution_id,
                     agent_id,
                     timeout_seconds,
-                    allowed_tool_names,
                 ),
                 timeout=timeout_seconds,
             )
@@ -560,13 +557,12 @@ class ToolService(ToolGateway):
         self,
         arguments: dict[str, Any],
         user: UserContext,
-        allowed_tool_names: Sequence[str],
     ) -> dict[str, Any]:
-        """Rank authorized high-level tools for the tool-search control call.
+        """Rank enabled extension tools globally; basics stay out of the search.
 
-        Basics are excluded (they are always available), and only tools the
-        Agent is authorized for are candidates: its bound tools plus tools from
-        MCP servers it already uses.
+        Tool ownership no longer gates discovery. The user access policy and the
+        tool's own permission scope still filter candidates, so private tools do
+        not leak into another user's result set.
         """
 
         query = str(arguments.get("query") or "").strip()
@@ -578,43 +574,18 @@ class ToolService(ToolGateway):
             raise ToolExecutionError("limit must be an integer") from exc
         limit = max(1, min(10, limit))
 
-        names = [
-            name
-            for name in dict.fromkeys(allowed_tool_names)
-            if name and name not in BASELINE_TOOL_NAMES
-        ]
-        if not names:
-            raise ToolExecutionError(
-                "tool search requires an Agent tool scope; no authorized tools"
-            )
-
-        bound = await self.repo.get_many_by_names(names)
-        authorized_servers = {
-            str((tool.config or {}).get("server_id"))
-            for tool in bound.values()
-            if tool.source_type == ToolSourceType.MCP.value
-            and (tool.config or {}).get("server_id")
-        }
         all_tools = await self.repo.list_tools()
-        candidates: dict[str, Tool] = {}
-        for tool in all_tools:
-            if not tool.enabled or tool.name in BASELINE_TOOL_NAMES:
-                continue
-            if tool.name in names:
-                candidates[tool.name] = tool
-                continue
-            if (
-                tool.source_type == ToolSourceType.MCP.value
-                and str((tool.config or {}).get("server_id")) in authorized_servers
-            ):
-                candidates[tool.name] = tool
-
-        grants = await self.repo.grants_for_tools(
-            [tool.id for tool in candidates.values()]
-        )
+        candidates = [
+            tool
+            for tool in all_tools
+            if tool.enabled
+            and tool.name not in BASELINE_TOOL_NAMES
+            and tool.name != SEARCH_TOOL_NAME
+        ]
+        grants = await self.repo.grants_for_tools([tool.id for tool in candidates])
         eligible = [
             tool
-            for tool in candidates.values()
+            for tool in candidates
             if self._decide_access(tool, user, grants.get(tool.id, [])).allowed
         ]
         ranked = sorted(
@@ -642,10 +613,9 @@ class ToolService(ToolGateway):
         execution_id: str | None,
         agent_id: str | None,
         timeout_seconds: float,
-        allowed_tool_names: Sequence[str] = (),
     ) -> Any:
         if tool.name == SEARCH_TOOL_NAME:
-            return await self._search_tools(arguments, user, allowed_tool_names)
+            return await self._search_tools(arguments, user)
         if tool.source_type == ToolSourceType.NATIVE.value:
             entry = native_registry.get(tool.name)
             if entry is None:

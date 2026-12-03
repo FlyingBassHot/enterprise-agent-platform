@@ -31,6 +31,7 @@ from app.core.contracts import (
     VerifierGateway,
 )
 from app.core.logging import get_logger
+from app.modules.memory.service import MemoryService
 from app.modules.runtime.checkpoint import get_checkpointer
 from app.modules.runtime.context import (
     AgentState,
@@ -72,6 +73,7 @@ class RuntimeService:
         task_gateway: TaskGateway | None = None,
         verifier_gateway: VerifierGateway | None = None,
         environment_gateway: EnvironmentGateway | None = None,
+        memory_gateway: MemoryService | None = None,
     ) -> None:
         self.model_gateway = model_gateway
         self.tool_gateway = tool_gateway
@@ -81,6 +83,7 @@ class RuntimeService:
         self.task_gateway = task_gateway
         self.verifier_gateway = verifier_gateway
         self.environment_gateway = environment_gateway
+        self.memory_gateway = memory_gateway
         self._checkpointer = checkpointer
 
     async def _resolve_checkpointer(self) -> Any:
@@ -150,6 +153,14 @@ class RuntimeService:
         variables: dict[str, Any] | None = None,
     ) -> RuntimeResult:
         snapshot = with_baseline_tools(snapshot)
+        memory_context = ""
+        if self.memory_gateway is not None:
+            try:
+                memory_context = await self.memory_gateway.context_for(
+                    user.user_id, user_text
+                )
+            except Exception:  # noqa: BLE001 - memory must not block a run
+                logger.exception("failed to load long-term memory")
         skills = await self._resolve_skills(snapshot, user)
         chunks: list[RetrievalChunk] = []
         if snapshot.retrieval_enabled and snapshot.knowledge_base_ids and user_text.strip():
@@ -228,6 +239,7 @@ class RuntimeService:
             "error": None,
             "tool_descriptors": [descriptor.model_dump() for descriptor in descriptors],
             "discovered_tool_names": [],
+            "memory_context": memory_context,
             "max_iterations": int(
                 snapshot.max_iterations or settings.execution_max_iterations
             ),

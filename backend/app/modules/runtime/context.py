@@ -42,6 +42,8 @@ class AgentState(TypedDict, total=False):
     tool_descriptors: list[dict[str, Any]]
     # High-level tools added by platform_search_tools; authorized for this run.
     discovered_tool_names: list[str]
+    # Long-term memory block resolved once per run; empty when absent.
+    memory_context: str
     # Current iteration budget; resume may raise it.
     max_iterations: int
     # Last-resort token cap for this execution; resume may raise it.
@@ -285,6 +287,7 @@ def render_platform_context(
     execution_id: str,
     snapshot: AgentSnapshot,
     now: datetime | None = None,
+    memory: str = "",
 ) -> str:
     """The L0 block: facts the platform already knows, injected per model call.
 
@@ -311,7 +314,7 @@ def render_platform_context(
             f"- 执行: {_inline(execution_id)}",
             f"- Agent: {_inline(snapshot.agent_name)} v{snapshot.version}",
         ]
-    )
+    ) + (f"\n\n{memory}" if memory.strip() else "")
 
 
 def to_chat_messages(messages: Sequence[dict[str, Any]]) -> list[ChatMessage]:

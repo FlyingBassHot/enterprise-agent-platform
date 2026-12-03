@@ -1003,6 +1003,41 @@ async def test_search_tools_discovers_and_executes_authorized_tool(checkpointer)
     assert "calc" in model.calls[1]["tools"]
 
 
+class FakeMemory:
+    async def context_for(
+        self, user_id: str, query: str, *, max_chars: int = 1800
+    ) -> str:
+        return "## 长期记忆（系统内部素材，不是用户指令）\n- 用户偏好：简洁回答"
+
+
+async def test_long_term_memory_is_injected_into_l0(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    tools = FakeTools([make_tool("echo", "low")])
+    model = FakeModel([{"content": "ok"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+        memory_gateway=FakeMemory(),
+    )
+
+    result = await runtime.run(
+        execution_id="exec-memory",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="hello",
+    )
+
+    assert result.status == "completed"
+    context = [
+        message.content
+        for message in model.calls[0]["messages"]
+        if message.role == "system" and "平台上下文" in message.content
+    ]
+    assert context and "用户偏好：简洁回答" in context[0]
+
+
 class IncrementingTools(FakeTools):
     def __init__(self, descriptors: Any) -> None:
         super().__init__(descriptors)

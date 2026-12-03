@@ -57,6 +57,7 @@ from app.modules.execution.schemas import (
 from app.modules.execution.tasks import TaskService
 from app.modules.execution.tool_gateway import SessionToolGateway
 from app.modules.execution.verification import TaskVerifier
+from app.modules.memory.service import MemoryService
 from app.modules.permission.service import PermissionService
 from app.modules.runtime.context import render_user_text
 from app.modules.runtime.service import RuntimeResult, RuntimeService
@@ -1111,6 +1112,7 @@ class ExecutionService:
                         environment_gateway=(
                             self._environment_gateway or ArtifactWorkspace(self.db)
                         ),
+                        memory_gateway=MemoryService(self.session_factory),
                     )
                     if mode == "start":
                         result = await runtime.run(
