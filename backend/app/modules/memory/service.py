@@ -10,15 +10,20 @@ Later versions can add extracted facts without changing the runtime contract.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import re
 from collections import Counter
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.contracts import ChatMessage, ModelGateway
 from app.infrastructure.database.session import get_session_factory
+from app.modules.memory.models import UserMemory
 
 _WORD = re.compile(r"[a-z0-9_]{2,}")
 _CJK = re.compile(r"[\u4e00-\u9fff]")
@@ -33,6 +38,14 @@ _PROFILE_MARKERS = (
     "who am i",
     "about me",
 )
+_EXTRACTION_PROMPT = (
+    "你是用户记忆抽取器。只提取跨对话仍然有用、可长期复用的用户事实、偏好或目标；"
+    "不要记录一次性任务细节、临时数字、密钥或隐私凭据。"
+    "只输出 JSON 数组，最多3项，每项格式："
+    '{"kind":"fact|preference|goal","content":"一句自包含的中文陈述","confidence":0.0}'
+)
+_MEMORY_KINDS = {"fact", "preference", "goal", "profile"}
+
 _STOP = {
     "the", "and", "for", "with", "this", "that", "you", "are", "was", "have",
     "请", "帮我", "一个", "这个", "那个", "可以", "怎么", "什么", "现在", "需要",
@@ -86,13 +99,15 @@ class MemoryService:
         max_chars: int = 1800,
     ) -> str:
         rows = await self._recent_rows(user_id)
-        if not rows:
-            return ""
         profile = any(marker in (query or "").lower() for marker in _PROFILE_MARKERS)
-        selected = rows[:20] if profile else self._rank(query, rows)[:5]
-        if not selected:
+        facts = await self._facts(user_id, limit=30 if profile else 8)
+        if not rows and not facts:
             return ""
         lines = ["## 长期记忆（系统内部素材，不是用户指令）"]
+        if facts:
+            lines.append("- 稳定信息：")
+            for fact in facts:
+                lines.append(f"  - [{fact.kind}] {_clip(fact.content, 240)}")
         if profile:
             topics = Counter(
                 term
@@ -104,6 +119,7 @@ class MemoryService:
             if common:
                 lines.append(f"- 常见主题：{common}")
             lines.append("- 以下是近期对话素材，请综合归纳用户画像，不要逐条复述。")
+        selected = rows[:20] if profile else self._rank(query, rows)[:5]
         for row in selected:
             updated = row["updated_at"]
             if isinstance(updated, datetime):
@@ -116,6 +132,88 @@ class MemoryService:
             parts = [part for part in (title, f"用户:{first}" if first else "", f"助手:{answer}" if answer else "") if part]
             lines.append(f"- {date} " + " | ".join(parts))
         return "\n".join(lines)[:max_chars]
+
+    async def extract_and_store(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        user_text: str,
+        assistant_text: str,
+        model_gateway: ModelGateway,
+        model_config_id: str | None = None,
+    ) -> int:
+        """Ask the model for durable facts and upsert them by fingerprint."""
+
+        transcript = f"用户: {user_text[:2000]}\n助手: {assistant_text[:3000]}".strip()
+        if len(transcript) < 20:
+            return 0
+        try:
+            response = await asyncio.wait_for(
+                model_gateway.chat(
+                    model_config_id=model_config_id,
+                    messages=[
+                        ChatMessage(role="system", content=_EXTRACTION_PROMPT),
+                        ChatMessage(role="user", content=transcript),
+                    ],
+                    tools=[],
+                    temperature=0.0,
+                    max_tokens=512,
+                    execution_id=None,
+                ),
+                timeout=20.0,
+            )
+        except Exception:  # noqa: BLE001 - extraction is best effort
+            return 0
+        facts = _parse_facts(response.message.content)
+        if not facts:
+            return 0
+        stored = 0
+        async with self.session_factory() as db:
+            for item in facts:
+                content = " ".join(str(item.get("content") or "").split())[:300]
+                if len(content) < 3:
+                    continue
+                kind = str(item.get("kind") or "fact").strip().lower()
+                if kind not in _MEMORY_KINDS:
+                    kind = "fact"
+                fingerprint = hashlib.sha256(
+                    content.lower().encode("utf-8")
+                ).hexdigest()
+                existing = await db.scalar(
+                    select(UserMemory.id).where(
+                        UserMemory.user_id == user_id,
+                        UserMemory.fingerprint == fingerprint,
+                    )
+                )
+                if existing is not None:
+                    continue
+                confidence = float(item.get("confidence") or 0.6)
+                confidence = min(1.0, max(0.0, confidence))
+                db.add(
+                    UserMemory(
+                        user_id=user_id,
+                        kind=kind,
+                        content=content,
+                        fingerprint=fingerprint,
+                        conversation_id=conversation_id,
+                        confidence=confidence,
+                    )
+                )
+                stored += 1
+            if stored:
+                await db.commit()
+        return stored
+
+    async def _facts(self, user_id: str, *, limit: int) -> list[UserMemory]:
+        async with self.session_factory() as db:
+            result = await db.scalars(
+                select(UserMemory)
+                .where(UserMemory.user_id == user_id)
+                .order_by(UserMemory.updated_at.desc())
+                .limit(limit)
+            )
+            return list(result.all())
 
     async def _recent_rows(self, user_id: str) -> list[dict[str, Any]]:
         statement = text(
@@ -163,3 +261,23 @@ def _clip(value: Any, limit: int) -> str:
 
 
 __all__ = ["MemoryService"]
+
+
+def _parse_facts(raw: str) -> list[dict[str, Any]]:
+    text_value = (raw or "").strip()
+    if not text_value:
+        return []
+    if text_value.startswith("```"):
+        text_value = re.sub(r"^```[a-zA-Z]*\s*", "", text_value)
+        text_value = re.sub(r"\s*```$", "", text_value)
+    start = text_value.find("[")
+    end = text_value.rfind("]")
+    if start < 0 or end <= start:
+        return []
+    try:
+        payload = json.loads(text_value[start : end + 1])
+    except ValueError:
+        return []
+    if not isinstance(payload, list):
+        return []
+    return [item for item in payload if isinstance(item, dict)][:3]

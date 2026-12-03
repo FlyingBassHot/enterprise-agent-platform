@@ -55,3 +55,51 @@ async def test_memory_empty_for_unknown_user(db: AsyncSession) -> None:
     await init_db()
     service = MemoryService()
     assert await service.context_for("no-such-user", "anything") == ""
+
+
+class ExtractionGateway:
+    def __init__(self, content: str) -> None:
+        self.content = content
+        self.calls = 0
+
+    async def chat(self, **kwargs: object):
+        from app.core.contracts import ChatMessage, ChatResult, Usage
+
+        self.calls += 1
+        return ChatResult(
+            message=ChatMessage(role="assistant", content=self.content),
+            finish_reason="stop",
+            usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        )
+
+
+async def test_memory_extraction_deduplicates_facts(db: AsyncSession) -> None:
+    await init_db()
+    user_id = "memory-user-3"
+    gateway = ExtractionGateway(
+        '```json\n[{"kind":"preference","content":"用户偏好简洁回答",'
+        '"confidence":0.9}]\n```'
+    )
+    service = MemoryService()
+
+    stored = await service.extract_and_store(
+        user_id=user_id,
+        conversation_id="conversation-memory-3",
+        user_text="请以后都简洁回答，不要展开",
+        assistant_text="好的，我会保持简洁。",
+        model_gateway=gateway,
+    )
+    assert stored == 1
+
+    repeated = await service.extract_and_store(
+        user_id=user_id,
+        conversation_id="conversation-memory-3",
+        user_text="请以后都简洁回答，不要展开",
+        assistant_text="好的，我会保持简洁。",
+        model_gateway=gateway,
+    )
+    assert repeated == 0
+
+    context = await service.context_for(user_id, "帮我总结一下")
+    assert "用户偏好简洁回答" in context
+    assert context.count("用户偏好简洁回答") == 1

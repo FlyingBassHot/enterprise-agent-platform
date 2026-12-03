@@ -12,7 +12,12 @@ from app.core.contracts import ChatMessage, ChatResult, Usage
 from app.infrastructure.database.session import get_db
 from app.main import app
 from app.modules.execution.router import get_execution_service
-from app.modules.execution.service import _TASKS, _TITLE_TASKS, ExecutionService
+from app.modules.execution.service import (
+    _MEMORY_TASKS,
+    _TASKS,
+    _TITLE_TASKS,
+    ExecutionService,
+)
 from app.modules.runtime.checkpoint import close_checkpointer
 from tests.test_agents import create_agent, create_model_config, create_prompt
 from tests.test_runtime import (
@@ -50,6 +55,11 @@ async def _cleanup_runtime_state():
         task.cancel()
     if title_tasks:
         await asyncio.gather(*title_tasks, return_exceptions=True)
+    memory_tasks = [task for task in _MEMORY_TASKS if not task.done()]
+    for task in memory_tasks:
+        task.cancel()
+    if memory_tasks:
+        await asyncio.gather(*memory_tasks, return_exceptions=True)
     app.dependency_overrides.pop(get_execution_service, None)
     await close_checkpointer()
 
@@ -748,8 +758,13 @@ async def test_completed_exchange_generates_summary_title(
     )
     assert title == "预算讨论"
     assert len(title) <= 20
-    assert model.title_calls
-    call = model.title_calls[0]
+    title_calls = [
+        item
+        for item in model.title_calls
+        if "标题" in item["messages"][0].content
+    ]
+    assert title_calls
+    call = title_calls[0]
     assert call["tools"] == []
     assert call["max_tokens"] is not None and call["max_tokens"] <= 512
     assert call["messages"][0].role == "system"

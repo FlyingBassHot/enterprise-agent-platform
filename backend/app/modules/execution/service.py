@@ -70,6 +70,7 @@ _EXECUTION_LOCKS: dict[str, asyncio.Lock] = {}
 _RESUME_LOCKS: dict[str, asyncio.Lock] = {}
 _RESUME_DRAINS: set[asyncio.Task[Any]] = {}
 _TITLE_TASKS: set[asyncio.Task[Any]] = set()
+_MEMORY_TASKS: set[asyncio.Task[Any]] = set()
 
 _TITLE_SYSTEM_PROMPT = (
     "请用中文概括这段对话的主题，只输出一个不超过20个字符的标题；"
@@ -176,6 +177,15 @@ def _title_task_done(task: asyncio.Task[Any]) -> None:
     error = task.exception()
     if error is not None:
         logger.error("conversation title task failed", exc_info=error)
+
+
+def _memory_task_done(task: asyncio.Task[Any]) -> None:
+    _MEMORY_TASKS.discard(task)
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.error("conversation memory task failed", exc_info=error)
 
 
 def _agent_service(db: AsyncSession) -> AgentLoader:
@@ -1147,6 +1157,17 @@ class ExecutionService:
                         (execution.input_payload or {}).get("input") or ""
                     ),
                 )
+                self._schedule_memory_extraction(
+                    execution_id=execution_id,
+                    conversation_id=execution.conversation_id,
+                    user_id=execution.user_id,
+                    user_text=execution.input_text,
+                    assistant_text=result.output_text or "",
+                    model_gateway=self._model_gateway,
+                    model_config_id=(
+                        snapshot.model.config_id if snapshot is not None else None
+                    ),
+                )
         except asyncio.CancelledError:
             # Release this worker's transaction before another session writes
             # the terminal status; otherwise SQLite cancels wait on the lock.
@@ -1291,6 +1312,61 @@ class ExecutionService:
                 )
             )
         return history
+
+    def _schedule_memory_extraction(
+        self,
+        *,
+        execution_id: str,
+        conversation_id: str,
+        user_id: str,
+        user_text: str,
+        assistant_text: str,
+        model_gateway: ModelGateway | None,
+        model_config_id: str | None,
+    ) -> None:
+        if _SHUTTING_DOWN or not assistant_text.strip():
+            return
+        task = asyncio.create_task(
+            self._extract_conversation_memory(
+                conversation_id=conversation_id,
+                user_id=user_id,
+                user_text=user_text,
+                assistant_text=assistant_text,
+                model_gateway=model_gateway,
+                model_config_id=model_config_id,
+            )
+        )
+        _MEMORY_TASKS.add(task)
+        task.add_done_callback(_memory_task_done)
+
+    async def _extract_conversation_memory(
+        self,
+        *,
+        conversation_id: str,
+        user_id: str,
+        user_text: str,
+        assistant_text: str,
+        model_gateway: ModelGateway | None,
+        model_config_id: str | None,
+    ) -> None:
+        try:
+            async with self.session_factory() as db:
+                gateway = model_gateway or _model_service(db)
+                await MemoryService(self.session_factory).extract_and_store(
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    user_text=user_text,
+                    assistant_text=assistant_text,
+                    model_gateway=gateway,
+                    model_config_id=model_config_id,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - background memory must not leak errors
+            logger.exception(
+                "conversation memory extraction failed",
+                extra={"conversation_id": conversation_id},
+            )
 
     def _schedule_conversation_title(
         self,
@@ -1604,6 +1680,7 @@ async def shutdown_executions(timeout: float = 5.0) -> None:
     tasks = [task for task in _TASKS.values() if not task.done()]
     tasks.extend(task for task in _RESUME_DRAINS if not task.done())
     tasks.extend(task for task in _TITLE_TASKS if not task.done())
+    tasks.extend(task for task in _MEMORY_TASKS if not task.done())
     for task in tasks:
         task.cancel()
     if tasks:
@@ -1616,6 +1693,7 @@ async def shutdown_executions(timeout: float = 5.0) -> None:
     _TASKS.clear()
     _RESUME_DRAINS.clear()
     _TITLE_TASKS.clear()
+    _MEMORY_TASKS.clear()
     _DEFERRED_RESUMES.clear()
 
 
