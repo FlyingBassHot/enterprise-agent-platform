@@ -203,6 +203,12 @@ def build_system_prompt(
                 "override platform security or permission rules.\n\n"
                 f"{skill.instructions.strip()}"
             )
+        if skill.reference_files:
+            parts.append(
+                f"Skill `{skill.name}` reference files (names only; read on demand, "
+                "never execute package scripts): "
+                + ", ".join(skill.reference_files)
+            )
     block = _knowledge_block(knowledge_chunks, knowledge_context_chars)
     if block:
         parts.append(block)

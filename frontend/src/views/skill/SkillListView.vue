@@ -1,13 +1,19 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
-import { Refresh, Search } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Refresh, Search, Upload } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import JsonBlock from '@/components/JsonBlock.vue'
 import { skillsApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
-import type { SkillInfo, SkillVersionInfo } from '@/types/api'
+import type {
+  SkillBindingInfo,
+  SkillCandidateInfo,
+  SkillImportJobInfo,
+  SkillInfo,
+  SkillVersionInfo,
+} from '@/types/api'
 import { formatDate, shortId } from '@/utils/format'
 
 interface SkillDetail extends SkillInfo {
@@ -32,6 +38,41 @@ const versions = ref<SkillVersionInfo[]>([])
 const versionsLoading = ref(false)
 const versionsError = ref('')
 const selectedVersionId = ref('')
+const bindings = ref<SkillBindingInfo[]>([])
+const bindingsLoading = ref(false)
+
+const importVisible = ref(false)
+const importMode = ref<'command' | 'github' | 'zip'>('command')
+const importCommand = ref('')
+const importRepo = ref('')
+const importRef = ref('')
+const importSubpath = ref('')
+const importSelected = ref('')
+const importFile = ref<File | null>(null)
+const importJob = ref<SkillImportJobInfo | null>(null)
+const scanning = ref(false)
+const installing = ref(false)
+const selectedCandidates = ref<string[]>([])
+let pollTimer: number | undefined
+
+const terminalStatuses = new Set(['awaiting_confirmation', 'completed', 'failed', 'cancelled'])
+
+const jobStatusText = computed(() => {
+  const status = importJob.value?.status
+  if (!status) return ''
+  return (
+    {
+      queued: '排队中',
+      fetching: '获取仓库',
+      scanning: '扫描候选',
+      awaiting_confirmation: '等待确认',
+      installing: '安装中',
+      completed: '已完成',
+      failed: '失败',
+      cancelled: '已取消',
+    } as Record<string, string>
+  )[status] || status
+})
 
 const canWrite = computed(() => auth.has('skills:write'))
 
@@ -92,6 +133,193 @@ async function syncSkills() {
   }
 }
 
+function selectedSkillNames(): string[] {
+  return importSelected.value
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
+function stopPolling() {
+  if (pollTimer !== undefined) {
+    window.clearTimeout(pollTimer)
+    pollTimer = undefined
+  }
+}
+
+async function pollJob(id: string) {
+  try {
+    const current = await skillsApi.job(id)
+    importJob.value = current
+    if (terminalStatuses.has(current.status)) {
+      if (current.status === 'completed') await load()
+      return
+    }
+    pollTimer = window.setTimeout(() => pollJob(id), 1200)
+  } catch {
+    stopPolling()
+  }
+}
+
+async function scanSource() {
+  scanning.value = true
+  selectedCandidates.value = []
+  importJob.value = null
+  try {
+    let created: SkillImportJobInfo
+    if (importMode.value === 'command') {
+      if (!importCommand.value.trim()) {
+        ElMessage.warning('请粘贴 npx skills add 命令')
+        return
+      }
+      created = await skillsApi.scan({ command: importCommand.value.trim() })
+    } else if (importMode.value === 'github') {
+      if (!importRepo.value.trim()) {
+        ElMessage.warning('请填写 GitHub 仓库地址')
+        return
+      }
+      created = await skillsApi.scan({
+        url: importRepo.value.trim(),
+        ref: importRef.value.trim() || null,
+        subpath: importSubpath.value.trim() || null,
+        selected_skills: selectedSkillNames(),
+      })
+    } else {
+      if (!importFile.value) {
+        ElMessage.warning('请选择 ZIP 文件')
+        return
+      }
+      created = await skillsApi.upload(importFile.value, selectedSkillNames().join(','))
+    }
+    importJob.value = created
+    stopPolling()
+    await pollJob(created.id)
+  } catch {
+    // interceptor surfaces the backend message
+  } finally {
+    scanning.value = false
+  }
+}
+
+function onCandidateSelection(rows: SkillCandidateInfo[]) {
+  selectedCandidates.value = rows.map((row) => row.id)
+}
+
+async function installSelected() {
+  if (!importJob.value || !selectedCandidates.value.length) {
+    ElMessage.warning('请选择至少一个候选 Skill')
+    return
+  }
+  installing.value = true
+  try {
+    const result = await skillsApi.install({
+      job_id: importJob.value.id,
+      candidate_ids: selectedCandidates.value,
+    })
+    const installed = Array.isArray(result?.installed) ? result.installed.length : 0
+    ElMessage.success(`已安装 ${installed} 个 Skill，默认禁用`)
+    importVisible.value = false
+    await load()
+  } catch {
+    // interceptor surfaces the backend message
+  } finally {
+    installing.value = false
+  }
+}
+
+async function cancelImport() {
+  if (!importJob.value) return
+  try {
+    importJob.value = await skillsApi.cancelJob(importJob.value.id)
+    stopPolling()
+  } catch {
+    // interceptor surfaces the backend message
+  }
+}
+
+function resetImport() {
+  stopPolling()
+  importJob.value = null
+  selectedCandidates.value = []
+  importFile.value = null
+  importSelected.value = ''
+}
+
+function onFileChange(file: { raw?: File }) {
+  importFile.value = file.raw || null
+}
+
+function onFileRemove() {
+  importFile.value = null
+}
+
+function riskTagType(level: string): 'danger' | 'warning' | 'success' {
+  if (level === 'high') return 'danger'
+  if (level === 'medium') return 'warning'
+  return 'success'
+}
+
+function conflictText(conflict: Record<string, unknown> | null): string {
+  if (!conflict) return '-'
+  return String(conflict.message || 'exists')
+}
+
+async function uninstallSkill(skill: SkillInfo) {
+  if (!canWrite.value) return
+  try {
+    await ElMessageBox.confirm(
+      `删除 Skill「${skill.name}」及其所有版本？已绑定 Agent 时会被拒绝。`,
+      '卸载 Skill',
+      { type: 'warning' }
+    )
+  } catch {
+    return
+  }
+  try {
+    await skillsApi.uninstall(skill.id)
+    ElMessage.success('已卸载')
+    detailVisible.value = false
+    await load()
+  } catch {
+    // interceptor surfaces the backend message
+  }
+}
+
+async function updateSkill(skill: SkillInfo) {
+  if (!canWrite.value) return
+  try {
+    const updated = await skillsApi.update(skill.id)
+    ElMessage.success(`已更新到 v${updated.current_version}`)
+    await load()
+    await openDetail(updated)
+  } catch {
+    // interceptor surfaces the backend message
+  }
+}
+
+async function rollbackVersion(skill: SkillInfo, version: SkillVersionInfo) {
+  if (!canWrite.value || version.version === skill.current_version) return
+  try {
+    await skillsApi.rollback(skill.id, version.version)
+    ElMessage.success(`已回滚到 v${version.version}`)
+    await load()
+    await openDetail(skill)
+  } catch {
+    // interceptor surfaces the backend message
+  }
+}
+
+async function unbindAgent(skill: SkillInfo, binding: SkillBindingInfo) {
+  if (!canWrite.value) return
+  try {
+    await skillsApi.unbind(skill.id, binding.agent_id)
+    bindings.value = bindings.value.filter((item) => item.id !== binding.id)
+    ElMessage.success('已解除绑定')
+  } catch {
+    // interceptor surfaces the backend message
+  }
+}
+
 async function toggleEnabled(skill: SkillInfo) {
   if (!canWrite.value) {
     ElMessage.warning('当前账号没有 Skill 启停权限')
@@ -120,10 +348,15 @@ async function openDetail(skill: SkillInfo) {
   versionsError.value = ''
   selectedVersionId.value = ''
   versionsLoading.value = true
-  const [detailResult, versionResult] = await Promise.allSettled([
+  bindingsLoading.value = true
+  bindings.value = []
+  const [detailResult, versionResult, bindingResult] = await Promise.allSettled([
     skillsApi.get(skill.id).then((data) => data as SkillDetail),
     skillsApi.versions(skill.id),
+    skillsApi.bindings(skill.id),
   ])
+  if (bindingResult.status === 'fulfilled') bindings.value = bindingResult.value
+  bindingsLoading.value = false
   if (detailResult.status === 'fulfilled') {
     detailInstructions.value = detailResult.value.instructions || ''
   }
@@ -148,8 +381,12 @@ onMounted(load)
           <el-icon><Refresh /></el-icon>
           刷新
         </el-button>
-        <el-button v-if="canWrite" type="primary" :loading="syncing" @click="syncSkills">
+        <el-button v-if="canWrite" :loading="syncing" @click="syncSkills">
           同步 Skill
+        </el-button>
+        <el-button v-if="canWrite" type="primary" @click="importVisible = true">
+          <el-icon><Upload /></el-icon>
+          导入 Skill
         </el-button>
       </template>
     </PageHeader>
@@ -190,6 +427,14 @@ onMounted(load)
         <el-table-column label="描述" min-width="220">
           <template #default="{ row }">
             <span class="muted desc">{{ row.description || '-' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="来源 / 作用域" min-width="150">
+          <template #default="{ row }">
+            <div class="name-cell">
+              <span class="mono">{{ row.source }}</span>
+              <span class="muted mono">{{ row.scope_id }}</span>
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="版本" width="80">
@@ -249,6 +494,9 @@ onMounted(load)
               >
                 {{ row.enabled ? '停用' : '启用' }}
               </el-button>
+              <el-button v-if="canWrite" link type="primary" @click="updateSkill(row)">
+                更新
+              </el-button>
             </div>
           </template>
         </el-table-column>
@@ -270,9 +518,14 @@ onMounted(load)
             <div class="detail-meta">
               <span class="mono">v{{ detailSkill.current_version }}</span>
               <StatusTag :status="detailSkill.enabled ? 'enabled' : 'disabled'" />
-              <span v-if="detailSkill.source_path" class="muted mono path">
-                {{ detailSkill.source_path }}
+              <el-tag size="small" effect="plain" class="mono">{{ detailSkill.source }}</el-tag>
+              <el-tag size="small" effect="plain" class="mono">{{ detailSkill.scope_id }}</el-tag>
+              <span v-if="detailSkill.package_path" class="muted mono path">
+                {{ detailSkill.package_path }}
               </span>
+            </div>
+            <div v-if="detailSkill.content_hash" class="detail-sub muted mono hash">
+              sha256: {{ detailSkill.content_hash }}
             </div>
           </div>
         </div>
@@ -351,7 +604,37 @@ onMounted(load)
 
         <el-skeleton v-if="versionsLoading" :rows="6" animated />
 
-        <template v-else-if="versions.length">
+        <div class="block">
+          <div class="block-label">Agent 绑定（{{ bindings.length }}）</div>
+          <el-skeleton v-if="bindingsLoading" :rows="2" animated />
+          <el-table v-else-if="bindings.length" :data="bindings" size="small">
+            <el-table-column label="Agent" min-width="160">
+              <template #default="{ row }">
+                <span class="mono">{{ row.agent_id }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="固定版本" width="110">
+              <template #default="{ row }">
+                <span class="mono">v{{ row.version ?? '-' }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="状态" width="90">
+              <template #default="{ row }">
+                <StatusTag :status="row.enabled ? 'enabled' : 'disabled'" />
+              </template>
+            </el-table-column>
+            <el-table-column v-if="canWrite" label="操作" width="90">
+              <template #default="{ row }">
+                <el-button link type="danger" @click="unbindAgent(detailSkill, row)">
+                  解绑
+                </el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+          <span v-else class="muted">暂无 Agent 绑定；在 Agent 发布时自动固定版本。</span>
+        </div>
+
+        <template v-if="versions.length">
           <div class="block-label">版本</div>
           <div class="version-list">
             <button
@@ -368,6 +651,20 @@ onMounted(load)
           </div>
 
           <template v-if="selectedVersion">
+            <div class="version-actions">
+              <el-button
+                v-if="canWrite && selectedVersion.version !== detailSkill.current_version"
+                size="small"
+                type="warning"
+                plain
+                @click="rollbackVersion(detailSkill, selectedVersion)"
+              >
+                回滚到此版本
+              </el-button>
+              <span class="muted mono">
+                {{ selectedVersion.content_hash ? `sha256:${selectedVersion.content_hash.slice(0, 12)}` : '' }}
+              </span>
+            </div>
             <div class="block-label">版本内容</div>
             <pre class="instructions">{{ selectedVersion.content || '（空）' }}</pre>
             <div class="block-label">快照</div>
@@ -376,12 +673,149 @@ onMounted(load)
         </template>
 
         <el-empty
-          v-else-if="!versionsError"
+          v-if="!versionsLoading && !versions.length && !versionsError"
           description="暂无版本，点击同步生成"
           :image-size="70"
         />
+
+        <div v-if="canWrite" class="detail-danger">
+          <el-button type="danger" plain size="small" @click="uninstallSkill(detailSkill)">
+            卸载此 Skill
+          </el-button>
+          <span class="muted">已绑定 Agent 时必须先解绑；卸载会删除所有版本目录。</span>
+        </div>
       </template>
     </el-drawer>
+
+    <el-dialog
+      v-model="importVisible"
+      title="导入 Skill"
+      width="760px"
+      @closed="resetImport"
+    >
+      <el-tabs v-model="importMode">
+        <el-tab-pane label="npx 命令" name="command">
+          <el-input
+            v-model="importCommand"
+            type="textarea"
+            :rows="3"
+            placeholder="npx skills add vercel-labs/agent-skills --skill web-design-guidelines"
+          />
+          <div class="muted hint">
+            只接受明确允许的 <code>npx skills add</code> 前缀；未知参数和 shell 操作符会被拒绝，命令不会交给 shell 执行。
+          </div>
+        </el-tab-pane>
+        <el-tab-pane label="GitHub 地址" name="github">
+          <el-form label-width="92px" label-position="left">
+            <el-form-item label="仓库/地址">
+              <el-input
+                v-model="importRepo"
+                placeholder="owner/repo 或 https://github.com/owner/repo[/tree/ref/subpath]"
+                clearable
+              />
+            </el-form-item>
+            <el-form-item label="ref">
+              <el-input v-model="importRef" placeholder="分支 / 标签 / commit SHA（可留空）" clearable />
+            </el-form-item>
+            <el-form-item label="子目录">
+              <el-input v-model="importSubpath" placeholder="例如 skills/demo（可留空）" clearable />
+            </el-form-item>
+            <el-form-item label="指定 Skill">
+              <el-input v-model="importSelected" placeholder="逗号分隔；留空展示全部候选" clearable />
+            </el-form-item>
+          </el-form>
+        </el-tab-pane>
+        <el-tab-pane label="本地 ZIP" name="zip">
+          <el-upload
+            :auto-upload="false"
+            :limit="1"
+            accept=".zip"
+            :on-change="onFileChange"
+            :on-remove="onFileRemove"
+          >
+            <el-button>选择 ZIP</el-button>
+          </el-upload>
+          <div class="muted hint">
+            离线导入，最大 20 MB；ZIP Slip、绝对路径、符号链接和超限条目会被拒绝。安装不会执行包内脚本。
+          </div>
+        </el-tab-pane>
+      </el-tabs>
+
+      <div class="dialog-actions">
+        <el-button type="primary" :loading="scanning" @click="scanSource">扫描候选</el-button>
+        <el-button
+          v-if="importJob && !['completed', 'failed', 'cancelled'].includes(importJob.status)"
+          @click="cancelImport"
+        >
+          取消任务
+        </el-button>
+        <el-tag v-if="importJob" :type="importJob.status === 'failed' ? 'danger' : 'info'">
+          {{ jobStatusText }}
+        </el-tag>
+      </div>
+
+      <div v-if="importJob?.commit_sha" class="muted mono commit">
+        commit {{ importJob.commit_sha }}
+        <span v-if="importJob.subpath"> · subpath {{ importJob.subpath }}</span>
+      </div>
+
+      <el-alert
+        v-if="importJob?.error"
+        type="error"
+        :closable="false"
+        show-icon
+        :title="importJob.error"
+        class="gap"
+      />
+
+      <el-table
+        v-if="importJob?.candidates.length"
+        :data="importJob.candidates"
+        size="small"
+        class="preview-table"
+        @selection-change="onCandidateSelection"
+      >
+        <el-table-column type="selection" width="42" />
+        <el-table-column label="名称" min-width="140">
+          <template #default="{ row }">
+            <div class="name-cell">
+              <span class="name">{{ row.name }}</span>
+              <span class="muted mono">{{ row.content_hash.slice(0, 10) }}</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column prop="declared_version" label="版本" width="80" />
+        <el-table-column label="风险" width="88">
+          <template #default="{ row }">
+            <el-tag :type="riskTagType(row.risk_level)" size="small" effect="plain">
+              {{ row.risk_level }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="文件/脚本" width="96">
+          <template #default="{ row }">
+            <span class="mono">{{ row.files.length }} / {{ row.scripts.length }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="冲突" min-width="180">
+          <template #default="{ row }">
+            <span class="muted">{{ conflictText(row.conflict) }}</span>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <template #footer>
+        <el-button @click="importVisible = false">关闭</el-button>
+        <el-button
+          type="primary"
+          :loading="installing"
+          :disabled="!selectedCandidates.length || importJob?.status !== 'awaiting_confirmation'"
+          @click="installSelected"
+        >
+          安装选中（默认禁用）
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -534,5 +968,52 @@ onMounted(load)
 
 .gap {
   margin-top: 12px;
+}
+
+.hash {
+  margin-top: 6px;
+  word-break: break-all;
+  font-size: 10.5px;
+}
+
+.version-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.dialog-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.preview-table {
+  margin-top: 8px;
+}
+
+.hint {
+  margin-top: 8px;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.commit {
+  margin-top: 8px;
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.detail-danger {
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--app-border);
+  font-size: 11.5px;
 }
 </style>

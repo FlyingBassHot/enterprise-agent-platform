@@ -118,6 +118,13 @@ class AgentService:
             workflow_snapshot = await WorkflowService(self.db).validate_agent_binding(
                 config.execution.workflow_id, actor  # type: ignore[arg-type]
             )
+        skill_contexts = []
+        if config.skill_names:
+            from app.modules.skill.service import SkillService
+
+            skill_contexts = await SkillService(self.db).validate_bindings(
+                config.skill_names, actor, bound_tools=config.tools
+            )
         now = datetime.now(UTC)
         version_number = await self.repo.next_version_number(agent.id)
         version_id = new_id()
@@ -141,6 +148,11 @@ class AgentService:
             tool_names=list(config.tools),
             tool_versions=tool_versions,
             skill_names=list(config.skill_names),
+            skill_versions={
+                context.name: context.version_id
+                for context in skill_contexts
+                if context.version_id
+            },
             knowledge_base_ids=list(config.knowledge_base_ids),
             retrieval_enabled=bool(config.retrieval.enabled and config.knowledge_base_ids),
             retrieval_top_k=config.retrieval.top_k,
@@ -179,6 +191,12 @@ class AgentService:
             published_at=now,
         )
         self.db.add(version)
+        if skill_contexts:
+            from app.modules.skill.service import SkillService
+
+            await SkillService(self.db).sync_agent_bindings(
+                agent.id, skill_contexts, actor
+            )
         agent.status = "published"
         agent.current_version_id = version_id
         agent.published_at = now

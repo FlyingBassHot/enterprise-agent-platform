@@ -8,20 +8,23 @@ ENV PYTHONUNBUFFERED=1 \
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 WORKDIR /app
-COPY pyproject.toml uv.lock ./
+COPY backend/pyproject.toml backend/uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
-COPY app ./app
-COPY migrations ./migrations
-COPY alembic.ini ./
-COPY scripts ./scripts
-COPY seed ./seed
-COPY entrypoint.sh ./
+COPY backend/app ./app
+COPY backend/migrations ./migrations
+COPY backend/alembic.ini ./
+COPY backend/scripts ./scripts
+COPY backend/seed ./seed
+COPY backend/entrypoint.sh ./
+COPY builtin_skills ./builtin_skills
 
-RUN mkdir -p /data/files
+RUN mkdir -p /data/files /data/skills
 ENV PATH="/app/.venv/bin:$PATH" \
     APP_DATABASE_URL="sqlite+aiosqlite:////data/platform.db" \
     APP_STORAGE_DIR="/data/files" \
+    APP_SKILL_ROOT="/data/skills" \
+    APP_SKILL_BUILTIN_DIR="/app/builtin_skills" \
     APP_AUTO_CREATE_TABLES="false"
 
 EXPOSE 8000

@@ -59,7 +59,29 @@ class Settings(BaseSettings):
     knowledge_max_pages: int = 500
     knowledge_max_chunks: int = 5000
     knowledge_context_chars: int = 6000
+    # Unified skill repository. ``skill_root`` is the only managed root; the
+    # legacy ``skill_scan_root`` is accepted as a fallback/legacy import source.
+    skill_root: str = ""
     skill_scan_root: str = ""
+    skill_builtin_dir: str = ""
+    skill_legacy_scan_roots: Annotated[list[str], NoDecode] = []
+    skill_auto_seed: bool = True
+    skill_auto_migrate: bool = True
+    skill_migration_backup: bool = True
+    skill_package_max_mb: int = 20
+    skill_max_files: int = 2000
+    skill_front_matter_max_kb: int = 64
+    skill_job_ttl_seconds: int = 3600
+    skill_max_loaded: int = 4
+    skill_context_char_budget: int = 12000
+    skill_reference_max_kb: int = 512
+    skill_allow_local_install: bool = True
+    skill_allowed_source_hosts: Annotated[list[str], NoDecode] = [
+        "github.com",
+        "codeload.github.com",
+        "api.github.com",
+    ]
+    skill_download_timeout_seconds: int = 30
     mcp_call_timeout_seconds: int = 60
     rate_limit_enabled: bool = True
     rate_limit_login_per_minute: int = 100
@@ -97,7 +119,12 @@ class Settings(BaseSettings):
     llm_model: str = "local-model"
 
     @field_validator(
-        "cors_origins", "http_tool_allowed_hosts", "workspace_roots", mode="before"
+        "cors_origins",
+        "http_tool_allowed_hosts",
+        "workspace_roots",
+        "skill_legacy_scan_roots",
+        "skill_allowed_source_hosts",
+        mode="before",
     )
     @classmethod
     def _split_csv(cls, value: object) -> object:

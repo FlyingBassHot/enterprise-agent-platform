@@ -52,7 +52,7 @@ Agent 执行链路：
 | Agent | CRUD、草稿/发布/停用、版本快照、发布前校验、工具版本固定 |
 | Tool Registry | Native / HTTP / MCP 工具、JSON Schema 校验、权限范围、风险等级、超时、脱敏、执行记录；内置 `platform_current_time` / `platform_read_artifact` / `platform_http_request` |
 | Knowledge | 知识库/文档权限、PDF/DOCX/XLSX/TXT/MD/CSV 解析、切片、本地 Hash Embedding、混合检索、引用注入 |
-| Skill | 文件系统 SKILL.md、版本/依赖、启停、Agent 绑定、运行时指令注入 |
+| Skill | 平台级统一仓库、命令/GitHub/ZIP 导入与候选预览、不可变版本/内容哈希、更新/回滚/卸载、作用域隔离、Agent 绑定与版本固定、L1/L2/L3 渐进加载 |
 | MCP | stdio / Streamable HTTP Server、工具发现与同步、管理员权限、调用超时 |
 | Workflow | 版本化 JSON 定义、Start/LLM/Agent/Tool/Knowledge/Condition/Approval/End、LangGraph 执行、审批/恢复/重试、Agent `workflow`/`hybrid` 模式 |
 | Governance | RBAC + ABAC 策略、操作员/审批人角色、审批分离、HTTP 审计日志、登录限流、用户存储配额、SQLite+文件备份/恢复 |
@@ -217,6 +217,18 @@ frontend/
 
 ---
 
+## Skill 管理
+
+Skill 统一存储在受管根（默认 `./data/skills`，Docker 为 `/data/skills`）下的不可变版本目录，`builtin_skills/` 只作为启动种子。支持本地目录、压缩包与 GitHub 导入，版本/内容哈希、作用域隔离、Agent 绑定固定版本、回滚及 L1/L2/L3 渐进加载。详见 [docs/skills.md](docs/skills.md)。
+
+```bash
+cd backend
+python -m app.cli skills list
+python -m app.cli skills add ./my-skill --enable
+python -m app.cli skills bind exam-coach my-skill
+python -m app.cli skills migrate
+```
+
 ## 主要 API
 
 统一前缀 `/api/v1`：
@@ -228,7 +240,7 @@ frontend/
 - `GET/POST /tools`、`POST /tools/{id}/test`
 - `GET/POST /mcp-servers`、`POST /mcp-servers/{id}/sync`
 - `GET/POST /knowledge-bases`、`POST /knowledge-bases/{id}/documents`、`POST /knowledge-bases/{id}/search`
-- `GET/POST /skills`、`POST /skills/sync`、`POST /skills/{id}/enable|disable`
+- `GET/POST /skills`、`POST /skills/resolve|scan|upload`、`GET /skills/jobs/{id}`、`POST /skills/install`、`POST /skills/{id}/update|rollback|bind`、`PUT /skills/{id}/enabled`、`DELETE /skills/{id}`、`GET /skills/index`
 - `GET/POST /workflows`、`POST /workflows/{id}/publish`、`POST /workflows/{id}/execute`
 - `GET /audit-logs`、`GET /audit-logs/{id}`（需 `audit:logs:read`）
 - `GET/POST /access-policies`、`PATCH/DELETE /access-policies/{id}`（ABAC 策略管理）

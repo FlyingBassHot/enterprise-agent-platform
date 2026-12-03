@@ -479,8 +479,31 @@ class _WorkflowExecutor:
         skills = []
         if snapshot.skill_names and self.skill_gateway is not None:
             skills = await self.skill_gateway.resolve_for_agent(
-                snapshot.skill_names, self.user
+                snapshot.skill_names,
+                self.user,
+                agent_id=snapshot.agent_id,
+                pinned=snapshot.skill_versions,
+                query=input_text,
             )
+            if skills:
+                await self.sink.emit(
+                    "skills_loaded",
+                    {
+                        "node_id": node.id,
+                        "count": len(skills),
+                        "estimated_tokens": sum(item.estimated_tokens for item in skills),
+                        "skills": [
+                            {
+                                "id": item.skill_id,
+                                "name": item.name,
+                                "version": item.version,
+                                "version_id": item.version_id,
+                                "estimated_tokens": item.estimated_tokens,
+                            }
+                            for item in skills
+                        ],
+                    },
+                )
         chunks = []
         if (
             snapshot.retrieval_enabled

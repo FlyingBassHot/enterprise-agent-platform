@@ -32,7 +32,12 @@ import type {
   KnowledgeSearchResponse,
   MCPServerInfo,
   MCPSyncResult,
+  SkillBindingInfo,
+  SkillImportJobInfo,
+  SkillIndexInfo,
   SkillInfo,
+  SkillPreviewInfo,
+  SkillSourceInfo,
   SkillVersionInfo,
   WorkflowDefinition,
   WorkflowInfo,
@@ -362,12 +367,50 @@ export const knowledgeApi = {
 
 export const skillsApi = {
   list: () => client.get<SkillInfo[]>('/skills').then((r) => r.data),
+  index: (params?: { agent_id?: string; q?: string; limit?: number }) =>
+    client.get<SkillIndexInfo[]>('/skills/index', { params }).then((r) => r.data),
   sync: () => client.post<SkillInfo[]>('/skills/sync').then((r) => r.data),
+  preview: (payload: { source: string; select?: string[]; scope_id?: string }) =>
+    client.post<SkillPreviewInfo[]>('/skills/preview', payload).then((r) => r.data),
+  install: (payload: {
+    source?: string
+    job_id?: string
+    candidate_ids?: string[]
+    scope_id?: string
+    enable?: boolean
+    bind_agents?: string[]
+    select?: string[]
+  }) => client.post('/skills/install', payload).then((r) => r.data),
+  resolve: (payload: Record<string, unknown>) =>
+    client.post<SkillSourceInfo>('/skills/resolve', payload).then((r) => r.data),
+  scan: (payload: Record<string, unknown>) =>
+    client.post<SkillImportJobInfo>('/skills/scan', payload).then((r) => r.data),
+  upload: (file: File, selectedSkills = '') => {
+    const form = new FormData()
+    form.append('file', file)
+    form.append('selected_skills', selectedSkills)
+    return client.post<SkillImportJobInfo>('/skills/upload', form).then((r) => r.data)
+  },
+  job: (id: string) =>
+    client.get<SkillImportJobInfo>(`/skills/jobs/${id}`).then((r) => r.data),
+  cancelJob: (id: string) =>
+    client.post<SkillImportJobInfo>(`/skills/jobs/${id}/cancel`).then((r) => r.data),
+  setEnabled: (id: string, enabled: boolean) =>
+    client.put<SkillInfo>(`/skills/${id}/enabled`, { enabled }).then((r) => r.data),
+  uninstall: (id: string) => client.delete(`/skills/${id}`),
   get: (id: string) => client.get<SkillInfo>(`/skills/${id}`).then((r) => r.data),
   enable: (id: string) => client.post<SkillInfo>(`/skills/${id}/enable`).then((r) => r.data),
   disable: (id: string) => client.post<SkillInfo>(`/skills/${id}/disable`).then((r) => r.data),
+  update: (id: string) => client.post<SkillInfo>(`/skills/${id}/update`).then((r) => r.data),
+  rollback: (id: string, version: number) =>
+    client.post<SkillInfo>(`/skills/${id}/rollback`, { version }).then((r) => r.data),
   versions: (id: string) =>
     client.get<SkillVersionInfo[]>(`/skills/${id}/versions`).then((r) => r.data),
+  bindings: (id: string) =>
+    client.get<SkillBindingInfo[]>(`/skills/${id}/bindings`).then((r) => r.data),
+  bind: (id: string, payload: { agent_id: string; version?: number | string; enabled?: boolean }) =>
+    client.post<SkillBindingInfo>(`/skills/${id}/bind`, payload).then((r) => r.data),
+  unbind: (id: string, agentId: string) => client.delete(`/skills/${id}/bind/${agentId}`),
 }
 
 export const mcpApi = {

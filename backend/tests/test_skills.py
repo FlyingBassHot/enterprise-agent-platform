@@ -16,7 +16,13 @@ from app.infrastructure.database.session import init_db
 from app.main import app
 from app.modules.permission.models import Permission
 from app.modules.skill.exceptions import SkillDefinitionError
-from app.modules.skill.models import Skill, SkillDependency, SkillVersion
+from app.modules.skill.models import (
+    AgentSkillBinding,
+    Skill,
+    SkillDependency,
+    SkillInstallEvent,
+    SkillVersion,
+)
 from app.modules.skill.router import router as skill_router
 from app.modules.skill.service import SkillService
 from app.modules.tool.models import Tool
@@ -47,6 +53,8 @@ async def clean_skill_db(db):
 
 
 async def _purge(db) -> None:
+    await db.execute(delete(AgentSkillBinding))
+    await db.execute(delete(SkillInstallEvent))
     await db.execute(delete(SkillDependency))
     await db.execute(delete(SkillVersion))
     await db.execute(delete(Skill))

@@ -1,0 +1,15 @@
+.git
+.gitignore
+.env
+**/__pycache__
+**/*.py[cod]
+**/.venv
+**/node_modules
+**/.pytest_cache
+**/.ruff_cache
+**/data
+**/*.db
+**/*.db-wal
+**/*.db-shm
+frontend/dist
+frontend/.vite

@@ -28,7 +28,14 @@ from app.modules.permission.models import (
     UserRole,
 )
 from app.modules.prompt.models import Prompt, PromptVersion
-from app.modules.skill.models import Skill, SkillDependency, SkillVersion
+from app.modules.skill.models import (
+    AgentSkillBinding,
+    Skill,
+    SkillDependency,
+    SkillImportJob,
+    SkillInstallEvent,
+    SkillVersion,
+)
 from app.modules.tool.models import (
     MCPServer,
     Tool,
@@ -41,6 +48,7 @@ from app.modules.workspace.models import AgentFileRoot, FileRoot
 
 __all__ = [
     "Agent",
+    "AgentSkillBinding",
     "AgentExecution",
     "AgentFileRoot",
     "AgentVersion",
@@ -68,6 +76,8 @@ __all__ = [
     "RolePermission",
     "Skill",
     "SkillDependency",
+    "SkillImportJob",
+    "SkillInstallEvent",
     "SkillVersion",
     "Tool",
     "ToolExecution",

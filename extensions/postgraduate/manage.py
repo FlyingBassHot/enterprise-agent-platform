@@ -70,18 +70,16 @@ async def install(
     model_id: str | None = None,
     server_env: dict[str, dict[str, str]] | None = None,
 ) -> list[dict]:
+
     from app.modules.agent.schemas import AgentConfig, AgentCreate, AgentUpdate
     from app.modules.agent.service import AgentService
     from app.modules.model.service import ModelService
     from app.modules.prompt.schemas import PromptCreate, PromptVersionCreate
     from app.modules.prompt.service import PromptService
-    from app.modules.skill.loader import scan_skills
-    from app.modules.skill.models import Skill
     from app.modules.skill.service import SkillService
     from app.modules.tool.mcp_service import MCPService
     from app.modules.tool.schemas import MCPServerCreate, ToolUpdate
     from app.modules.tool.service import ToolService
-    from sqlalchemy import select
 
     if not actor.is_superuser:
         raise RuntimeError("Installation requires an existing active platform superuser")
@@ -111,11 +109,18 @@ async def install(
         existing = existing_agents.get(name)
         if existing and existing.draft_config.metadata.get("extension") != "postgraduate":
             raise RuntimeError(f"Refusing to replace unrelated Agent: {name}")
-    definitions = scan_skills(ROOT / "agents")
-    for definition in definitions:
-        existing = await db.scalar(select(Skill).where(Skill.name == definition.name))
-        if existing and existing.metadata_json.get("extension") != "postgraduate":
-            raise RuntimeError(f"Refusing to replace unrelated Skill: {definition.name}")
+    skill_service = SkillService(db)
+    for folder, spec in (
+        (folder, json.loads((ROOT / "agents" / folder / "agent.json").read_text()))
+        for folder in AGENTS
+    ):
+        for skill_name in spec["skills"]:
+            package = ROOT / "agents" / folder / "skills" / skill_name
+            if not package.is_dir():
+                raise RuntimeError(f"Missing extension Skill package: {package}")
+            existing = await skill_service.repo.get_by_scope_name("postgraduate", skill_name)
+            if existing and existing.metadata_json.get("extension") != "postgraduate":
+                raise RuntimeError(f"Refusing to replace unrelated Skill: {skill_name}")
 
     mcp = MCPService(db)
     tools = ToolService(db)
@@ -193,11 +198,18 @@ async def install(
                     actor,
                 )
 
-    skills = SkillService(db, scan_root=ROOT / "agents")
-    synced = await skills.sync(actor)
-    for skill in synced:
-        if not skill.enabled:
-            await skills.set_enabled(skill.id, True, actor)
+    for folder in AGENTS:
+        spec = json.loads((ROOT / "agents" / folder / "agent.json").read_text())
+        for skill_name in spec["skills"]:
+            package = ROOT / "agents" / folder / "skills" / skill_name
+            await skill_service.install(
+                str(package),
+                actor,
+                scope_id="postgraduate",
+                enable=True,
+                select=[skill_name],
+                metadata_overrides={"extension": "postgraduate"},
+            )
 
     prompts = PromptService(db)
     known_prompts = {p.name: p for p in await prompts.list_prompts()}
@@ -275,13 +287,14 @@ async def install(
 
 async def uninstall(db, actor) -> dict:
     """Remove owned registrations, retain business data and execution history."""
+    from sqlalchemy import select
+
     from app.modules.agent.models import Agent
     from app.modules.agent.service import AgentService
     from app.modules.prompt.service import PromptService
     from app.modules.skill.models import Skill
     from app.modules.tool.mcp_service import MCPService
     from app.modules.workflow.models import Workflow, WorkflowVersion
-    from sqlalchemy import select
 
     if not actor.is_superuser:
         raise RuntimeError("Uninstallation requires a superuser")
@@ -374,11 +387,12 @@ async def uninstall(db, actor) -> dict:
 
 
 async def main(args) -> None:
+    from sqlalchemy import select
+
     import app.infrastructure.database.registry  # noqa: F401
     from app.infrastructure.database.session import get_session_factory
     from app.modules.permission.models import User
     from app.modules.permission.service import PermissionService
-    from sqlalchemy import select
 
     async with get_session_factory()() as db:
         user = await db.scalar(
