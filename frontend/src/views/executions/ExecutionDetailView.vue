@@ -192,7 +192,11 @@ function citationsFromDetail(data: ExecutionDetail | null): KnowledgeCitation[] 
 }
 
 function webCitationsFromDetail(data: ExecutionDetail | null): WebCitation[] {
-  return parseWebCitations(data?.output_payload?.web_citations)
+  const payload = data?.output_payload as Record<string, unknown> | null | undefined
+  return mergeWebCitations(
+    parseWebCitations(payload?.web_citations),
+    parseWebCitations(payload?.citations),
+  )
 }
 
 function citationsFromEvents(list: ExecutionEventInfo[]): KnowledgeCitation[] {
