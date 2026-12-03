@@ -51,13 +51,13 @@ Agent 执行链路：
 | Prompt | 模板版本、变量 Schema、渲染校验、预览、发布 |
 | Agent | CRUD、草稿/发布/停用、版本快照、发布前校验、工具版本固定 |
 | Tool Registry | Native / HTTP / MCP 工具、JSON Schema 校验、权限范围、风险等级、超时、脱敏、执行记录；L1 基线自动注入 `update_plan` / `read_artifact` / `http_request` / `web_search` / `calculator`；`platform_search_tools` 在授权范围内本地检索并延迟注入 schema，工具管理页只展示扩展工具，`platform_current_time` 保留兼容但改由 L0 上下文提供 |
-| Knowledge | 知识库/文档权限、PDF/DOCX/XLSX/TXT/MD/CSV 解析、切片、本地 Hash Embedding、混合检索、引用注入 |
+| Knowledge | 知识库/文档权限、PDF/DOC/DOCX/XLS/XLSX/PPT/PPTX/ODT/ODS/ODP/RTF/TXT/MD/CSV 解析、切片、本地 Hash Embedding、混合检索、引用注入 |
 | Skill | 文件系统 SKILL.md、版本/依赖、启停、Agent 绑定、运行时指令注入 |
 | MCP | stdio / Streamable HTTP Server、工具发现与同步、管理员权限、调用超时 |
 | Workflow | 版本化 JSON 定义、Start/LLM/Agent/Tool/Knowledge/Condition/Approval/End、LangGraph 执行、审批/恢复/重试、Agent `workflow`/`hybrid` 模式 |
 | Governance | RBAC + ABAC 策略、操作员/审批人角色、审批分离、HTTP 审计日志、登录限流、用户存储配额、SQLite+文件备份/恢复 |
 | Runtime | LangGraph 状态图、流式输出、Tool Calling、并行工具调用、计划状态、缓存友好的上下文布局、上下文压缩、结构化工具错误、无进展检测、工具幂等重放、完成校验、环境声明、统一策略决策、RAG 引用、Skill 注入、工具绑定校验 |
-| Execution | execution_id、状态机（含 `incomplete` 未完成态）、事件序号、SSE 断线重连、取消、失败恢复、预算追加续跑 |
+| Execution | execution_id、状态机（含 `incomplete` 未完成态）、事件序号、SSE 断线重连、取消、失败恢复、预算追加续跑；首轮完成后自动生成对话摘要标题 |
 | Task | 任务实体（目标/约束/成功标准）、计划步骤持久化、跨执行续跑（`task_id`） |
 | Approval | 高风险工具人工审批、拒绝回传、批准后恢复、禁止非管理员自批 |
 | Artifacts | 文件上传/下载、类型与大小校验、会话归属校验、工具按 artifact_id 读取 |
@@ -265,7 +265,7 @@ npx vue-tsc --noEmit -p tsconfig.app.json
 npm run build
 ```
 
-当前结果：**287 个后端测试通过**，前端类型检查与生产构建通过。测试不依赖真实模型、PostgreSQL、Redis 或 MinIO。
+当前结果：**296 个后端测试通过**，前端类型检查与生产构建通过。测试不依赖真实模型、PostgreSQL、Redis 或 MinIO。
 
 ---
 

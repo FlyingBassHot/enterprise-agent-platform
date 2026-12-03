@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import ipaddress
 import uuid
 from datetime import datetime
@@ -139,6 +140,98 @@ async def test_read_artifact_returns_truncated_text(
     assert len(output["content"]) == 500
     assert output["total_chars"] > 500
     assert output["content"].startswith("col_a,col_b")
+
+
+async def test_read_artifact_parses_docx(
+    client: AsyncClient, admin: dict[str, str], db
+) -> None:
+    import docx
+
+    from app.modules.permission.service import PermissionService
+
+    document = docx.Document()
+    document.add_heading("Finance Policy", level=1)
+    document.add_paragraph("Expense reimbursement requires receipts.")
+    buffer = io.BytesIO()
+    document.save(buffer)
+    upload = await client.post(
+        f"{API}/artifacts",
+        headers=admin,
+        files={
+            "file": (
+                "policy.docx",
+                buffer.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert upload.status_code == 201, upload.text
+    artifact = upload.json()
+
+    permissions = PermissionService(db)
+    user = await permissions.repo.get_user_by_username("admin")
+    assert user is not None
+    actor = await permissions.load_context(user.id)
+
+    output = await read_artifact_tool(
+        {"artifact_id": artifact["id"]},
+        _ctx(actor, tool_name="platform_read_artifact"),
+    )
+
+    assert output["metadata"]["parser"] == "docx"
+    assert "Expense reimbursement requires receipts." in output["content"]
+    assert output["sections"]
+    assert output["sections"][0]["metadata"]["section"] == "Finance Policy"
+    assert output["total_chars"] == len(output["content"])
+
+
+async def test_read_artifact_parses_pdf(
+    client: AsyncClient, admin: dict[str, str], db
+) -> None:
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    from app.modules.permission.service import PermissionService
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=300, height=200)
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    page[NameObject("/Resources")] = DictionaryObject(
+        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})}
+    )
+    stream = DecodedStreamObject()
+    stream.set_data(b"BT /F1 12 Tf 20 100 Td (Hello PDF report) Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    upload = await client.post(
+        f"{API}/artifacts",
+        headers=admin,
+        files={"file": ("report.pdf", buffer.getvalue(), "application/pdf")},
+    )
+    assert upload.status_code == 201, upload.text
+    artifact = upload.json()
+
+    permissions = PermissionService(db)
+    user = await permissions.repo.get_user_by_username("admin")
+    assert user is not None
+    actor = await permissions.load_context(user.id)
+
+    output = await read_artifact_tool(
+        {"artifact_id": artifact["id"]},
+        _ctx(actor, tool_name="platform_read_artifact"),
+    )
+
+    assert output["metadata"]["parser"] == "pdf"
+    assert output["metadata"]["pages"] == 1
+    assert "Hello PDF report" in output["content"]
+    assert output["sections"][0]["metadata"] == {"page": 1}
 
 
 async def test_read_artifact_denies_other_user(

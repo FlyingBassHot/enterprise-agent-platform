@@ -68,9 +68,32 @@ _READ_ARTIFACT_OUTPUT: dict[str, Any] = {
         "content": {"type": ["string", "null"]},
         "truncated": {"type": "boolean"},
         "total_chars": {"type": "integer"},
+        "sections": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer"},
+                    "text": {"type": "string"},
+                    "truncated": {"type": "boolean"},
+                    "metadata": {"type": "object"},
+                },
+                "required": ["index", "text", "truncated", "metadata"],
+            },
+        },
+        "metadata": {"type": "object"},
         "note": {"type": "string"},
     },
-    "required": ["artifact_id", "filename", "size", "content", "truncated", "total_chars"],
+    "required": [
+        "artifact_id",
+        "filename",
+        "size",
+        "content",
+        "truncated",
+        "total_chars",
+        "sections",
+        "metadata",
+    ],
 }
 
 _HTTP_OUTPUT: dict[str, Any] = {
@@ -241,8 +264,11 @@ def build_descriptors() -> list[ToolDescriptor]:
         ToolDescriptor(
             name="platform_read_artifact",
             description=(
-                "读取用户上传的附件内容。文本类附件（txt/md/csv 等）返回正文摘录，"
-                "二进制附件只返回元数据。只能读取当前用户有权访问的附件。"
+                "读取用户上传的附件内容。文本类附件（txt/md/csv 等）返回正文摘录；"
+                "PDF 与 Office 文档（doc/docx/xls/xlsx/ppt/pptx/odt/ods/odp/rtf 等）"
+                "解析为正文，并返回按页/表/幻灯片/章节划分的 sections 与 metadata，"
+                "正文受 max_chars 限制；不支持的二进制附件只返回元数据。"
+                "只能读取当前用户有权访问的附件。"
             ),
             input_schema={
                 "type": "object",
@@ -258,7 +284,7 @@ def build_descriptors() -> list[ToolDescriptor]:
                         "minimum": 500,
                         "maximum": 20000,
                         "default": 8000,
-                        "description": "返回正文的最大字符数",
+                        "description": "返回正文的最大字符数；sections 内文本合计同样受限",
                     },
                 },
                 "required": ["artifact_id"],

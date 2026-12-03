@@ -382,3 +382,4 @@ Verifier 通过 `VerifierGateway` 注入，runtime 不 import 领域模块；实
 | 2026-12-02 | L1 基线工具集（plan/read_artifact/http/web_search/calculator）自动注入；新增 calculator 与可配置 SearXNG web_search（不变量 I21） |
 | 2026-12-03 | 工具管理面只展示扩展工具；Agent 编辑器隐藏并清理基线选择；明确不做 per-Agent 基线开关 |
 | 2026-12-03 | 新增 `platform_search_tools` 控制面工具：授权范围内本地检索、延迟注入 schema（不变量 I22） |
+| 2026-12-03 | L1 文档解析扩展至 PDF/DOC/DOCX/XLS/XLSX/PPT/PPTX/ODT/ODS/ODP/RTF/TXT/MD/CSV；首轮完成后自动生成对话摘要标题 |

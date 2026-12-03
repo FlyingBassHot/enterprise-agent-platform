@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_settings
@@ -36,7 +36,12 @@ from app.core.logging import get_logger, request_id_var
 from app.infrastructure.database.session import get_session_factory
 from app.modules.execution.environments import ArtifactWorkspace
 from app.modules.execution.events import ExecutionEventBroker, ExecutionEventSink, get_broker
-from app.modules.execution.models import AgentExecution, ApprovalRequest
+from app.modules.execution.models import (
+    AgentExecution,
+    ApprovalRequest,
+    Conversation,
+    Message,
+)
 from app.modules.execution.repository import ExecutionRepository
 from app.modules.execution.schemas import (
     ApprovalOut,
@@ -63,6 +68,48 @@ _SHUTTING_DOWN = False
 _EXECUTION_LOCKS: dict[str, asyncio.Lock] = {}
 _RESUME_LOCKS: dict[str, asyncio.Lock] = {}
 _RESUME_DRAINS: set[asyncio.Task[Any]] = {}
+_TITLE_TASKS: set[asyncio.Task[Any]] = set()
+
+_TITLE_SYSTEM_PROMPT = (
+    "请用中文概括这段对话的主题，只输出一个不超过20个字符的标题；"
+    "不要引号、标点、解释或“标题：”前缀。"
+)
+_TITLE_MAX_CHARS = 20
+_TITLE_MAX_TOKENS = 512
+_TITLE_TIMEOUT_SECONDS = 15.0
+
+
+def _first_input_line(text: str) -> str:
+    stripped = (text or "").strip()
+    if not stripped:
+        return ""
+    return stripped.splitlines()[0][:120]
+
+
+def _title_placeholders(agent_name: str, current_input: str) -> set[str]:
+    return {"", "新对话", agent_name, _first_input_line(current_input)}
+
+
+def _clean_title(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    line = next((item.strip() for item in text.splitlines() if item.strip()), "")
+    line = line.strip("\"'“”‘’「」『』。．.!！?？,，;；:：")
+    return line.strip()[:_TITLE_MAX_CHARS]
+
+
+def _title_transcript(messages: Sequence[Message]) -> str:
+    lines: list[str] = []
+    for message in messages:
+        if message.role not in {"user", "assistant"}:
+            continue
+        content = (message.content or "").strip()
+        if not content:
+            continue
+        label = "用户" if message.role == "user" else "助手"
+        lines.append(f"{label}: {content[:500]}")
+    return "\n".join(lines)[-4000:]
 
 
 @dataclass(slots=True)
@@ -119,6 +166,15 @@ def _resume_drain_done(task: asyncio.Task[Any]) -> None:
     error = task.exception()
     if error is not None:
         logger.error("deferred resume failed", exc_info=error)
+
+
+def _title_task_done(task: asyncio.Task[Any]) -> None:
+    _TITLE_TASKS.discard(task)
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.error("conversation title task failed", exc_info=error)
 
 
 def _agent_service(db: AsyncSession) -> AgentLoader:
@@ -1008,7 +1064,9 @@ class ExecutionService:
                 ) = await self._gateways(stack)
                 history = await self._history(execution)
                 workflow_snapshot = await self._workflow_snapshot_for(execution)
+                snapshot: AgentSnapshot | None = None
                 if workflow_snapshot is not None:
+                    conversation_name = workflow_snapshot.workflow_name
                     from app.modules.workflow.executor import WorkflowRuntime
 
                     runtime = WorkflowRuntime(
@@ -1040,6 +1098,7 @@ class ExecutionService:
                     snapshot = await self._pinned_agent_snapshot(
                         loader, execution.agent_id, execution.agent_version_id
                     )
+                    conversation_name = snapshot.agent_name
                     runtime = RuntimeService(
                         model_gateway=model_gateway,
                         tool_gateway=tool_gateway,
@@ -1073,6 +1132,19 @@ class ExecutionService:
                             extra_tokens=extra_tokens,
                         )
             await self._apply_result(execution_id, result, sink)
+            if result.status == "completed" and execution.conversation_id:
+                self._schedule_conversation_title(
+                    execution_id=execution_id,
+                    conversation_id=execution.conversation_id,
+                    model_gateway=self._model_gateway,
+                    model_config_id=(
+                        snapshot.model.config_id if snapshot is not None else None
+                    ),
+                    agent_name=conversation_name,
+                    current_input=str(
+                        (execution.input_payload or {}).get("input") or ""
+                    ),
+                )
         except asyncio.CancelledError:
             # Release this worker's transaction before another session writes
             # the terminal status; otherwise SQLite cancels wait on the lock.
@@ -1217,6 +1289,127 @@ class ExecutionService:
                 )
             )
         return history
+
+    def _schedule_conversation_title(
+        self,
+        *,
+        execution_id: str,
+        conversation_id: str,
+        model_gateway: ModelGateway | None,
+        model_config_id: str | None,
+        agent_name: str,
+        current_input: str,
+    ) -> None:
+        """Generate a summary title off the completion path."""
+
+        if _SHUTTING_DOWN:
+            return
+        task = asyncio.create_task(
+            self._generate_conversation_title(
+                execution_id=execution_id,
+                conversation_id=conversation_id,
+                model_gateway=model_gateway,
+                model_config_id=model_config_id,
+                agent_name=agent_name,
+                current_input=current_input,
+            )
+        )
+        _TITLE_TASKS.add(task)
+        task.add_done_callback(_title_task_done)
+
+    async def _generate_conversation_title(
+        self,
+        *,
+        execution_id: str,
+        conversation_id: str,
+        model_gateway: ModelGateway | None,
+        model_config_id: str | None,
+        agent_name: str,
+        current_input: str,
+    ) -> None:
+        try:
+            async with self.session_factory() as db:
+                repo = ExecutionRepository(db)
+                conversation = await repo.get_conversation(conversation_id)
+                if conversation is None:
+                    return
+                placeholders = _title_placeholders(agent_name, current_input)
+                if conversation.title not in placeholders:
+                    return
+                # Only the first successful assistant answer owns the title.
+                first_execution_id = await db.scalar(
+                    select(Message.execution_id)
+                    .where(
+                        Message.conversation_id == conversation_id,
+                        Message.role == "assistant",
+                    )
+                    .order_by(Message.created_at.asc(), Message.id.asc())
+                    .limit(1)
+                )
+                if first_execution_id != execution_id:
+                    return
+                rows = await repo.list_messages(conversation_id, limit=20)
+                transcript = _title_transcript(rows)
+                if not transcript:
+                    return
+                gateway = model_gateway or _model_service(db)
+                try:
+                    response = await asyncio.wait_for(
+                        gateway.chat(
+                            model_config_id=model_config_id,
+                            messages=[
+                                ChatMessage(
+                                    role="system", content=_TITLE_SYSTEM_PROMPT
+                                ),
+                                ChatMessage(role="user", content=transcript),
+                            ],
+                            tools=[],
+                            temperature=0.0,
+                            max_tokens=_TITLE_MAX_TOKENS,
+                            execution_id=execution_id,
+                        ),
+                        timeout=_TITLE_TIMEOUT_SECONDS,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - keep the fallback title
+                    logger.warning(
+                        "conversation title generation failed",
+                        extra={
+                            "execution_id": execution_id,
+                            "conversation_id": conversation_id,
+                        },
+                    )
+                    return
+                title = _clean_title(response.message.content)
+                if not title:
+                    return
+                # Re-check the placeholder in the UPDATE so a concurrent user
+                # rename is never overwritten.
+                await db.execute(
+                    update(Conversation)
+                    .where(
+                        Conversation.id == conversation_id,
+                        or_(
+                            *(
+                                Conversation.title == value
+                                for value in placeholders
+                            )
+                        ),
+                    )
+                    .values(title=title)
+                )
+                await db.commit()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - background task must not leak errors
+            logger.exception(
+                "conversation title task failed",
+                extra={
+                    "execution_id": execution_id,
+                    "conversation_id": conversation_id,
+                },
+            )
 
     async def _apply_result(
         self, execution_id: str, result: RuntimeResult, sink: ExecutionEventSink
@@ -1408,6 +1601,7 @@ async def shutdown_executions(timeout: float = 5.0) -> None:
     _SHUTTING_DOWN = True
     tasks = [task for task in _TASKS.values() if not task.done()]
     tasks.extend(task for task in _RESUME_DRAINS if not task.done())
+    tasks.extend(task for task in _TITLE_TASKS if not task.done())
     for task in tasks:
         task.cancel()
     if tasks:
@@ -1419,6 +1613,7 @@ async def shutdown_executions(timeout: float = 5.0) -> None:
             )
     _TASKS.clear()
     _RESUME_DRAINS.clear()
+    _TITLE_TASKS.clear()
     _DEFERRED_RESUMES.clear()
 
 

@@ -8,10 +8,11 @@ from fastapi import Depends
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.contracts import ChatMessage, ChatResult, Usage
 from app.infrastructure.database.session import get_db
 from app.main import app
 from app.modules.execution.router import get_execution_service
-from app.modules.execution.service import _TASKS, ExecutionService
+from app.modules.execution.service import _TASKS, _TITLE_TASKS, ExecutionService
 from app.modules.runtime.checkpoint import close_checkpointer
 from tests.test_agents import create_agent, create_model_config, create_prompt
 from tests.test_runtime import (
@@ -44,6 +45,11 @@ async def _cleanup_runtime_state():
         task.cancel()
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
+    title_tasks = [task for task in _TITLE_TASKS if not task.done()]
+    for task in title_tasks:
+        task.cancel()
+    if title_tasks:
+        await asyncio.gather(*title_tasks, return_exceptions=True)
     app.dependency_overrides.pop(get_execution_service, None)
     await close_checkpointer()
 
@@ -64,6 +70,90 @@ def install_runtime():
         return model, tools, loader
 
     return _install
+
+
+class TitleFakeModel(FakeModel):
+    """Execution model that also answers title-summary chat calls."""
+
+    def __init__(
+        self,
+        script,
+        *,
+        title: str = "",
+        error: bool = False,
+    ) -> None:
+        super().__init__(script)
+        self.title = title
+        self.error = error
+        self.title_calls: list[dict] = []
+        self.title_attempted = asyncio.Event()
+
+    async def chat(
+        self,
+        *,
+        model_config_id,
+        messages,
+        tools=(),
+        temperature=None,
+        max_tokens=None,
+        execution_id=None,
+    ) -> ChatResult:
+        self.title_attempted.set()
+        self.title_calls.append(
+            {
+                "model_config_id": model_config_id,
+                "messages": list(messages),
+                "tools": list(tools),
+                "max_tokens": max_tokens,
+                "execution_id": execution_id,
+            }
+        )
+        if self.error:
+            raise RuntimeError("title model failed")
+        return ChatResult(
+            message=ChatMessage(role="assistant", content=self.title),
+            usage=Usage(),
+        )
+
+
+async def _wait_for_conversation_title(
+    client: AsyncClient,
+    headers: dict[str, str],
+    conversation_id: str,
+    expected: str,
+    *,
+    timeout: float = 5.0,
+) -> str:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    seen = ""
+    while loop.time() < deadline:
+        response = await client.get(
+            f"{API}/conversations/{conversation_id}", headers=headers
+        )
+        assert response.status_code == 200, response.text
+        seen = response.json()["title"]
+        if seen == expected:
+            return seen
+        await asyncio.sleep(0.02)
+    raise AssertionError(
+        f"conversation title never became {expected!r}; last={seen!r}"
+    )
+
+
+async def _wait_for_title_tasks(execution_id: str) -> None:
+    """Wait until the execution worker has scheduled and finished its title task."""
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5.0
+    while loop.time() < deadline:
+        worker = _TASKS.get(execution_id)
+        if worker is None or worker.done():
+            break
+        await asyncio.sleep(0)
+    tasks = [task for task in _TITLE_TASKS if not task.done()]
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _wait_for_status(
@@ -632,3 +722,99 @@ async def test_shutdown_cancel_during_result_apply_preserves_output(
     types = [event["type"] for event in events]
     assert "execution_completed" in types
     assert "execution_cancelled" not in types
+
+
+async def test_completed_exchange_generates_summary_title(
+    client: AsyncClient,
+    admin: dict[str, str],
+    install_runtime,
+) -> None:
+    model = TitleFakeModel(
+        [{"content": "这是回答"}],
+        title="“预算讨论”。",
+    )
+    install_runtime(model=model, loader=FakeLoader(make_snapshot()))
+
+    execution = await _create_execution(
+        client, admin, input="帮我分析预算\n详细一点"
+    )
+    finished = await _wait_for_status(
+        client, admin, execution["id"], {"completed"}
+    )
+    assert finished["output_text"] == "这是回答"
+
+    title = await _wait_for_conversation_title(
+        client, admin, execution["conversation_id"], "预算讨论"
+    )
+    assert title == "预算讨论"
+    assert len(title) <= 20
+    assert model.title_calls
+    call = model.title_calls[0]
+    assert call["tools"] == []
+    assert call["max_tokens"] is not None and call["max_tokens"] <= 512
+    assert call["messages"][0].role == "system"
+    assert "标题" in call["messages"][0].content
+    assert call["messages"][1].role == "user"
+
+
+@pytest.mark.parametrize("error,title", [(True, ""), (False, "")])
+async def test_title_failure_keeps_first_line_fallback(
+    client: AsyncClient,
+    admin: dict[str, str],
+    install_runtime,
+    error: bool,
+    title: str,
+) -> None:
+    model = TitleFakeModel(
+        [{"content": "answer"}],
+        title=title,
+        error=error,
+    )
+    install_runtime(model=model, loader=FakeLoader(make_snapshot()))
+
+    execution = await _create_execution(client, admin, input="失败标题\n细节")
+    await _wait_for_status(client, admin, execution["id"], {"completed"})
+    await asyncio.wait_for(model.title_attempted.wait(), 5)
+    await _wait_for_title_tasks(execution["id"])
+
+    conversation = await client.get(
+        f"{API}/conversations/{execution['conversation_id']}", headers=admin
+    )
+    assert conversation.status_code == 200, conversation.text
+    assert conversation.json()["title"] == "失败标题"
+
+
+async def test_custom_conversation_title_is_not_overwritten(
+    client: AsyncClient,
+    admin: dict[str, str],
+    install_runtime,
+    db: AsyncSession,
+) -> None:
+    from app.modules.execution.repository import ExecutionRepository
+
+    snapshot = make_snapshot()
+    conversation = await ExecutionRepository(db).create_conversation(
+        agent_id=snapshot.agent_id,
+        user_id="someone",
+        title="自定义标题",
+    )
+    await db.commit()
+
+    model = TitleFakeModel([{"content": "answer"}], title="不应出现")
+    install_runtime(model=model, loader=FakeLoader(snapshot))
+
+    execution = await _create_execution(
+        client,
+        admin,
+        conversation_id=conversation.id,
+        input="新问题",
+    )
+    await _wait_for_status(client, admin, execution["id"], {"completed"})
+    await _wait_for_title_tasks(execution["id"])
+
+    fetched = await client.get(
+        f"{API}/conversations/{conversation.id}", headers=admin
+    )
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["title"] == "自定义标题"
+    assert model.title_calls == []

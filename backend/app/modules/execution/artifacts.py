@@ -30,7 +30,24 @@ from app.modules.execution.repository import ExecutionRepository
 from app.modules.execution.schemas import ArtifactOut
 from app.modules.permission.service import PermissionService
 
-ALLOWED_EXTENSIONS = {".xlsx", ".xls", ".csv", ".pdf", ".docx", ".txt", ".md"}
+ALLOWED_EXTENSIONS = {
+    ".csv",
+    ".doc",
+    ".docx",
+    ".markdown",
+    ".md",
+    ".odp",
+    ".ods",
+    ".odt",
+    ".pdf",
+    ".ppt",
+    ".pptx",
+    ".rtf",
+    ".txt",
+    ".xls",
+    ".xlsm",
+    ".xlsx",
+}
 _CHUNK_SIZE = 1024 * 1024
 
 
