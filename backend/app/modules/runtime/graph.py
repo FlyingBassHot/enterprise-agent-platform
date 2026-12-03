@@ -14,6 +14,7 @@ import time
 import weakref
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
@@ -55,6 +56,72 @@ if TYPE_CHECKING:
 _TOOL_SEMAPHORES: weakref.WeakKeyDictionary[Any, asyncio.Semaphore] = (
     weakref.WeakKeyDictionary()
 )
+
+_WEB_CITATION_TOOLS = frozenset({"platform_web_search", "platform_web_fetch"})
+_MAX_WEB_CITATIONS = 20
+
+
+def _web_citation_url(value: Any) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+        return None
+    return text
+
+
+def _web_citation_title(value: Any, url: str) -> str:
+    title = " ".join(str(value or "").split())
+    if title:
+        return title[:200]
+    try:
+        return urlsplit(url).hostname or url
+    except ValueError:
+        return url
+
+
+def _web_citations_from_tool(name: str, output: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize successful web search/fetch outputs into citation records."""
+
+    citations: list[dict[str, Any]] = []
+    if name == "platform_web_search":
+        results = output.get("results")
+        if not isinstance(results, list):
+            return []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            url = _web_citation_url(item.get("url"))
+            if url is None:
+                continue
+            snippet = " ".join(str(item.get("snippet") or "").split())
+            citations.append(
+                {
+                    "title": _web_citation_title(item.get("title"), url),
+                    "url": url,
+                    "snippet": snippet[:300],
+                    "source": "web_search",
+                }
+            )
+        return citations
+    if name == "platform_web_fetch":
+        url = _web_citation_url(output.get("final_url") or output.get("url"))
+        if url is None:
+            return []
+        snippet = " ".join(str(output.get("text") or "").split())
+        return [
+            {
+                "title": _web_citation_title(output.get("title"), url),
+                "url": url,
+                "snippet": snippet[:300],
+                "source": "web_fetch",
+            }
+        ]
+    return citations
 
 
 def _tool_semaphore(limit: int) -> asyncio.Semaphore:
@@ -430,6 +497,9 @@ def build_agent_graph(
         plan = list(state.get("plan") or [])
         plan_changed = False
         tool_counts = dict(state.get("tool_call_counts") or {})
+        web_citations = list(state.get("web_citations") or [])
+        web_urls = {str(citation.get("url") or "") for citation in web_citations}
+        web_changed = False
         pending_counts: dict[str, int] = {}
         no_progress = False
         if pending:
@@ -822,6 +892,21 @@ def build_agent_graph(
                     "error": result_error,
                 },
             )
+            if ok and name in _WEB_CITATION_TOOLS and isinstance(output, dict):
+                for candidate in _web_citations_from_tool(name, output):
+                    if len(web_citations) >= _MAX_WEB_CITATIONS:
+                        break
+                    url = candidate["url"]
+                    if url in web_urls:
+                        continue
+                    web_urls.add(url)
+                    web_citations.append(
+                        {
+                            "label": f"W{len(web_citations) + 1}",
+                            **candidate,
+                        }
+                    )
+                    web_changed = True
             if ok and name == SEARCH_TOOL_NAME and isinstance(output, dict):
                 wanted = [
                     str(item.get("name"))
@@ -856,11 +941,17 @@ def build_agent_graph(
                         await task_gateway.apply_plan(execution_id, plan)
                     await sink.emit("plan_updated", {"plan": plan})
 
+        if web_changed:
+            await sink.emit(
+                "web_citations_updated",
+                {"citations": web_citations, "count": len(web_citations)},
+            )
         update: dict[str, Any] = {
             "messages": messages + tool_messages,
             "pending_tool_calls": [],
             "error": None,
             "tool_call_counts": tool_counts,
+            "web_citations": web_citations,
             "tool_descriptors": [
                 descriptor.model_dump() for descriptor in stored_descriptors
             ],

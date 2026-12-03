@@ -59,6 +59,76 @@ class PlanTools(FakeTools):
         return await super().execute(invocation, user)
 
 
+class WebCitationTools(FakeTools):
+    def __init__(
+        self,
+        descriptors: Sequence[Any] = (),
+        *,
+        search_results: Sequence[dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__(descriptors)
+        self.search_results = list(search_results) if search_results is not None else None
+
+    async def execute(
+        self, invocation: ToolInvocation, user: UserContext
+    ) -> ToolExecutionResult:
+        self.invocations.append(invocation)
+        if invocation.tool_name == "platform_web_search":
+            results = self.search_results
+            if results is None:
+                results = [
+                    {
+                        "title": "Alpha article",
+                        "url": "https://alpha.example.com/a",
+                        "snippet": "Alpha snippet",
+                    },
+                    {
+                        "title": "Duplicate from search",
+                        "url": "https://news.example.com/3",
+                        "snippet": "Search duplicate snippet",
+                    },
+                    {
+                        "title": "FTP link",
+                        "url": "ftp://files.example.com/a",
+                        "snippet": "not a web citation",
+                    },
+                    {
+                        "title": "Relative link",
+                        "url": "/relative",
+                        "snippet": "not a web citation",
+                    },
+                ]
+            return ToolExecutionResult(
+                ok=True,
+                status="success",
+                output={"query": "q", "count": len(results), "results": results},
+                duration_ms=1,
+            )
+        if invocation.tool_name == "platform_web_fetch":
+            url = str(invocation.arguments.get("url") or "")
+            if url == "https://news.example.com/3":
+                title = "Fetched duplicate"
+                text = "Fetched duplicate body"
+            else:
+                title = "Fetched page"
+                text = "Fetched body snippet"
+            return ToolExecutionResult(
+                ok=True,
+                status="success",
+                output={
+                    "url": url,
+                    "final_url": url,
+                    "title": title,
+                    "text": text,
+                    "content_type": "text/html",
+                    "links": [],
+                    "truncated": False,
+                },
+                duration_ms=1,
+            )
+        return await super().execute(invocation, user)
+
+
 class StrictPairingModel(FakeModel):
     """Rejects requests where an assistant tool_call has no matching tool reply."""
 
@@ -1474,3 +1544,121 @@ async def test_cancelled_child_does_not_abandon_siblings(checkpointer) -> None: 
     assert len(tool_messages) == 2
     assert "tool_cancelled" in tool_messages[0].content
     assert '"n": 2' in tool_messages[1].content
+
+
+async def test_web_tools_collect_deduped_web_citations(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    tools = WebCitationTools(
+        [
+            make_tool("platform_web_search", "low"),
+            make_tool("platform_web_fetch", "low"),
+        ]
+    )
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "name": "platform_web_search",
+                        "arguments": {"query": "alpha"},
+                    },
+                    {
+                        "name": "platform_web_fetch",
+                        "arguments": {"url": "https://news.example.com/3"},
+                    },
+                    {
+                        "name": "platform_web_fetch",
+                        "arguments": {"url": "https://fetched.example.com/page"},
+                    },
+                ]
+            },
+            {"content": "done"},
+        ]
+    )
+    runtime = _runtime(model, tools, sink, checkpointer)
+
+    result = await runtime.run(
+        execution_id="exec-web-citations",
+        snapshot=make_snapshot(
+            tool_names=["platform_web_search", "platform_web_fetch"]
+        ),
+        user=USER,
+        user_text="research",
+    )
+
+    assert result.status == "completed"
+    assert result.output_text == "done"
+    web = result.output_payload["web_citations"]
+    assert [citation["url"] for citation in web] == [
+        "https://alpha.example.com/a",
+        "https://news.example.com/3",
+        "https://fetched.example.com/page",
+    ]
+    assert [citation["label"] for citation in web] == ["W1", "W2", "W3"]
+    assert [citation["source"] for citation in web] == [
+        "web_search",
+        "web_search",
+        "web_fetch",
+    ]
+    assert web[0]["title"] == "Alpha article"
+    assert web[0]["snippet"] == "Alpha snippet"
+    assert web[2]["title"] == "Fetched page"
+    assert web[2]["snippet"] == "Fetched body snippet"
+    assert result.output_payload["knowledge_citations"] == []
+
+    events = [
+        event for event in sink.events if event["type"] == "web_citations_updated"
+    ]
+    assert len(events) == 1
+    assert events[0]["payload"]["count"] == 3
+    assert events[0]["payload"]["citations"] == web
+
+
+async def test_web_citations_are_capped_at_twenty(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    results = [
+        {
+            "title": f"Page {index}",
+            "url": f"https://example.com/{index}",
+            "snippet": f"Snippet {index}",
+        }
+        for index in range(25)
+    ]
+    tools = WebCitationTools(
+        [make_tool("platform_web_search", "low")],
+        search_results=results,
+    )
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "name": "platform_web_search",
+                        "arguments": {"query": "many"},
+                    }
+                ]
+            },
+            {"content": "done"},
+        ]
+    )
+    runtime = _runtime(model, tools, sink, checkpointer)
+
+    result = await runtime.run(
+        execution_id="exec-web-citation-cap",
+        snapshot=make_snapshot(tool_names=["platform_web_search"]),
+        user=USER,
+        user_text="research",
+    )
+
+    web = result.output_payload["web_citations"]
+    assert len(web) == 20
+    assert [citation["label"] for citation in web] == [
+        f"W{index}" for index in range(1, 21)
+    ]
+    assert len({citation["url"] for citation in web}) == 20
+    events = [
+        event for event in sink.events if event["type"] == "web_citations_updated"
+    ]
+    assert len(events) == 1
+    assert events[0]["payload"]["count"] == 20
+    assert events[0]["payload"]["citations"] == web

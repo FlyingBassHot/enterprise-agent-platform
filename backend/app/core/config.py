@@ -62,9 +62,9 @@ class Settings(BaseSettings):
     # Scanned-PDF OCR. Requires pdftoppm/tesseract and the configured language
     # data (install chi_sim for Chinese).
     ocr_enabled: bool = True
-    ocr_languages: str = "eng"
+    ocr_languages: str = "chi_sim"
     ocr_max_pages: int = 20
-    ocr_dpi: int = 150
+    ocr_dpi: int = 300
 
     bootstrap_admin_username: str | None = None
     bootstrap_admin_password: str | None = None

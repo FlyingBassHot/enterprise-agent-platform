@@ -45,6 +45,27 @@ if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
 
 from app.core.policy import PolicyEffect, decide_tool_approval
+from app.modules.workflow.deep_research import (
+    DEFAULT_MAX_QUERIES,
+    DEFAULT_MAX_SOURCE_CHARS,
+    DEFAULT_MAX_SOURCES,
+    DEFAULT_RESULTS_PER_QUERY,
+    FETCH_TOOL,
+    MAX_QUERIES,
+    MAX_SOURCES,
+    MIN_QUERIES,
+    SEARCH_TOOL,
+    ResearchSource,
+    build_source,
+    citation_payload,
+    format_report,
+    normalize_search_results,
+    parse_query_plan,
+    planning_messages,
+    rank_candidates,
+    research_tool_call_id,
+    synthesis_messages,
+)
 
 _TEMPLATE_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}")
 _OUTPUT_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
@@ -164,6 +185,20 @@ def _output_key(config: dict[str, Any], default: str) -> str:
     if isinstance(value, str) and _OUTPUT_KEY_RE.match(value):
         return value
     return default
+
+
+def _config_int(
+    config: dict[str, Any],
+    key: str,
+    default: int,
+    *,
+    minimum: int,
+    maximum: int,
+) -> int:
+    value = config.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return max(minimum, min(maximum, value))
 
 
 def _normalize_decision(raw: Any) -> dict[str, Any]:
@@ -376,6 +411,71 @@ class _WorkflowExecutor:
                 latency_ms=int((time.perf_counter() - started) * 1000),
                 status="success",
             )
+        )
+        return result
+
+    async def _research_tool_call(
+        self,
+        node: WorkflowNode,
+        descriptor: Any,
+        arguments: dict[str, Any],
+        tool_call_id: str,
+    ) -> Any:
+        """Execute one search/fetch call with the standard tool event contract."""
+
+        safe_arguments = mask_arguments(arguments, descriptor.sensitive_fields)
+        await self.sink.emit(
+            "tool_call_started",
+            {
+                "tool_call_id": tool_call_id,
+                "tool_name": descriptor.name,
+                "arguments": safe_arguments,
+                "node_id": node.id,
+                "phase": "deep_research",
+            },
+        )
+        started = time.perf_counter()
+        try:
+            result = await self.tool_gateway.execute(
+                ToolInvocation(
+                    execution_id=self.execution_id,
+                    tool_call_id=tool_call_id,
+                    tool_name=descriptor.name,
+                    arguments=arguments,
+                    user_id=self.user.user_id,
+                    approved=True,
+                ),
+                self.user,
+            )
+        except (GraphBubbleUp, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            await self.sink.emit(
+                "tool_call_completed",
+                {
+                    "tool_call_id": tool_call_id,
+                    "tool_name": descriptor.name,
+                    "status": "failed",
+                    "ok": False,
+                    "duration_ms": int((time.perf_counter() - started) * 1000),
+                    "error": str(exc),
+                    "node_id": node.id,
+                    "phase": "deep_research",
+                },
+            )
+            raise
+        await self.sink.emit(
+            "tool_call_completed",
+            {
+                "tool_call_id": tool_call_id,
+                "tool_name": descriptor.name,
+                "status": result.status,
+                "ok": result.ok,
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+                "error": result.error,
+                "node_id": node.id,
+                "phase": "deep_research",
+            },
         )
         return result
 
@@ -916,6 +1016,315 @@ class _WorkflowExecutor:
             citations=citations,
         )
 
+    async def _deep_research(self, node: WorkflowNode, state: WorkflowState) -> _Outcome:
+        config = node.config
+        variables = dict(state.get("variables") or {})
+        question = render_text(
+            str(config.get("question") or "{{ input }}"), variables
+        ).strip()
+        if not question or ("{{" in question and "}}" in question):
+            raise RuntimeError(
+                f"deep_research node {node.id} requires a non-empty question"
+            )
+
+        max_queries = _config_int(
+            config,
+            "max_queries",
+            DEFAULT_MAX_QUERIES,
+            minimum=MIN_QUERIES,
+            maximum=MAX_QUERIES,
+        )
+        results_per_query = _config_int(
+            config,
+            "results_per_query",
+            DEFAULT_RESULTS_PER_QUERY,
+            minimum=1,
+            maximum=10,
+        )
+        max_sources = _config_int(
+            config,
+            "max_sources",
+            DEFAULT_MAX_SOURCES,
+            minimum=1,
+            maximum=MAX_SOURCES,
+        )
+        max_source_chars = _config_int(
+            config,
+            "max_source_chars",
+            DEFAULT_MAX_SOURCE_CHARS,
+            minimum=500,
+            maximum=20000,
+        )
+        model_config_id = (
+            config.get("model_config_id")
+            if isinstance(config.get("model_config_id"), str)
+            else None
+        )
+        temperature = config.get("temperature")
+        temperature = (
+            float(temperature)
+            if isinstance(temperature, (int, float)) and not isinstance(temperature, bool)
+            else None
+        )
+        max_tokens = config.get("max_tokens")
+        max_tokens = (
+            int(max_tokens)
+            if isinstance(max_tokens, int) and not isinstance(max_tokens, bool)
+            else None
+        )
+        timeout_seconds = self._node_timeout(node)
+
+        descriptors = await self._with_retry(
+            node,
+            lambda: self.tool_gateway.describe([SEARCH_TOOL, FETCH_TOOL], self.user),
+        )
+        available = {
+            descriptor.name: descriptor
+            for descriptor in descriptors
+            if descriptor.enabled
+        }
+        missing = [
+            name for name in (SEARCH_TOOL, FETCH_TOOL) if name not in available
+        ]
+        if missing:
+            raise RuntimeError(
+                f"deep_research node {node.id} requires tools: {', '.join(missing)}"
+            )
+        for name in (SEARCH_TOOL, FETCH_TOOL):
+            descriptor = available[name]
+            if decide_tool_approval(descriptor).effect is PolicyEffect.REQUIRE_APPROVAL:
+                raise RuntimeError(
+                    f"deep_research node {node.id} cannot use {name!r}: "
+                    "interactive approval is not supported inside the node"
+                )
+
+        await self.sink.emit(
+            "deep_research_started",
+            {
+                "node_id": node.id,
+                "question": question,
+                "max_queries": max_queries,
+                "max_sources": max_sources,
+            },
+        )
+
+        plan_result = await self._with_retry(
+            node,
+            lambda: self._chat(
+                node=node,
+                model_config_id=model_config_id,
+                messages=planning_messages(question),
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout_seconds=timeout_seconds,
+            ),
+        )
+        plan_usage = plan_result.usage
+        usage = accumulate_usage(
+            state.get("usage", {}),
+            plan_usage.prompt_tokens,
+            plan_usage.completion_tokens,
+            plan_usage.total_tokens,
+        )
+        queries = parse_query_plan(
+            plan_result.message.content or "",
+            question=question,
+            maximum=max_queries,
+        )
+        await self.sink.emit(
+            "deep_research_planned",
+            {"node_id": node.id, "question": question, "queries": queries},
+        )
+
+        search_descriptor = available[SEARCH_TOOL]
+        fetch_descriptor = available[FETCH_TOOL]
+
+        async def search(index: int, query: str) -> Any:
+            return await self._with_retry(
+                node,
+                lambda index=index, query=query: self._research_tool_call(
+                    node,
+                    search_descriptor,
+                    {"query": query, "max_results": results_per_query},
+                    research_tool_call_id(node.id, "search", index, query),
+                ),
+            )
+
+        search_outcomes = await asyncio.gather(
+            *(search(index, query) for index, query in enumerate(queries)),
+            return_exceptions=True,
+        )
+        batches: list[list[dict[str, str]]] = []
+        search_errors: list[str] = []
+        for query, outcome in zip(queries, search_outcomes, strict=True):
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            if isinstance(outcome, BaseException):
+                search_errors.append(f"{query}: {outcome}")
+                await self.sink.emit(
+                    "deep_research_query_failed",
+                    {"node_id": node.id, "query": query, "error": str(outcome)},
+                )
+                continue
+            if not outcome.ok:
+                error = outcome.error or outcome.status
+                search_errors.append(f"{query}: {error}")
+                await self.sink.emit(
+                    "deep_research_query_failed",
+                    {"node_id": node.id, "query": query, "error": error},
+                )
+                continue
+            results = normalize_search_results(outcome.output)
+            if results:
+                batches.append(results)
+            else:
+                search_errors.append(f"{query}: no results")
+
+        if not batches:
+            detail = search_errors[0] if search_errors else "no results"
+            raise RuntimeError(f"deep research search failed: {detail}")
+        candidates = rank_candidates(batches, limit=max_sources)
+        if not candidates:
+            raise RuntimeError("deep research search produced no usable URLs")
+        await self.sink.emit(
+            "deep_research_sources_selected",
+            {
+                "node_id": node.id,
+                "sources": [
+                    {"title": candidate["title"], "url": candidate["url"]}
+                    for candidate in candidates
+                ],
+            },
+        )
+
+        async def fetch(index: int, candidate: dict[str, Any]) -> Any:
+            return await self._with_retry(
+                node,
+                lambda index=index, candidate=candidate: self._research_tool_call(
+                    node,
+                    fetch_descriptor,
+                    {
+                        "url": candidate["url"],
+                        "max_chars": max_source_chars,
+                    },
+                    research_tool_call_id(
+                        node.id, "fetch", index, candidate["url"]
+                    ),
+                ),
+            )
+
+        fetch_outcomes = await asyncio.gather(
+            *(
+                fetch(index, candidate)
+                for index, candidate in enumerate(candidates)
+            ),
+            return_exceptions=True,
+        )
+        sources: list[ResearchSource] = []
+        fetch_errors: list[str] = []
+        for candidate, outcome in zip(candidates, fetch_outcomes, strict=True):
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            if isinstance(outcome, BaseException):
+                fetch_errors.append(f"{candidate['url']}: {outcome}")
+                await self.sink.emit(
+                    "deep_research_source_failed",
+                    {
+                        "node_id": node.id,
+                        "url": candidate["url"],
+                        "error": str(outcome),
+                    },
+                )
+                continue
+            if not outcome.ok:
+                error = outcome.error or outcome.status
+                fetch_errors.append(f"{candidate['url']}: {error}")
+                await self.sink.emit(
+                    "deep_research_source_failed",
+                    {"node_id": node.id, "url": candidate["url"], "error": error},
+                )
+                continue
+            source = build_source(
+                len(sources) + 1,
+                candidate,
+                outcome.output,
+                max_chars=max_source_chars,
+            )
+            if source is None:
+                fetch_errors.append(f"{candidate['url']}: no extractable text")
+                await self.sink.emit(
+                    "deep_research_source_failed",
+                    {
+                        "node_id": node.id,
+                        "url": candidate["url"],
+                        "error": "no extractable text",
+                    },
+                )
+                continue
+            sources.append(source)
+
+        if not sources:
+            detail = fetch_errors[0] if fetch_errors else "no readable pages"
+            raise RuntimeError(f"deep research could not fetch any source: {detail}")
+        citations = citation_payload(sources)
+        await self.sink.emit(
+            "deep_research_sources_ready",
+            {
+                "node_id": node.id,
+                "count": len(sources),
+                "citations": citations,
+            },
+        )
+
+        synthesis_result = await self._with_retry(
+            node,
+            lambda: self._chat(
+                node=node,
+                model_config_id=model_config_id,
+                messages=synthesis_messages(question, sources),
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout_seconds=timeout_seconds,
+            ),
+        )
+        synthesis_usage = synthesis_result.usage
+        usage = accumulate_usage(
+            usage,
+            synthesis_usage.prompt_tokens,
+            synthesis_usage.completion_tokens,
+            synthesis_usage.total_tokens,
+        )
+        body = (synthesis_result.message.content or "").strip()
+        if not body:
+            raise RuntimeError("deep research synthesis returned an empty report")
+        report = format_report(body, sources)
+        key = _output_key(config, "research_report")
+        await self.sink.emit(
+            "message_completed",
+            {
+                "role": "assistant",
+                "content": report,
+                "node_id": node.id,
+                "finish_reason": "stop",
+            },
+        )
+        await self.sink.emit(
+            "deep_research_completed",
+            {
+                "node_id": node.id,
+                "question": question,
+                "queries": queries,
+                "sources": citations,
+                "report_chars": len(report),
+            },
+        )
+        return _Outcome(
+            output=report,
+            variables={key: report},
+            usage=usage,
+            citations=citations,
+        )
+
     async def _condition(self, node: WorkflowNode, state: WorkflowState) -> _Outcome:
         variables = dict(state.get("variables") or {})
         expression = str(node.config.get("expression") or "")
@@ -1005,6 +1414,7 @@ class _WorkflowExecutor:
             "agent": self._agent,
             "tool": self._tool,
             "knowledge": self._knowledge,
+            "deep_research": self._deep_research,
             "condition": self._condition,
             "approval": self._approval,
             "end": self._end,

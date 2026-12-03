@@ -111,6 +111,8 @@ START → agent(decide) ──有 tool_calls──→ tools(act) → agent …
 
 **网页读取**：`platform_web_fetch` 读取公开网页并抽取标题、正文、链接；仅允许公网地址，重定向逐跳重新校验，限制响应大小与正文字符数。`platform_web_search` 依赖 `APP_SEARCH_URL` 指向的 SearXNG 兼容 JSON 服务。
 
+**网页引用**：成功的 `platform_web_search` / `platform_web_fetch` 输出会规范化成 `web_citations`，按 URL 去重、最多 20 条，随 `web_citations_updated` 事件和最终 `output_payload` 返回；前端分组展示可点击来源。知识引用保持不变。
+
 **扫描 PDF OCR**：文本提取为空时，使用 `pdftoppm` + `tesseract` 对前 N 页 OCR（`APP_OCR_*` 配置）。默认语言 `eng`；中文扫描件需安装 `chi_sim` 语言包并设置 `APP_OCR_LANGUAGES=chi_sim+eng`。
 
 **工具发现（`platform_search_tools`）**：这是控制面工具，不是业务工具。候选范围是平台所有启用扩展工具，按用户权限过滤；基线工具不参与检索，也不再要求 Agent 逐个绑定。检索在进程内用轻量词法打分（名称/描述，中英文 token），返回 top-k 精简结果；命中的工具写入本次执行的 `discovered_tool_names`，下一轮模型调用才注入完整 schema。整个过程不额外调用 LLM，也不遍历全量工具目录。
@@ -394,3 +396,4 @@ Verifier 通过 `VerifierGateway` 注入，runtime 不 import 领域模块；实
 | 2026-12-03 | 长期记忆 v1：用户会话记忆按相关性注入 L0，画像请求扩大召回；无用户 CRUD |
 | 2026-12-03 | 长期记忆 v2：异步抽取事实/偏好/目标存入 `user_memories`，指纹去重，与情景记忆一起注入 L0（不变量 I23） |
 | 2026-12-03 | 新增 L1 网页读取 `platform_web_fetch`；扫描 PDF OCR 回退（pdftoppm + tesseract）；后台任务关闭等待有界 |
+| 2026-12-03 | 网页引用聚合与前端可点击引用；新增 `deep_research` 工作流节点（规划→搜索→读取→带引用报告） |

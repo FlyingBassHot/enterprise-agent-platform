@@ -35,6 +35,7 @@ const BADGES: Record<string, { label: string; type: TagType; mark?: string }> = 
   workflow_node_completed: { label: '节点完成', type: 'success', mark: '✓' },
   workflow_node_failed: { label: '节点失败', type: 'danger', mark: '✕' },
   knowledge_retrieved: { label: '知识检索', type: 'info' },
+  web_citations_updated: { label: '网页引用', type: 'info' },
   approval_required: { label: '待审批', type: 'warning' },
   approval_resolved: { label: '审批结果', type: 'info' },
   plan_updated: { label: '计划更新', type: 'info' },
@@ -135,6 +136,11 @@ function summary(event: TimelineEvent): string {
       const citations = Array.isArray(payload.citations) ? payload.citations : []
       const count = typeof payload.count === 'number' ? payload.count : citations.length
       return `${clip(payload.query, 60) || '知识检索'} · ${count} 条引用`
+    }
+    case 'web_citations_updated': {
+      const citations = Array.isArray(payload.citations) ? payload.citations : []
+      const count = typeof payload.count === 'number' ? payload.count : citations.length
+      return `网页引用 · ${count} 条`
     }
     case 'approval_required':
       return `${payload.tool_name || '工具'} · 风险 ${payload.risk_level || '-'}`

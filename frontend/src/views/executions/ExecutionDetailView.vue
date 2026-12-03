@@ -15,6 +15,7 @@ import JsonBlock from '@/components/JsonBlock.vue'
 import MetricCard from '@/components/MetricCard.vue'
 import ExecutionTimeline from '@/components/ExecutionTimeline.vue'
 import KnowledgeCitations from '@/components/KnowledgeCitations.vue'
+import WebCitations from '@/components/WebCitations.vue'
 import { agentsApi, approvalsApi, executionsApi } from '@/api/platform'
 import {
   useExecutionStream,
@@ -25,6 +26,11 @@ import {
   parseKnowledgeCitations,
   type KnowledgeCitation,
 } from '@/components/knowledgeCitations'
+import {
+  mergeWebCitations,
+  parseWebCitations,
+  type WebCitation,
+} from '@/components/webCitations'
 import { useAuthStore } from '@/stores/auth'
 import type {
   AgentInfo,
@@ -47,6 +53,7 @@ const detail = ref<ExecutionDetail | null>(null)
 const events = ref<ExecutionEventInfo[]>([])
 const toolCalls = ref<ToolCallRecord[]>([])
 const knowledgeCitations = ref<KnowledgeCitation[]>([])
+const webCitations = ref<WebCitation[]>([])
 const agents = ref<AgentInfo[]>([])
 const loading = ref(false)
 const error = ref('')
@@ -184,6 +191,10 @@ function citationsFromDetail(data: ExecutionDetail | null): KnowledgeCitation[] 
   return parseKnowledgeCitations(data?.output_payload?.knowledge_citations)
 }
 
+function webCitationsFromDetail(data: ExecutionDetail | null): WebCitation[] {
+  return parseWebCitations(data?.output_payload?.web_citations)
+}
+
 function citationsFromEvents(list: ExecutionEventInfo[]): KnowledgeCitation[] {
   const collected: KnowledgeCitation[] = []
   for (const event of list) {
@@ -194,11 +205,26 @@ function citationsFromEvents(list: ExecutionEventInfo[]): KnowledgeCitation[] {
   return collected
 }
 
+function webCitationsFromEvents(list: ExecutionEventInfo[]): WebCitation[] {
+  const collected: WebCitation[] = []
+  for (const event of list) {
+    if (event.type === 'web_citations_updated') {
+      collected.push(...parseWebCitations(event.payload.citations ?? event.payload))
+    }
+  }
+  return collected
+}
+
 function mergeCitations(data: ExecutionDetail | null) {
   knowledgeCitations.value = mergeKnowledgeCitations(
     knowledgeCitations.value,
     citationsFromDetail(data),
     citationsFromEvents(events.value),
+  )
+  webCitations.value = mergeWebCitations(
+    webCitations.value,
+    webCitationsFromDetail(data),
+    webCitationsFromEvents(events.value),
   )
 }
 
@@ -246,6 +272,12 @@ function handleStreamEvent(event: ExecutionEventDto) {
         knowledgeCitations.value,
         incoming,
       )
+    }
+  }
+  if (event.type === 'web_citations_updated') {
+    const incoming = parseWebCitations(event.payload.citations ?? event.payload)
+    if (incoming.length) {
+      webCitations.value = mergeWebCitations(webCitations.value, incoming)
     }
   }
   if (event.type === 'tool_call_completed') {
@@ -336,6 +368,10 @@ async function load() {
       citationsFromDetail(detailData),
       citationsFromEvents(eventList),
     )
+    webCitations.value = mergeWebCitations(
+      webCitationsFromDetail(detailData),
+      webCitationsFromEvents(eventList),
+    )
     startStreaming()
     void loadToolCalls(id)
   } catch (err) {
@@ -344,6 +380,7 @@ async function load() {
     events.value = []
     toolCalls.value = []
     knowledgeCitations.value = []
+    webCitations.value = []
     error.value = describeError(err)
   } finally {
     if (token === loadToken) loading.value = false
@@ -355,6 +392,7 @@ function resetAndLoad() {
   events.value = []
   toolCalls.value = []
   knowledgeCitations.value = []
+  webCitations.value = []
   toolCallsError.value = ''
   error.value = ''
   activeTab.value = 'events'
@@ -720,6 +758,12 @@ onBeforeUnmount(() => {
         v-if="knowledgeCitations.length"
         :citations="knowledgeCitations"
         title="知识引用"
+      />
+
+      <WebCitations
+        v-if="webCitations.length"
+        :citations="webCitations"
+        title="网页引用"
       />
 
       <div class="card">

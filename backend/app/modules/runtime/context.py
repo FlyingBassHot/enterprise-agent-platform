@@ -37,6 +37,8 @@ class AgentState(TypedDict, total=False):
     error: str | None
     usage: dict[str, int]
     knowledge_citations: list[dict[str, Any]]
+    # Normalized external web citations from successful web search/fetch tools.
+    web_citations: list[dict[str, Any]]
     # Tool descriptors are resolved once per run so every turn sees the same
     # tool prefix (provider prompt caching) and the loop spends no DB roundtrip.
     tool_descriptors: list[dict[str, Any]]

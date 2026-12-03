@@ -12,6 +12,7 @@ NodeType = Literal[
     "agent",
     "tool",
     "knowledge",
+    "deep_research",
     "condition",
     "approval",
     "end",
@@ -204,6 +205,34 @@ def validate_definition(definition: WorkflowDefinition) -> WorkflowValidationRes
                 errors.append(f"knowledge node {node.id} requires a query")
             if _output_key(config, "knowledge") is None:
                 errors.append(f"knowledge node {node.id} has an invalid output_key")
+        elif node.type == "deep_research":
+            question = config.get("question")
+            if question is not None and (
+                not isinstance(question, str) or not question.strip()
+            ):
+                errors.append(
+                    f"deep_research node {node.id} question must be a non-empty string"
+                )
+            if _output_key(config, "research_report") is None:
+                errors.append(f"deep_research node {node.id} has an invalid output_key")
+            for key, minimum, maximum in (
+                ("max_queries", 2, 4),
+                ("results_per_query", 1, 10),
+                ("max_sources", 1, 8),
+                ("max_source_chars", 500, 20000),
+            ):
+                if key not in config:
+                    continue
+                value = config[key]
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, int)
+                    or not minimum <= value <= maximum
+                ):
+                    errors.append(
+                        f"deep_research node {node.id} {key} must be an integer "
+                        f"in [{minimum}, {maximum}]"
+                    )
         elif node.type == "condition":
             if not isinstance(config.get("expression"), str) or not config["expression"].strip():
                 errors.append(f"condition node {node.id} requires an expression")

@@ -288,7 +288,7 @@ def _ocr_pdf(data: bytes, page_count: int) -> list[ParsedSection]:
         for image in sorted(glob(str(prefix) + "*.png")):
             try:
                 ocr = subprocess.run(
-                    [tesseract, image, "stdout", "-l", settings.ocr_languages],
+                    [tesseract, image, "stdout", "-l", settings.ocr_languages, "--psm", "6"],
                     capture_output=True,
                     timeout=60,
                     check=False,

@@ -55,7 +55,7 @@ async def lifespan(app: FastAPI):
             logger.info("recovered stale executions", extra={"event": "recovery"})
     logger.info("application started", extra={"event": "startup"})
     yield
-    await shutdown_executions()
+    await shutdown_executions(timeout=3.0)
     await close_checkpointer()
     logger.info("application stopped", extra={"event": "shutdown"})
 

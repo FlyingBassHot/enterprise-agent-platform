@@ -7,6 +7,7 @@ import MessageBubble from '@/components/MessageBubble.vue'
 import ToolCallCard from '@/components/ToolCallCard.vue'
 import ApprovalDialog from '@/components/ApprovalDialog.vue'
 import KnowledgeCitations from '@/components/KnowledgeCitations.vue'
+import WebCitations from '@/components/WebCitations.vue'
 import WorkspaceRootSidebar from '@/components/WorkspaceRootSidebar.vue'
 import WorkspaceFilePreview from '@/components/WorkspaceFilePreview.vue'
 import StatusTag from '@/components/StatusTag.vue'
@@ -33,6 +34,11 @@ import {
   parseKnowledgeCitations,
   type KnowledgeCitation,
 } from '@/components/knowledgeCitations'
+import {
+  mergeWebCitations,
+  parseWebCitations,
+  type WebCitation,
+} from '@/components/webCitations'
 import { formatBytes, formatDate } from '@/utils/format'
 
 interface ChatMessage {
@@ -109,6 +115,7 @@ const liveStatus = ref('')
 const liveToolCalls = ref<LiveToolCall[]>([])
 const liveApprovals = ref<LiveApproval[]>([])
 const knowledgeCitations = ref<KnowledgeCitation[]>([])
+const webCitations = ref<WebCitation[]>([])
 const approvalDialogVisible = ref(false)
 const decisionLoading = ref(false)
 const cancelLoading = ref(false)
@@ -333,6 +340,7 @@ function resetLiveState() {
   liveToolCalls.value = []
   liveApprovals.value = []
   knowledgeCitations.value = []
+  webCitations.value = []
   approvalDialogVisible.value = false
   assistantDraftId.value = ''
   streamSeq.value = 0
@@ -566,6 +574,10 @@ async function finalizeExecution(nextStatus: string) {
       knowledgeCitations.value,
       parseKnowledgeCitations(detail.output_payload?.knowledge_citations),
     )
+    webCitations.value = mergeWebCitations(
+      webCitations.value,
+      parseWebCitations(detail.output_payload?.web_citations),
+    )
     approvalDialogVisible.value = false
   } catch (err) {
     if (execution.value?.id === targetId) chatError.value = describeError(err)
@@ -725,6 +737,13 @@ function handleStreamEvent(event: ExecutionEventDto) {
           knowledgeCitations.value,
           incoming,
         )
+      }
+      break
+    }
+    case 'web_citations_updated': {
+      const incoming = parseWebCitations(payload.citations ?? payload)
+      if (incoming.length) {
+        webCitations.value = mergeWebCitations(webCitations.value, incoming)
       }
       break
     }
@@ -1130,6 +1149,13 @@ onMounted(async () => {
               v-if="knowledgeCitations.length"
               :citations="knowledgeCitations"
               title="知识引用"
+              compact
+            />
+
+            <WebCitations
+              v-if="webCitations.length"
+              :citations="webCitations"
+              title="网页引用"
               compact
             />
 

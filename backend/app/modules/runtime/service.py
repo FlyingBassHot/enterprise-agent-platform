@@ -263,6 +263,7 @@ class RuntimeService:
                 }
                 for index, chunk in enumerate(chunks, start=1)
             ],
+            "web_citations": [],
         }
         checkpointer = await self._resolve_checkpointer()
         graph = self._graph(snapshot, user, checkpointer, skills)
@@ -443,6 +444,7 @@ class RuntimeService:
             "steps": state.get("steps", 0),
             "tool_calls": last_assistant.get("tool_calls") or [],
             "knowledge_citations": state.get("knowledge_citations") or [],
+            "web_citations": state.get("web_citations") or [],
             "plan": state.get("plan") or [],
             "verification": {
                 "status": verification_status or "skipped",
