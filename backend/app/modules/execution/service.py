@@ -1677,10 +1677,17 @@ async def shutdown_executions(timeout: float = 5.0) -> None:
 
     global _SHUTTING_DOWN
     _SHUTTING_DOWN = True
+    best_effort = [
+        task
+        for task in (*_TITLE_TASKS, *_MEMORY_TASKS)
+        if not task.done()
+    ]
+    for task in best_effort:
+        task.cancel()
+    if best_effort:
+        await asyncio.wait(best_effort, timeout=1.0)
     tasks = [task for task in _TASKS.values() if not task.done()]
     tasks.extend(task for task in _RESUME_DRAINS if not task.done())
-    tasks.extend(task for task in _TITLE_TASKS if not task.done())
-    tasks.extend(task for task in _MEMORY_TASKS if not task.done())
     for task in tasks:
         task.cancel()
     if tasks:

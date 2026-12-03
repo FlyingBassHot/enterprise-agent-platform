@@ -25,11 +25,13 @@ from app.modules.tool.builtin import (
     register_builtin_tools,
 )
 from app.modules.tool.builtin import http as builtin_http
+from app.modules.tool.builtin import web_fetch as builtin_web_fetch
 from app.modules.tool.builtin.artifacts import read_artifact_tool
 from app.modules.tool.builtin.calculator import calculator_tool
 from app.modules.tool.builtin.plan import update_plan_tool
 from app.modules.tool.builtin.search import web_search_tool
 from app.modules.tool.builtin.time import current_time_tool
+from app.modules.tool.builtin.web_fetch import web_fetch_tool
 from app.modules.tool.models import Tool
 from app.modules.tool.registry import NativeToolRegistry
 from app.modules.tool.service import ToolService
@@ -560,6 +562,7 @@ def test_baseline_names_exclude_time_and_preserve_order() -> None:
         "platform_read_artifact",
         "platform_http_request",
         "platform_web_search",
+        "platform_web_fetch",
         "platform_calculator",
         SEARCH_TOOL_NAME,
     ]
@@ -633,3 +636,58 @@ async def test_web_search_normalizes_provider_results(
         "snippet": "alpha",
     }
     assert output["results"][1]["snippet"] == "beta"
+
+
+async def test_web_fetch_extracts_html(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ipaddress
+
+    class FetchResponse:
+        status_code = 200
+        headers = {"content-type": "text/html; charset=utf-8"}
+        url = "https://example.test/article"
+
+        async def aiter_bytes(self):
+            yield b"<html><head><title>Readable title</title></head><body><main><h1>Hello</h1><p>Useful body text.</p><script>bad()</script><a href='/next'>next</a></main></body></html>"
+
+    class FetchContext:
+        async def __aenter__(self):
+            return FetchResponse()
+
+        async def __aexit__(self, *exc: object) -> bool:
+            return False
+
+    class FetchClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            return False
+
+        def stream(self, *args: Any, **kwargs: Any) -> FetchContext:
+            return FetchContext()
+
+    async def public_addresses(host: str, port: int):
+        return [ipaddress.ip_address("93.184.216.34")]
+
+    monkeypatch.setattr(builtin_web_fetch, "_resolve_addresses", public_addresses)
+    monkeypatch.setattr(builtin_web_fetch, "build_client", lambda timeout: FetchClient())
+
+    output = await web_fetch_tool({"url": "https://example.test/article"}, _ctx())
+    assert output["title"] == "Readable title"
+    assert "Useful body text" in output["text"]
+    assert "bad()" not in output["text"]
+    assert output["links"] == ["https://example.test/next"]
+
+
+async def test_web_fetch_blocks_private_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ipaddress
+
+    async def private_addresses(host: str, port: int):
+        return [ipaddress.ip_address("127.0.0.1")]
+
+    monkeypatch.setattr(builtin_web_fetch, "_resolve_addresses", private_addresses)
+
+    with pytest.raises(ToolError, match="non-public"):
+        await web_fetch_tool({"url": "https://example.test"}, _ctx())

@@ -105,9 +105,13 @@ START → agent(decide) ──有 tool_calls──→ tools(act) → agent …
 
 **Provider 响应守卫**：非 JSON 的 chat 响应、非 `text/event-stream` 的流式响应、完全没有 `data:` 事件或不含 choices 的流，一律以 `ModelError` 失败，禁止把错误中间层解释为“空答案成功”。
 
-**L1 基线工具**：每次执行的有效工具集 = `BASELINE_TOOL_NAMES` ∪ `discovered_tool_names`。基线为 `update_plan` / `read_artifact` / `http_request` / `web_search` / `calculator`，所有 Agent 默认可用，不需要逐条绑定；旧快照中的 `tool_names` 仅作为兼容预加载，不再构成授权边界。基线 descriptor 不参与 `snapshot.tool_versions` 的版本过滤（版本随平台代码）。基线调用同样经过权限、审批、超时与审计。
+**L1 基线工具**：每次执行的有效工具集 = `BASELINE_TOOL_NAMES` ∪ `discovered_tool_names`。基线为 `update_plan` / `read_artifact` / `http_request` / `web_search` / `web_fetch` / `calculator`，所有 Agent 默认可用，不需要逐条绑定；旧快照中的 `tool_names` 仅作为兼容预加载，不再构成授权边界。基线 descriptor 不参与 `snapshot.tool_versions` 的版本过滤（版本随平台代码）。基线调用同样经过权限、审批、超时与审计。
 
 基线不提供 per-Agent 开关：它是平台标准库，而不是可选插件。工具管理页只展示扩展工具（MCP、HTTP、领域插件）；Agent 编辑器不提供基线勾选。
+
+**网页读取**：`platform_web_fetch` 读取公开网页并抽取标题、正文、链接；仅允许公网地址，重定向逐跳重新校验，限制响应大小与正文字符数。`platform_web_search` 依赖 `APP_SEARCH_URL` 指向的 SearXNG 兼容 JSON 服务。
+
+**扫描 PDF OCR**：文本提取为空时，使用 `pdftoppm` + `tesseract` 对前 N 页 OCR（`APP_OCR_*` 配置）。默认语言 `eng`；中文扫描件需安装 `chi_sim` 语言包并设置 `APP_OCR_LANGUAGES=chi_sim+eng`。
 
 **工具发现（`platform_search_tools`）**：这是控制面工具，不是业务工具。候选范围是平台所有启用扩展工具，按用户权限过滤；基线工具不参与检索，也不再要求 Agent 逐个绑定。检索在进程内用轻量词法打分（名称/描述，中英文 token），返回 top-k 精简结果；命中的工具写入本次执行的 `discovered_tool_names`，下一轮模型调用才注入完整 schema。整个过程不额外调用 LLM，也不遍历全量工具目录。
 
@@ -389,3 +393,4 @@ Verifier 通过 `VerifierGateway` 注入，runtime 不 import 领域模块；实
 | 2026-12-03 | 扩展工具改为全局发现，不再要求 per-Agent 绑定；Agent 编辑器移除工具选择 |
 | 2026-12-03 | 长期记忆 v1：用户会话记忆按相关性注入 L0，画像请求扩大召回；无用户 CRUD |
 | 2026-12-03 | 长期记忆 v2：异步抽取事实/偏好/目标存入 `user_memories`，指纹去重，与情景记忆一起注入 L0（不变量 I23） |
+| 2026-12-03 | 新增 L1 网页读取 `platform_web_fetch`；扫描 PDF OCR 回退（pdftoppm + tesseract）；后台任务关闭等待有界 |

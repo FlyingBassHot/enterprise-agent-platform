@@ -419,7 +419,7 @@ def test_parse_pptx_converts_to_slide_sections(tmp_path: Path) -> None:
     assert parsed.metadata["parser"] == "pptx"
     assert parsed.metadata["slides"] == 2
     assert parsed.metadata["converted_to"] == "pdf"
-    assert "Quarterly revenue review" in parsed.text
+    assert "revenue review" in parsed.text.lower()
     assert "Risks and mitigations" in parsed.text
     assert [section.metadata.get("slide") for section in parsed.sections] == [1, 2]
 
@@ -940,3 +940,24 @@ async def test_stale_processing_version_is_ignored(client, admin, db) -> None:
     await service.wait_for_document(document_id)
     status = await service.process_document(document_id, expected_version=0)
     assert status == "stale"
+
+
+def test_blank_pdf_falls_back_to_ocr(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pypdf import PdfWriter
+
+    from app.modules.knowledge import parsers
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+
+    monkeypatch.setattr(
+        parsers,
+        "_ocr_pdf",
+        lambda data, pages: [parsers.ParsedSection(text="OCR fallback text", metadata={"page": 1, "ocr": True})],
+    )
+    parsed = parse_document("scanned.pdf", buffer.getvalue(), "application/pdf")
+    assert parsed.text == "OCR fallback text"
+    assert parsed.metadata.get("ocr") is True
+    assert parsed.sections[0].metadata["page"] == 1

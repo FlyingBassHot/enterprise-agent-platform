@@ -49,6 +49,23 @@ class Settings(BaseSettings):
     search_timeout_seconds: int = 20
     search_max_results: int = 5
 
+    # Public web page reader. Empty allowlist means public hosts are allowed;
+    # private/loopback/link-local targets are always blocked.
+    web_fetch_allowed_hosts: Annotated[list[str], NoDecode] = []
+    web_fetch_timeout_seconds: int = 20
+    web_fetch_max_kb: int = 512
+    web_fetch_max_chars: int = 12000
+    # Fake-IP ranges used by transparent proxies (198.18.0.0/15) are not
+    # routable on the public internet; allow them when the host uses such a proxy.
+    web_fetch_allow_benchmark_ips: bool = True
+
+    # Scanned-PDF OCR. Requires pdftoppm/tesseract and the configured language
+    # data (install chi_sim for Chinese).
+    ocr_enabled: bool = True
+    ocr_languages: str = "eng"
+    ocr_max_pages: int = 20
+    ocr_dpi: int = 150
+
     bootstrap_admin_username: str | None = None
     bootstrap_admin_password: str | None = None
     bootstrap_token: str | None = None

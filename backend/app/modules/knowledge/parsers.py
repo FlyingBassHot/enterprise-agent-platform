@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from glob import glob
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -245,6 +246,66 @@ def _parse_converted(kind: str, data: bytes) -> ParsedDocument:
     )
 
 
+def _ocr_pdf(data: bytes, page_count: int) -> list[ParsedSection]:
+    """Best-effort OCR for scanned PDFs; returns one section per rendered page."""
+
+    settings = get_settings()
+    if not settings.ocr_enabled:
+        return []
+    pdftoppm = shutil.which("pdftoppm")
+    tesseract = shutil.which("tesseract")
+    if not pdftoppm or not tesseract:
+        return []
+    pages = min(page_count, max(1, int(settings.ocr_max_pages)))
+    with tempfile.TemporaryDirectory(prefix="agent-ocr-") as tmp:
+        root = Path(tmp)
+        source = root / "source.pdf"
+        source.write_bytes(data)
+        prefix = root / "page"
+        try:
+            rendered = subprocess.run(
+                [
+                    pdftoppm,
+                    "-png",
+                    "-r",
+                    str(max(72, int(settings.ocr_dpi))),
+                    "-f",
+                    "1",
+                    "-l",
+                    str(pages),
+                    str(source),
+                    str(prefix),
+                ],
+                capture_output=True,
+                timeout=120,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        if rendered.returncode != 0:
+            return []
+        sections: list[ParsedSection] = []
+        for image in sorted(glob(str(prefix) + "*.png")):
+            try:
+                ocr = subprocess.run(
+                    [tesseract, image, "stdout", "-l", settings.ocr_languages],
+                    capture_output=True,
+                    timeout=60,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if ocr.returncode != 0:
+                continue
+            text = ocr.stdout.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            match = re.search(r"-(\d+)\.png$", image)
+            page = int(match.group(1)) if match else len(sections) + 1
+            sections.append(ParsedSection(text=text, metadata={"page": page, "ocr": True}))
+        return sections
+
+
 def _parse_pdf(data: bytes) -> ParsedDocument:
     from pypdf import PdfReader
 
@@ -266,10 +327,16 @@ def _parse_pdf(data: bytes) -> ParsedDocument:
         raise
     except Exception as exc:  # noqa: BLE001 - third-party parsers raise many types
         raise DocumentParseError(f"Failed to parse PDF: {exc}") from exc
+    metadata: dict[str, Any] = {"parser": "pdf", "pages": page_count}
+    if not any(section.text.strip() for section in sections):
+        ocr_sections = _ocr_pdf(data, page_count)
+        if ocr_sections:
+            sections = ocr_sections
+            metadata["ocr"] = True
     return ParsedDocument(
         text=_section_text(sections),
         sections=sections,
-        metadata={"parser": "pdf", "pages": page_count},
+        metadata=metadata,
     )
 
 

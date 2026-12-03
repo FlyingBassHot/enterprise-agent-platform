@@ -19,6 +19,7 @@ from app.modules.tool.builtin.plan import update_plan_tool
 from app.modules.tool.builtin.search import web_search_tool
 from app.modules.tool.builtin.time import current_time_tool
 from app.modules.tool.builtin.tool_search import search_tools_tool
+from app.modules.tool.builtin.web_fetch import web_fetch_tool
 
 TOOL_NAMES = (
     "platform_current_time",
@@ -27,6 +28,7 @@ TOOL_NAMES = (
     "platform_http_request",
     "platform_calculator",
     "platform_web_search",
+    "platform_web_fetch",
     "platform_search_tools",
 )
 
@@ -39,6 +41,7 @@ BASELINE_TOOL_NAMES = (
     "platform_read_artifact",
     "platform_http_request",
     "platform_web_search",
+    "platform_web_fetch",
     "platform_calculator",
     SEARCH_TOOL_NAME,
 )
@@ -137,6 +140,28 @@ _SEARCH_OUTPUT: dict[str, Any] = {
         },
     },
     "required": ["query", "count", "results"],
+}
+
+_WEB_FETCH_OUTPUT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "url": {"type": "string"},
+        "final_url": {"type": "string"},
+        "title": {"type": "string"},
+        "content_type": {"type": "string"},
+        "text": {"type": "string"},
+        "links": {"type": "array", "items": {"type": "string"}},
+        "truncated": {"type": "boolean"},
+    },
+    "required": [
+        "url",
+        "final_url",
+        "title",
+        "content_type",
+        "text",
+        "links",
+        "truncated",
+    ],
 }
 
 _SEARCH_TOOLS_OUTPUT: dict[str, Any] = {
@@ -407,6 +432,40 @@ def build_descriptors() -> list[ToolDescriptor]:
             enabled=True,
         ),
         ToolDescriptor(
+            name="platform_web_fetch",
+            description=(
+                "读取公开网页并抽取标题、正文和链接，用于搜索结果的后续阅读与引用。"
+                "只允许公网地址；遇到登录墙、二进制内容或私有地址会失败。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "minLength": 8,
+                        "maxLength": 2048,
+                        "description": "要读取的 http/https 网页地址",
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "minimum": 500,
+                        "maximum": 30000,
+                        "description": "返回正文最大字符数",
+                    },
+                },
+                "required": ["url"],
+                "additionalProperties": False,
+            },
+            output_schema=_WEB_FETCH_OUTPUT,
+            version="1.0.0",
+            source_type="native",
+            risk_level="low",
+            timeout_seconds=25,
+            permission_scope=[],
+            requires_approval=False,
+            enabled=True,
+        ),
+        ToolDescriptor(
             name=SEARCH_TOOL_NAME,
             description=(
                 "在平台已启用的扩展工具中检索。需要某项外部能力但工具列表里没有时，"
@@ -452,6 +511,7 @@ def tool_handlers() -> dict[str, _CALLABLE]:
         "platform_http_request": http_request_tool,
         "platform_calculator": calculator_tool,
         "platform_web_search": web_search_tool,
+        "platform_web_fetch": web_fetch_tool,
         SEARCH_TOOL_NAME: search_tools_tool,
     }
 
