@@ -165,6 +165,31 @@ export interface AgentInfo {
   updated_at: string
 }
 
+export interface AgentSkillPreview {
+  name: string
+  version: number | null
+  declared_version: string | null
+  available: boolean
+}
+
+export interface AgentSystemPreview {
+  agent_id: string
+  preview_kind: 'composition'
+  notice: string
+  kernel_version: string
+  kernel_prompt: string
+  prompt_available: boolean
+  prompt_error: string | null
+  prompt_id: string | null
+  prompt_version_id: string | null
+  prompt_version: number | null
+  system_prompt: string
+  task_prompt: string
+  tool_instructions: string
+  skills: AgentSkillPreview[]
+  compiled_preview: string
+}
+
 export interface WorkspaceAgentInfo {
   id: string
   name: string

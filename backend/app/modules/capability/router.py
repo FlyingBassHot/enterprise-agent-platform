@@ -12,6 +12,7 @@ from app.infrastructure.database.session import get_db
 from app.modules.agent.service import AgentService
 from app.modules.capability.service import (
     CapabilityCategory,
+    CapabilityManifestResponse,
     CapabilityResponse,
     CapabilityService,
 )
@@ -56,6 +57,15 @@ async def list_capabilities(
         include_unavailable=include_unavailable,
         limit=limit,
     )
+
+
+@router.get("/manifest", response_model=CapabilityManifestResponse)
+async def get_capability_manifest(
+    user: UserContext = Depends(require_permission("tools:read")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Stable metadata for every registered capability; no startup snapshot."""
+    return await CapabilityService(db).manifest(user=user)
 
 
 @router.get("/kernel", response_model=KernelPromptResponse)

@@ -572,45 +572,12 @@ class ToolService(ToolGateway):
     ) -> tuple[str | None, bool]:
         if not execution_id:
             return None, False
-        from app.modules.execution.models import AgentExecution, Conversation
-        from app.modules.permission.service import PermissionService
         from app.modules.workspace.service import WorkspaceService
 
-        execution = await self.db.get(AgentExecution, execution_id)
-        if execution is None or not execution.conversation_id:
-            return None, False
-        conversation = await self.db.get(Conversation, execution.conversation_id)
-        if conversation is None or not conversation.root_id:
-            return None, False
-        service = WorkspaceService(self.db)
-        root = await service.repo.get_root(conversation.root_id)
-        if root is None:
-            return None, False
-        effective_agent_id = agent_id or execution.agent_id
-        grant = await service.repo.get_agent_root(effective_agent_id, root.id)
-        if grant is None:
-            return None, False
-        permissions = PermissionService(self.db)
-        readable = await permissions.can_access_resource(
-            user,
-            resource_type="file_root",
-            resource_id=root.id,
-            action="read",
-            owner_id=root.owner_id,
+        facts = await WorkspaceService(self.db).resolve_execution_workspace(
+            user, execution_id, agent_id=agent_id
         )
-        if not readable:
-            return None, False
-        writable = grant.permission == "write" and await permissions.can_access_resource(
-            user,
-            resource_type="file_root",
-            resource_id=root.id,
-            action="write",
-            owner_id=root.owner_id,
-        )
-        try:
-            return str(service.root_path(root)), writable
-        except AppError:
-            return None, False
+        return facts.path, facts.writable
 
     async def _search_tools(
         self,

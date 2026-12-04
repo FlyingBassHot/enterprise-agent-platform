@@ -113,3 +113,30 @@ class AgentValidationResult(BaseModel):
     valid: bool
     errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+
+class AgentSkillPreview(BaseModel):
+    name: str
+    version: int | None = None
+    declared_version: str | None = None
+    available: bool = False
+
+
+class AgentSystemPreview(BaseModel):
+    """Read-only composition preview of the system message for a draft agent."""
+
+    agent_id: str
+    preview_kind: Literal["composition"] = "composition"
+    notice: str
+    kernel_version: str
+    kernel_prompt: str
+    prompt_available: bool
+    prompt_error: str | None = None
+    prompt_id: str | None = None
+    prompt_version_id: str | None = None
+    prompt_version: int | None = None
+    system_prompt: str = ""
+    task_prompt: str = ""
+    tool_instructions: str = ""
+    skills: list[AgentSkillPreview] = Field(default_factory=list)
+    compiled_preview: str

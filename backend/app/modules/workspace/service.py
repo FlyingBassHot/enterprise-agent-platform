@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
@@ -13,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.contracts import UserContext
 from app.core.exceptions import (
+    AppError,
     ConflictError,
     NotFoundError,
     PermissionDeniedError,
@@ -42,6 +44,23 @@ from app.modules.workspace.schemas import (
 )
 
 _CHUNK_SIZE = 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceFacts:
+    """The file-root workspace visible to one execution, if any.
+
+    ``path`` stays ``None`` whenever the execution, conversation, agent grant
+    or user ACL does not authorize a workspace. Callers must treat that as
+    "unbound" and never fall back to a default directory.
+    """
+
+    path: str | None = None
+    writable: bool = False
+
+    @property
+    def bound(self) -> bool:
+        return self.path is not None
 
 
 class WorkspaceService:
@@ -114,6 +133,65 @@ class WorkspaceService:
         root = await self._root_or_404(root_id)
         await self._require_agent_root(actor, agent, root, "read")
         return root
+
+    async def resolve_execution_workspace(
+        self,
+        actor: UserContext,
+        execution_id: str,
+        *,
+        agent_id: str | None = None,
+    ) -> WorkspaceFacts:
+        """Resolve the file-root workspace for an execution, fail closed.
+
+        This is the single authorized lookup used by the file tools, the
+        execution runtime and the capability provider: the execution must
+        belong to the caller, its conversation must bind a root, the agent must
+        hold a grant on that root, and the caller must pass the root's ACL.
+        Any missing or revoked link yields an unbound result, never a path.
+        """
+
+        from app.modules.execution.models import AgentExecution, Conversation
+        from app.modules.permission.service import PermissionService
+
+        execution = await self.db.get(AgentExecution, execution_id)
+        if execution is None or not execution.conversation_id:
+            return WorkspaceFacts()
+        if not actor.is_superuser and execution.user_id != actor.user_id:
+            return WorkspaceFacts()
+        conversation = await self.db.get(Conversation, execution.conversation_id)
+        if conversation is None or not conversation.root_id:
+            return WorkspaceFacts()
+        if not actor.is_superuser and conversation.user_id != actor.user_id:
+            return WorkspaceFacts()
+        root = await self.repo.get_root(conversation.root_id)
+        if root is None:
+            return WorkspaceFacts()
+        effective_agent_id = agent_id or execution.agent_id
+        if not effective_agent_id:
+            return WorkspaceFacts()
+        grant = await self.repo.get_agent_root(effective_agent_id, root.id)
+        if grant is None:
+            return WorkspaceFacts()
+        permissions = PermissionService(self.db)
+        if not await permissions.can_access_resource(
+            actor,
+            resource_type="file_root",
+            resource_id=root.id,
+            action="read",
+            owner_id=root.owner_id,
+        ):
+            return WorkspaceFacts()
+        writable = grant.permission == "write" and await permissions.can_access_resource(
+            actor,
+            resource_type="file_root",
+            resource_id=root.id,
+            action="write",
+            owner_id=root.owner_id,
+        )
+        try:
+            return WorkspaceFacts(path=str(self.root_path(root)), writable=writable)
+        except AppError:
+            return WorkspaceFacts()
 
     async def _conversation_for_agent(
         self, actor: UserContext, agent_id: str, conversation_id: str
@@ -685,4 +763,4 @@ class WorkspaceService:
         await self.db.commit()
 
 
-__all__ = ["WorkspaceService"]
+__all__ = ["WorkspaceFacts", "WorkspaceService"]

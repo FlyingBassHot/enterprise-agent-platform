@@ -11,6 +11,10 @@ from app.core.exceptions import ConflictError
 from app.modules.agent.models import Agent, AgentVersion  # noqa: F401  (create_all)
 from app.modules.agent.service import AgentService
 from app.modules.prompt.models import Prompt, PromptVersion  # noqa: F401  (create_all)
+from app.modules.runtime.platform_prompt import (
+    PLATFORM_KERNEL_PROMPT,
+    PLATFORM_KERNEL_VERSION,
+)
 
 AGENTS = "/api/v1/agents"
 PROMPTS = "/api/v1/prompts"
@@ -79,6 +83,8 @@ async def create_prompt(
     admin: dict[str, str],
     *,
     system_prompt: str = "You are a {{department}} analyst.",
+    task_prompt: str = "Analyze the request.",
+    tool_instructions: str = "",
     variables: list[dict] | None = None,
 ) -> dict:
     prompt = await client.post(
@@ -90,7 +96,8 @@ async def create_prompt(
         headers=admin,
         json={
             "system_prompt": system_prompt,
-            "task_prompt": "Analyze the request.",
+            "task_prompt": task_prompt,
+            "tool_instructions": tool_instructions,
             "variables": variables
             if variables is not None
             else [{"name": "department", "required": True, "default": ""}],
@@ -106,6 +113,7 @@ def agent_config(
     prompt_id: str,
     prompt_variables: dict[str, str] | None = None,
     tools: list[str] | None = None,
+    skill_names: list[str] | None = None,
     temperature: float = 0.1,
     mode: str = "agent",
     approval_risk_levels: list[str] | None = None,
@@ -124,6 +132,7 @@ def agent_config(
             else prompt_variables,
         },
         "tools": tools or [],
+        "skill_names": skill_names or [],
         "execution": {
             "mode": mode,
             "max_iterations": 6,
@@ -447,3 +456,121 @@ async def test_agent_permissions_and_ownership(
     listing = await client.get(AGENTS, headers=developer_one)
     assert listing.status_code == 200
     assert any(item["id"] == agent["id"] for item in listing.json())
+
+
+async def test_system_preview_composes_kernel_and_developer_layers(
+    client: AsyncClient, admin: dict[str, str], tmp_path: Path
+) -> None:
+    skill_name = unique_name("preview-skill")
+    (tmp_path / "SKILL.md").write_text(
+        f"---\nname: {skill_name}\ndescription: Preview skill\nversion: 1.2.3\n---\nInstructions.",
+        encoding="utf-8",
+    )
+    installed = await client.post(
+        "/api/v1/skills/install", headers=admin, json={"source": str(tmp_path), "enable": True}
+    )
+    assert installed.status_code == 200, installed.text
+    installed_skill = installed.json()[0]
+
+    config_id = await create_model_config(client, admin)
+    prompt_bundle = await create_prompt(
+        client,
+        admin,
+        system_prompt="You are a {{department}} analyst.",
+        task_prompt="Summarize the evidence.",
+        tool_instructions="Prefer read-only tools.",
+    )
+    _, owner, _ = await create_user(client, admin)
+    agent = await create_agent(
+        client,
+        owner,
+        config_id=config_id,
+        prompt_id=prompt_bundle["prompt"]["id"],
+        skill_names=[skill_name],
+    )
+
+    response = await client.get(f"{AGENTS}/{agent['id']}/system-preview", headers=owner)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["preview_kind"] == "composition"
+    assert "组成预览" in body["notice"]
+    assert body["kernel_version"] == PLATFORM_KERNEL_VERSION
+    assert body["kernel_prompt"] == PLATFORM_KERNEL_PROMPT
+    assert body["prompt_available"] is True
+    assert body["prompt_error"] is None
+    assert body["prompt_id"] == prompt_bundle["prompt"]["id"]
+    assert body["prompt_version_id"] == prompt_bundle["version"]["id"]
+    assert body["prompt_version"] == prompt_bundle["version"]["version"]
+    assert body["system_prompt"] == "You are a finance analyst."
+    assert body["task_prompt"] == "Summarize the evidence."
+    assert body["tool_instructions"] == "Prefer read-only tools."
+    assert body["skills"] == [
+        {
+            "name": skill_name,
+            "version": installed_skill["current_version"],
+            "declared_version": "1.2.3",
+            "available": True,
+        }
+    ]
+
+    compiled = body["compiled_preview"]
+    assert compiled.startswith(PLATFORM_KERNEL_PROMPT)
+    kernel_index = compiled.index(PLATFORM_KERNEL_PROMPT)
+    developer_index = compiled.index("You are a finance analyst.")
+    assert kernel_index < developer_index
+    assert "Summarize the evidence." in compiled
+    assert "Prefer read-only tools." in compiled
+
+
+async def test_system_preview_enforces_agent_resource_access(
+    client: AsyncClient, admin: dict[str, str]
+) -> None:
+    config_id = await create_model_config(client, admin)
+    prompt_bundle = await create_prompt(client, admin)
+    _, developer_one, _ = await create_user(client, admin)
+    _, developer_two, _ = await create_user(client, admin)
+    agent = await create_agent(
+        client, developer_one, config_id=config_id, prompt_id=prompt_bundle["prompt"]["id"]
+    )
+
+    forbidden = await client.get(f"{AGENTS}/{agent['id']}/system-preview", headers=developer_two)
+    assert forbidden.status_code == 403, forbidden.text
+
+    owner = await client.get(f"{AGENTS}/{agent['id']}/system-preview", headers=developer_one)
+    assert owner.status_code == 200, owner.text
+    superuser = await client.get(f"{AGENTS}/{agent['id']}/system-preview", headers=admin)
+    assert superuser.status_code == 200, superuser.text
+
+
+async def test_system_preview_handles_missing_or_unpublished_prompt(
+    client: AsyncClient, admin: dict[str, str]
+) -> None:
+    config_id = await create_model_config(client, admin)
+    missing_prompt = await create_agent(
+        client, admin, config_id=config_id, prompt_id="missing-prompt-id"
+    )
+    missing = await client.get(
+        f"{AGENTS}/{missing_prompt['id']}/system-preview", headers=admin
+    )
+    assert missing.status_code == 200, missing.text
+    missing_body = missing.json()
+    assert missing_body["prompt_available"] is False
+    assert "Prompt not found" in (missing_body["prompt_error"] or "")
+    assert missing_body["system_prompt"] == ""
+    assert missing_body["compiled_preview"] == PLATFORM_KERNEL_PROMPT
+
+    draft_prompt = await client.post(
+        PROMPTS, headers=admin, json={"name": unique_name("unpublished-prompt")}
+    )
+    assert draft_prompt.status_code == 201, draft_prompt.text
+    unpublished_agent = await create_agent(
+        client, admin, config_id=config_id, prompt_id=draft_prompt.json()["id"]
+    )
+    unpublished = await client.get(
+        f"{AGENTS}/{unpublished_agent['id']}/system-preview", headers=admin
+    )
+    assert unpublished.status_code == 200, unpublished.text
+    unpublished_body = unpublished.json()
+    assert unpublished_body["prompt_available"] is False
+    assert "no published version" in (unpublished_body["prompt_error"] or "")
+    assert unpublished_body["compiled_preview"] == PLATFORM_KERNEL_PROMPT

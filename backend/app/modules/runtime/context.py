@@ -51,6 +51,9 @@ class AgentState(TypedDict, total=False):
     discovered_tool_names: list[str]
     # Long-term memory block resolved once per run; empty when absent.
     memory_context: str
+    # Authorized file-root workspace for this execution; None means unbound.
+    workspace_path: str | None
+    workspace_writable: bool
     # Current iteration budget; resume may raise it.
     max_iterations: int
     # Last-resort token cap for this execution; resume may raise it.

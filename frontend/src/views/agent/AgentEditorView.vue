@@ -10,6 +10,7 @@ import { useAuthStore } from '@/stores/auth'
 import type {
   AgentConfig,
   AgentInfo,
+  AgentSystemPreview,
   AgentValidation,
   CapabilityKernel,
   KnowledgeBaseInfo,
@@ -66,6 +67,10 @@ const kernelVisible = ref(false)
 const kernel = ref<CapabilityKernel | null>(null)
 const kernelError = ref('')
 const kernelLoading = ref(false)
+const systemPreviewVisible = ref(false)
+const systemPreview = ref<AgentSystemPreview | null>(null)
+const systemPreviewError = ref('')
+const systemPreviewLoading = ref(false)
 
 const riskLevels = [
   { value: 'low', label: '低' },
@@ -427,6 +432,24 @@ async function openKernel() {
   }
 }
 
+async function openSystemPreview() {
+  if (!agentId.value) {
+    ElMessage.warning('请先保存草稿后再查看完整系统消息')
+    return
+  }
+  systemPreviewVisible.value = true
+  systemPreview.value = null
+  systemPreviewError.value = ''
+  systemPreviewLoading.value = true
+  try {
+    systemPreview.value = await agentsApi.systemPreview(agentId.value)
+  } catch (err) {
+    systemPreviewError.value = describeError(err)
+  } finally {
+    systemPreviewLoading.value = false
+  }
+}
+
 function goBack() {
   void router.push('/agents')
 }
@@ -449,6 +472,7 @@ onMounted(async () => {
       <template #actions>
         <el-button :icon="ArrowLeft" @click="goBack">返回</el-button>
         <el-button @click="openKernel">平台内核 S0</el-button>
+        <el-button :disabled="!agentId" @click="openSystemPreview">完整系统消息</el-button>
         <el-button :icon="View" :disabled="!config.prompt.prompt_id" @click="openPreview">
           Prompt 预览
         </el-button>
@@ -1028,9 +1052,92 @@ onMounted(async () => {
       </template>
     </el-dialog>
 
+    <el-dialog v-model="systemPreviewVisible" title="完整系统消息（组成预览）" width="860px">
+      <el-alert
+        class="preview-notice"
+        type="info"
+        :closable="false"
+        show-icon
+        :title="
+          systemPreview?.notice ||
+          '组成预览：按当前已保存的草稿配置拼接平台内核 S0 与开发者 Prompt 层，不代表实时执行。'
+        "
+      />
+      <el-skeleton v-if="systemPreviewLoading" :rows="12" animated />
+      <el-alert
+        v-else-if="systemPreviewError"
+        type="error"
+        :closable="false"
+        show-icon
+        :title="systemPreviewError"
+      >
+        <el-button link type="primary" @click="openSystemPreview">重试</el-button>
+      </el-alert>
+      <template v-else-if="systemPreview">
+        <div class="system-preview-meta">
+          <el-tag size="small" effect="plain">组成预览</el-tag>
+          <span class="muted">内核 S0 · v{{ systemPreview.kernel_version }}</span>
+          <span v-if="systemPreview.prompt_available" class="muted">
+            开发者 Prompt · v{{ systemPreview.prompt_version ?? '-' }}
+          </span>
+          <span v-else class="muted">开发者 Prompt 不可用</span>
+        </div>
+        <el-alert
+          v-if="!systemPreview.prompt_available"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="preview-notice"
+          :title="systemPreview.prompt_error || 'Prompt 尚未发布或不可用，当前仅展示平台内核 S0。'"
+        />
+        <div class="preview-section">
+          <div class="sub-label">第 1 层 · 平台内核 S0（只读）</div>
+          <pre>{{ systemPreview.kernel_prompt || '（空）' }}</pre>
+        </div>
+        <template v-if="systemPreview.prompt_available">
+          <div class="preview-section">
+            <div class="sub-label">第 2 层 · 开发者系统指令（System Prompt）</div>
+            <pre>{{ systemPreview.system_prompt || '（空）' }}</pre>
+          </div>
+          <div class="preview-section">
+            <div class="sub-label">第 3 层 · 当前任务指令（Task Prompt）</div>
+            <pre>{{ systemPreview.task_prompt || '（空）' }}</pre>
+          </div>
+          <div class="preview-section">
+            <div class="sub-label">第 4 层 · 工具使用说明（Tool Instructions）</div>
+            <pre>{{ systemPreview.tool_instructions || '（空）' }}</pre>
+          </div>
+        </template>
+        <div v-if="systemPreview.skills.length" class="preview-section">
+          <div class="sub-label">已选 Skill 与版本</div>
+          <div class="readonly-tags">
+            <el-tag
+              v-for="skill in systemPreview.skills"
+              :key="skill.name"
+              size="small"
+              :type="skill.available ? 'success' : 'info'"
+              effect="plain"
+            >
+              {{ skill.name }}
+              <template v-if="skill.version !== null"> · v{{ skill.version }}</template>
+              <template v-else> · 不可用</template>
+            </el-tag>
+          </div>
+        </div>
+        <div class="preview-section">
+          <div class="sub-label">编译后的完整系统消息（S0 + 开发者层）</div>
+          <pre class="compiled-pre">{{ systemPreview.compiled_preview || '（空）' }}</pre>
+        </div>
+      </template>
+      <el-empty v-else description="暂无预览结果" :image-size="60" />
+      <template #footer>
+        <el-button @click="systemPreviewVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
+
     <el-drawer
       v-model="kernelVisible"
-      title="平台内核 S0"
+      title="平台内核 S0（单层）"
       direction="rtl"
       size="640px"
     >
@@ -1039,7 +1146,7 @@ onMounted(async () => {
         :closable="false"
         show-icon
         class="kernel-notice"
-        title="只读：S0 由平台代码维护，不可在 Agent 中编辑。它是运行时系统消息的一部分，会与开发者 Prompt 一起组装。"
+        title="只读：此处仅展示 S0 平台内核这一层，由平台代码维护，不可在 Agent 中编辑。完整系统消息（S0 + 开发者 Prompt）请使用「完整系统消息」。"
       />
       <el-skeleton v-if="kernelLoading" :rows="10" animated />
       <el-alert
@@ -1281,6 +1388,19 @@ onMounted(async () => {
   gap: 8px;
   font-size: 12px;
   margin-bottom: 10px;
+}
+
+.system-preview-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+
+.compiled-pre {
+  max-height: 420px !important;
 }
 
 .kernel-pre {

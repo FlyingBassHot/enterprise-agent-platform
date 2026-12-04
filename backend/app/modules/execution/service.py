@@ -1110,6 +1110,11 @@ class ExecutionService:
                         loader, execution.agent_id, execution.agent_version_id
                     )
                     conversation_name = snapshot.agent_name
+                    from app.modules.workspace.service import WorkspaceService
+
+                    workspace = await WorkspaceService(
+                        self.db
+                    ).resolve_execution_workspace(actor, execution_id)
                     runtime = RuntimeService(
                         model_gateway=model_gateway,
                         tool_gateway=tool_gateway,
@@ -1132,6 +1137,8 @@ class ExecutionService:
                             history=history,
                             user_text=execution.input_text,
                             variables=(execution.input_payload or {}).get("variables") or {},
+                            workspace_path=workspace.path,
+                            workspace_writable=workspace.writable,
                         )
                     else:
                         result = await runtime.resume(
@@ -1142,6 +1149,8 @@ class ExecutionService:
                             interrupt_id=interrupt_id,
                             extra_iterations=extra_iterations,
                             extra_tokens=extra_tokens,
+                            workspace_path=workspace.path,
+                            workspace_writable=workspace.writable,
                         )
             await self._apply_result(execution_id, result, sink)
             if result.status == "completed" and execution.conversation_id:

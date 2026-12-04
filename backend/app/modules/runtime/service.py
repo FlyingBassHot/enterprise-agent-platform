@@ -157,6 +157,8 @@ class RuntimeService:
         history: Sequence[ChatMessage] = (),
         user_text: str = "",
         variables: dict[str, Any] | None = None,
+        workspace_path: str | None = None,
+        workspace_writable: bool = False,
     ) -> RuntimeResult:
         snapshot = with_baseline_tools(snapshot)
         memory_context = ""
@@ -276,6 +278,8 @@ class RuntimeService:
             "verification_issues": [],
             "verification_attempts": 0,
             "environment": environment.model_dump() if environment else None,
+            "workspace_path": workspace_path,
+            "workspace_writable": bool(workspace_path) and workspace_writable,
             "tool_call_counts": {},
             "token_budget": snapshot.token_budget,
             "usage": {},
@@ -325,12 +329,22 @@ class RuntimeService:
         interrupt_id: str | None = None,
         extra_iterations: int | None = None,
         extra_tokens: int | None = None,
+        workspace_path: str | None = None,
+        workspace_writable: bool = False,
     ) -> RuntimeResult:
         checkpointer = await self._resolve_checkpointer()
         skills = await self._resolve_skills(snapshot, user, "") if snapshot else []
         graph = self._graph(snapshot, user, checkpointer, skills)  # type: ignore[arg-type]
         config = self._config(execution_id, snapshot)
         await self._open_environment(execution_id, user)
+        # Workspace grants can be revoked between runs: refreshed facts travel
+        # with the resume so resumed L0 never keeps a stale path. Interrupt
+        # resumes carry them on the Command itself; updating the checkpoint
+        # first would replace the pending interrupt.
+        workspace_updates: dict[str, Any] = {
+            "workspace_path": workspace_path,
+            "workspace_writable": bool(workspace_path) and workspace_writable,
+        }
         if (extra_iterations or extra_tokens) and decision is None and interrupt_id is None:
             # Raising the budget before resuming is what turns an exhausted run
             # into progress instead of an immediate second stop. The graph ended
@@ -342,6 +356,7 @@ class RuntimeService:
                 "final_output": None,
                 "error": None,
                 "pending_tool_calls": [],
+                **workspace_updates,
             }
             if self.task_gateway is not None:
                 try:
@@ -372,11 +387,15 @@ class RuntimeService:
                 iterations=updates.get("max_iterations") or current_iterations,
             )
         if decision is None and interrupt_id is None:
+            if not (extra_iterations or extra_tokens):
+                await graph.aupdate_state(config, workspace_updates, as_node="tools")
             graph_input: Any = None
         elif interrupt_id:
-            graph_input = Command(resume={interrupt_id: decision})
+            graph_input = Command(
+                resume={interrupt_id: decision}, update=workspace_updates
+            )
         else:
-            graph_input = Command(resume=decision)
+            graph_input = Command(resume=decision, update=workspace_updates)
         try:
             async with asyncio.timeout(self._timeout(snapshot)):
                 result = await graph.ainvoke(graph_input, config)

@@ -277,6 +277,8 @@ def build_agent_graph(
                     execution_id=execution_id,
                     snapshot=snapshot,
                     memory=state.get("memory_context", ""),
+                    workspace_path=state.get("workspace_path"),
+                    workspace_writable=bool(state.get("workspace_writable")),
                 ),
             )
         )

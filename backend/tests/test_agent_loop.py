@@ -288,6 +288,51 @@ async def test_resume_extends_the_iteration_budget(checkpointer) -> None:  # noq
     assert second.output_payload.get("partial") is not True
 
 
+async def test_workspace_facts_flow_into_platform_context_on_resume(
+    checkpointer,  # noqa: F811 - pytest fixture
+) -> None:
+    sink = FakeSink()
+    model = FakeModel(
+        [
+            {
+                "content": "partial",
+                "tool_calls": [{"name": "echo", "arguments": {"value": 1}}],
+            },
+            {"content": "finished after resume"},
+        ]
+    )
+    tools = FakeTools([make_tool("echo", "low")])
+    snapshot = make_snapshot(tool_names=["echo"], max_iterations=1)
+    runtime = _runtime(model, tools, sink, checkpointer)
+
+    first = await runtime.run(
+        execution_id="exec-workspace-facts",
+        snapshot=snapshot,
+        user=USER,
+        user_text="go",
+        workspace_path="/tmp/agent-workspace",
+        workspace_writable=True,
+    )
+    assert first.status == "incomplete"
+    first_l0 = model.calls[0]["messages"][-1].content
+    assert "工作区=/tmp/agent-workspace" in first_l0
+    assert "可写=是" in first_l0
+
+    second = await runtime.resume(
+        execution_id="exec-workspace-facts",
+        user=USER,
+        snapshot=snapshot,
+        extra_iterations=2,
+        workspace_path=None,
+        workspace_writable=False,
+    )
+    assert second.status == "completed"
+    second_l0 = model.calls[1]["messages"][-1].content
+    assert "工作区=未采集" in second_l0
+    assert "可写=否" in second_l0
+    assert "/tmp/agent-workspace" not in second_l0
+
+
 async def test_plan_survives_tool_rounds_and_is_reinjected(checkpointer) -> None:  # noqa: F811
     sink = FakeSink()
     plan = [
@@ -882,6 +927,13 @@ def test_build_system_prompt_prepends_platform_kernel() -> None:
     )
     assert "platform_capabilities" in prompt
     assert "不可被 Agent Prompt 覆盖" in prompt
+
+
+def test_initial_prompt_does_not_claim_an_unbound_workspace() -> None:
+    prompt = build_system_prompt(make_snapshot())
+
+    assert "工作区=" not in prompt
+    assert "File workspace" not in prompt
 
 
 def test_render_platform_context_formats_fixed_time() -> None:

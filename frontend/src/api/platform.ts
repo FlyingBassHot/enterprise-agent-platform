@@ -3,6 +3,7 @@ import type {
   AccessPolicyInfo,
   AgentConfig,
   AgentInfo,
+  AgentSystemPreview,
   AgentValidation,
   AgentVersion,
   ModelConfig,
@@ -73,6 +74,8 @@ export const agentsApi = {
   disable: (id: string) => client.post<AgentInfo>(`/agents/${id}/disable`).then((r) => r.data),
   versions: (id: string) =>
     client.get<AgentVersion[]>(`/agents/${id}/versions`).then((r) => r.data),
+  systemPreview: (id: string) =>
+    client.get<AgentSystemPreview>(`/agents/${id}/system-preview`).then((r) => r.data),
 }
 
 export const promptsApi = {

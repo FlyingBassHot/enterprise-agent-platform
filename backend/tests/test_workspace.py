@@ -1034,6 +1034,189 @@ async def test_tool_service_resolves_conversation_workspace(
     assert writable is False
 
 
+async def test_execution_workspace_facts_reach_l0(
+    client: AsyncClient, admin: dict[str, str], db: AsyncSession
+) -> None:
+    from app.core.contracts import UserContext
+    from app.modules.execution.models import AgentExecution
+    from app.modules.runtime.context import render_platform_context
+    from app.modules.workspace.service import WorkspaceService
+    from tests.test_runtime import make_snapshot
+
+    agent = await published_agent(client, admin)
+    root = await create_root(client, admin)
+    await grant_agent(client, admin, root["id"], agent["id"], "read")
+    conversation = await client.post(
+        f"{WORKSPACES}/agents/{agent['id']}/conversations",
+        headers=admin,
+        json={"title": "facts", "root_id": root["id"]},
+    )
+    assert conversation.status_code == 201, conversation.text
+    me = await client.get(f"{API}/auth/me", headers=admin)
+    actor = UserContext(user_id=me.json()["id"], username="admin", is_superuser=True)
+    execution = AgentExecution(
+        agent_id=agent["id"],
+        agent_version_id=agent["current_version_id"],
+        agent_version=1,
+        user_id=actor.user_id,
+        conversation_id=conversation.json()["id"],
+        mode="agent",
+        status="failed",
+        input_text="workspace facts",
+    )
+    db.add(execution)
+    await db.commit()
+    execution_id = execution.id
+    snapshot = make_snapshot(agent_id=agent["id"], agent_name=agent["name"])
+    service = WorkspaceService(db)
+
+    facts = await service.resolve_execution_workspace(actor, execution_id)
+    assert facts.bound is True
+    assert facts.path is not None
+    assert Path(facts.path).name == root["id"]
+    assert facts.writable is False
+    readonly = render_platform_context(
+        user=actor,
+        execution_id=execution_id,
+        snapshot=snapshot,
+        workspace_path=facts.path,
+        workspace_writable=facts.writable,
+    )
+    assert f"工作区={facts.path}" in readonly
+    assert "可写=否" in readonly
+
+    await db.rollback()
+    revoked = await client.delete(
+        f"{API}/file-roots/{root['id']}/permissions/{agent['id']}", headers=admin
+    )
+    assert revoked.status_code == 204, revoked.text
+    await grant_agent(client, admin, root["id"], agent["id"], "write")
+
+    facts = await service.resolve_execution_workspace(actor, execution_id)
+    assert facts.path is not None
+    assert facts.writable is True
+    writable = render_platform_context(
+        user=actor,
+        execution_id=execution_id,
+        snapshot=snapshot,
+        workspace_path=facts.path,
+        workspace_writable=facts.writable,
+    )
+    assert f"工作区={facts.path}" in writable
+    assert "可写=是" in writable
+
+
+async def test_execution_workspace_facts_fail_closed(
+    client: AsyncClient, admin: dict[str, str], db: AsyncSession
+) -> None:
+    from app.core.contracts import UserContext
+    from app.modules.execution.models import AgentExecution
+    from app.modules.runtime.context import render_platform_context
+    from app.modules.workspace.service import WorkspaceService
+    from tests.test_runtime import make_snapshot
+
+    agent = await published_agent(client, admin)
+    root = await create_root(client, admin)
+    await grant_agent(client, admin, root["id"], agent["id"], "write")
+    conversation = await client.post(
+        f"{WORKSPACES}/agents/{agent['id']}/conversations",
+        headers=admin,
+        json={"title": "bound", "root_id": root["id"]},
+    )
+    assert conversation.status_code == 201, conversation.text
+    unbound = await client.post(
+        f"{WORKSPACES}/agents/{agent['id']}/conversations",
+        headers=admin,
+        json={"title": "unbound"},
+    )
+    assert unbound.status_code == 201, unbound.text
+    me = await client.get(f"{API}/auth/me", headers=admin)
+    actor = UserContext(user_id=me.json()["id"], username="admin", is_superuser=True)
+    bound_execution = AgentExecution(
+        agent_id=agent["id"],
+        agent_version_id=agent["current_version_id"],
+        agent_version=1,
+        user_id=actor.user_id,
+        conversation_id=conversation.json()["id"],
+        mode="agent",
+        status="failed",
+        input_text="bound",
+    )
+    unbound_execution = AgentExecution(
+        agent_id=agent["id"],
+        agent_version_id=agent["current_version_id"],
+        agent_version=1,
+        user_id=actor.user_id,
+        conversation_id=unbound.json()["id"],
+        mode="agent",
+        status="failed",
+        input_text="unbound",
+    )
+    db.add_all([bound_execution, unbound_execution])
+    await db.commit()
+    bound_id = bound_execution.id
+    unbound_id = unbound_execution.id
+    snapshot = make_snapshot(agent_id=agent["id"], agent_name=agent["name"])
+    service = WorkspaceService(db)
+
+    facts = await service.resolve_execution_workspace(actor, unbound_id)
+    assert facts.path is None
+    assert facts.writable is False
+    missing = await service.resolve_execution_workspace(actor, "missing-execution")
+    assert missing.path is None
+    assert missing.writable is False
+    unbound_text = render_platform_context(
+        user=actor,
+        execution_id=unbound_id,
+        snapshot=snapshot,
+        workspace_path=facts.path,
+        workspace_writable=facts.writable,
+    )
+    assert "工作区=未采集" in unbound_text
+    assert "可写=否" in unbound_text
+    assert root["id"] not in unbound_text
+
+    username, _headers, developer_id = await create_user(client, admin, role="developer")
+    developer = UserContext(user_id=developer_id, username=username, roles=["developer"])
+    cross_user = await service.resolve_execution_workspace(developer, bound_id)
+    assert cross_user.path is None
+    assert cross_user.writable is False
+    shared = await client.post(
+        f"{API}/permissions/grant",
+        headers=admin,
+        json={
+            "resource_type": "file_root",
+            "resource_id": root["id"],
+            "subject_type": "user",
+            "subject_id": developer_id,
+            "actions": ["read", "write"],
+        },
+    )
+    assert shared.status_code == 201, shared.text
+    await db.rollback()
+    cross_user = await service.resolve_execution_workspace(developer, bound_id)
+    assert cross_user.path is None
+    assert cross_user.writable is False
+    cross_text = render_platform_context(
+        user=developer,
+        execution_id=bound_id,
+        snapshot=snapshot,
+        workspace_path=cross_user.path,
+        workspace_writable=cross_user.writable,
+    )
+    assert "工作区=未采集" in cross_text
+    assert root["id"] not in cross_text
+
+    revoked = await client.delete(
+        f"{API}/file-roots/{root['id']}/permissions/{agent['id']}", headers=admin
+    )
+    assert revoked.status_code == 204, revoked.text
+    await db.rollback()
+    facts = await service.resolve_execution_workspace(actor, bound_id)
+    assert facts.path is None
+    assert facts.writable is False
+
+
 async def test_agent_can_modify_files_in_selected_workspace(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:

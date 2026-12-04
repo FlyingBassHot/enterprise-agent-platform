@@ -9,6 +9,7 @@ from app.infrastructure.database.session import get_db
 from app.modules.agent.schemas import (
     AgentCreate,
     AgentOut,
+    AgentSystemPreview,
     AgentUpdate,
     AgentValidationResult,
     AgentVersionOut,
@@ -88,6 +89,15 @@ async def disable_agent(
     db: AsyncSession = Depends(get_db),
 ):
     return await AgentService(db).disable(agent_id, user)
+
+
+@router.get("/agents/{agent_id}/system-preview", response_model=AgentSystemPreview)
+async def get_agent_system_preview(
+    agent_id: str,
+    user: UserContext = Depends(require_permission("agents:read")),
+    db: AsyncSession = Depends(get_db),
+):
+    return await AgentService(db).system_preview(agent_id, user)
 
 
 @router.get("/agents/{agent_id}/versions", response_model=list[AgentVersionOut])

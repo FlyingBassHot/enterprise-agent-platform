@@ -49,6 +49,14 @@ class CapabilityStatus(StrEnum):
     UNAVAILABLE = "unavailable"
 
 
+class CapabilityHealth(BaseModel):
+    """Result of a lazy runtime probe; computed on demand, never at startup."""
+
+    status: CapabilityStatus
+    probe: str
+    detail: str = ""
+
+
 class CapabilityDescriptor(BaseModel):
     id: str
     category: CapabilityCategory
@@ -60,6 +68,11 @@ class CapabilityDescriptor(BaseModel):
     reason: str = ""
     usage: str = ""
     source: str = ""
+    version: str = "1.0.0"
+    dependencies: list[str] = Field(default_factory=list)
+    required_permissions: list[str] = Field(default_factory=list)
+    approval_policy: str = "none"
+    health: CapabilityHealth | None = None
 
 
 class CapabilityResponse(BaseModel):
@@ -70,6 +83,99 @@ class CapabilityResponse(BaseModel):
     categories: list[dict[str, Any]] = Field(default_factory=list)
     provider_errors: dict[str, str] = Field(default_factory=dict)
     truncated: bool = False
+
+
+class CapabilityManifestResponse(BaseModel):
+    generated_at: str
+    manifest_version: str = "1"
+    capabilities: list[CapabilityDescriptor] = Field(default_factory=list)
+    provider_errors: dict[str, str] = Field(default_factory=dict)
+
+
+CAPABILITY_MANIFEST_VERSION = "1"
+
+
+@dataclass(frozen=True, slots=True)
+class _Plan:
+    version: str = "1.0.0"
+    dependencies: tuple[str, ...] = ()
+    required_permissions: tuple[str, ...] = ("tools:read",)
+    approval_policy: str = "none"
+
+
+_PLAN: dict[str, _Plan] = {
+    "document.parsing": _Plan(dependencies=("artifact.storage",)),
+    "document.pdf_ocr": _Plan(dependencies=("artifact.storage", "binary.tesseract", "binary.pdftoppm")),
+    "runtime.browser": _Plan(
+        version="1.1.0",
+        dependencies=("binary.chromium", "binary.chromedriver", "settings.browser_enabled"),
+        required_permissions=("tools:execute",),
+        approval_policy="user_approval",
+    ),
+    "runtime.code_sandbox": _Plan(
+        version="1.1.0",
+        dependencies=("binary.docker", "settings.sandbox_enabled"),
+        required_permissions=("tools:execute",),
+        approval_policy="user_approval",
+    ),
+    "runtime.web_search": _Plan(
+        dependencies=("settings.search_url",),
+        required_permissions=("tools:execute",),
+    ),
+    "runtime.web_fetch": _Plan(
+        dependencies=("settings.web_fetch_allowed_hosts",),
+        required_permissions=("tools:execute",),
+    ),
+    "knowledge.retrieval": _Plan(
+        dependencies=("knowledge.repository", "agent.retrieval_enabled"),
+        required_permissions=("knowledge:read",),
+    ),
+    "workspace.current": _Plan(
+        dependencies=("execution.workspace",),
+        required_permissions=("tools:execute",),
+    ),
+    "model.tool_calling": _Plan(
+        dependencies=("model.config", "model.provider", "model.supports_tools"),
+        required_permissions=("models:read",),
+    ),
+    "model.runtime": _Plan(
+        dependencies=("model.config",),
+        required_permissions=("models:read",),
+    ),
+    "memory.long_term": _Plan(dependencies=("memory.store",)),
+}
+
+_PLAN_BY_PREFIX: dict[str, _Plan] = {
+    "tool": _Plan(
+        dependencies=("tool.registry",),
+        required_permissions=("tools:execute",),
+        approval_policy="runtime_policy",
+    ),
+    "skill": _Plan(
+        dependencies=("skill.repository",),
+        required_permissions=("skills:read",),
+    ),
+    "knowledge": _Plan(
+        dependencies=("knowledge.repository",),
+        required_permissions=("knowledge:read",),
+    ),
+    "workspace": _Plan(
+        dependencies=("execution.workspace",),
+        required_permissions=("tools:execute",),
+    ),
+    "model": _Plan(
+        dependencies=("model.config",),
+        required_permissions=("models:read",),
+    ),
+    "memory": _Plan(dependencies=("memory.store",)),
+}
+
+
+def _plan_for(capability_id: str) -> _Plan:
+    plan = _PLAN.get(capability_id)
+    if plan is not None:
+        return plan
+    return _PLAN_BY_PREFIX.get(capability_id.split(".", 1)[0], _Plan())
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +202,22 @@ def _status(available: bool, *, degraded: bool = False) -> CapabilityStatus:
 
 
 def _descriptor(**kwargs: Any) -> CapabilityDescriptor:
+    plan = _plan_for(kwargs["id"])
+    kwargs.setdefault("version", plan.version)
+    kwargs.setdefault("dependencies", list(plan.dependencies))
+    kwargs.setdefault("required_permissions", list(plan.required_permissions))
+    kwargs.setdefault("approval_policy", plan.approval_policy)
     return CapabilityDescriptor(**kwargs)
+
+
+def _health(
+    status: CapabilityStatus, probe: str, detail: str = ""
+) -> CapabilityHealth:
+    return CapabilityHealth(status=status, probe=probe, detail=detail)
+
+
+def _binaries(*names: str) -> dict[str, bool]:
+    return {name: shutil.which(name) is not None for name in names}
 
 
 class DocumentCapabilityProvider:
@@ -107,7 +228,8 @@ class DocumentCapabilityProvider:
             "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
             "odt", "ods", "odp", "rtf", "txt", "md", "csv",
         ]
-        has_binaries = bool(shutil.which("tesseract") and shutil.which("pdftoppm"))
+        binaries = _binaries("tesseract", "pdftoppm")
+        has_binaries = binaries["tesseract"] and binaries["pdftoppm"]
         if not ctx.settings.ocr_enabled:
             ocr_status, ocr_reason = CapabilityStatus.UNAVAILABLE, "OCR 已被平台配置关闭。"
         elif not has_binaries:
@@ -117,6 +239,11 @@ class DocumentCapabilityProvider:
             )
         else:
             ocr_status, ocr_reason = CapabilityStatus.AVAILABLE, ""
+        ocr_health = _health(
+            ocr_status,
+            "settings.ocr_enabled+tesseract+pdftoppm",
+            ocr_reason or f"binaries={binaries}",
+        )
         return [
             _descriptor(
                 id="document.parsing",
@@ -142,6 +269,7 @@ class DocumentCapabilityProvider:
                 reason=ocr_reason,
                 usage="读取扫描 PDF 时自动尝试；结果中会标记 ocr=true。",
                 source="settings+runtime_probe",
+                health=ocr_health,
             ),
         ]
 
@@ -151,13 +279,20 @@ class RuntimeCapabilityProvider:
 
     async def resolve(self, ctx: CapabilityContext) -> list[CapabilityDescriptor]:
         settings = ctx.settings
+        browser_binaries = _binaries(
+            "chromium",
+            "chromium-browser",
+            "google-chrome",
+            "google-chrome-stable",
+            "chromedriver",
+        )
         browser_binary = any(
-            shutil.which(name)
+            browser_binaries[name]
             for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable")
         )
         if not settings.browser_enabled:
             browser_status, browser_reason = CapabilityStatus.UNAVAILABLE, "浏览器自动化已关闭。"
-        elif not browser_binary or not shutil.which("chromedriver"):
+        elif not browser_binary or not browser_binaries["chromedriver"]:
             browser_status, browser_reason = (
                 CapabilityStatus.DEGRADED,
                 "未找到 Chromium 或匹配的 ChromeDriver。",
@@ -171,6 +306,8 @@ class RuntimeCapabilityProvider:
             sandbox_status, sandbox_reason = CapabilityStatus.DEGRADED, "未找到 Docker。"
         else:
             sandbox_status, sandbox_reason = CapabilityStatus.AVAILABLE, ""
+        search_status = _status(bool(settings.search_url))
+        search_reason = "" if settings.search_url else "未配置搜索服务地址。"
         return [
             _descriptor(
                 id="runtime.browser",
@@ -182,6 +319,11 @@ class RuntimeCapabilityProvider:
                 reason=browser_reason,
                 usage="调用 platform_browser；高风险动作需要审批。",
                 source="settings+runtime_probe",
+                health=_health(
+                    browser_status,
+                    "settings.browser_enabled+chromium+chromedriver",
+                    browser_reason or f"binaries={browser_binaries}",
+                ),
             ),
             _descriptor(
                 id="runtime.code_sandbox",
@@ -196,16 +338,26 @@ class RuntimeCapabilityProvider:
                 reason=sandbox_reason,
                 usage="调用 platform_run_code。",
                 source="settings+runtime_probe",
+                health=_health(
+                    sandbox_status,
+                    "settings.sandbox_enabled+docker",
+                    sandbox_reason or f"docker={docker}",
+                ),
             ),
             _descriptor(
                 id="runtime.web_search",
                 category=self.category,
                 title="Web 搜索",
                 description="通过已配置的搜索服务检索公开网页。",
-                status=_status(bool(settings.search_url)),
-                reason="" if settings.search_url else "未配置搜索服务地址。",
+                status=search_status,
+                reason=search_reason,
                 usage="调用 platform_web_search。",
                 source="settings",
+                health=_health(
+                    search_status,
+                    "settings.search_url",
+                    search_reason or "搜索服务地址已配置。",
+                ),
             ),
             _descriptor(
                 id="runtime.web_fetch",
@@ -381,16 +533,30 @@ class ModelCapabilityProvider:
         config_id = ctx.agent.model.config_id if ctx.agent else None
         config = await ctx.db.get(ModelConfig, config_id) if config_id else None
         if config is None:
+            reason = "当前 Agent 没有可解析的模型配置。"
+            probe = "model_config+model_provider+supports_tools"
             return [
                 _descriptor(
                     id="model.runtime",
                     category=self.category,
                     title="模型运行时",
                     status=CapabilityStatus.UNAVAILABLE,
-                    reason="当前 Agent 没有可解析的模型配置。",
+                    reason=reason,
                     usage="由管理员配置模型 Provider。",
                     source="agent_snapshot",
-                )
+                    health=_health(CapabilityStatus.UNAVAILABLE, probe, reason),
+                ),
+                _descriptor(
+                    id="model.tool_calling",
+                    category=self.category,
+                    title="模型工具调用",
+                    description="当前模型是否支持工具调用。",
+                    status=CapabilityStatus.UNAVAILABLE,
+                    reason=reason,
+                    usage="由管理员配置支持工具调用的模型。",
+                    source="agent_snapshot",
+                    health=_health(CapabilityStatus.UNAVAILABLE, probe, reason),
+                ),
             ]
         provider = await ctx.db.get(ModelProvider, config.provider_id)
         capabilities = dict(config.capabilities or {})
@@ -400,6 +566,7 @@ class ModelCapabilityProvider:
             and provider.enabled
             and capabilities.get("supports_tools", True)
         )
+        reason = "" if available else "模型配置或 Provider 未启用，或模型不支持工具调用。"
         return [
             _descriptor(
                 id="model.tool_calling",
@@ -412,9 +579,14 @@ class ModelCapabilityProvider:
                     "provider": provider.name if provider else "",
                     "capabilities": capabilities,
                 },
-                reason="" if available else "模型配置或 Provider 未启用，或模型不支持工具调用。",
+                reason=reason,
                 usage="运行时自动使用。",
                 source="agent_snapshot+model_repository",
+                health=_health(
+                    _status(available),
+                    "model_config+model_provider+supports_tools",
+                    reason or "模型配置与 Provider 均可用，且支持工具调用。",
+                ),
             )
         ]
 
@@ -481,6 +653,28 @@ def _matches(query: str, item: CapabilityDescriptor) -> bool:
     return any(term in haystack for term in terms)
 
 
+async def _resolve_providers(
+    providers: tuple[CapabilityProvider, ...], context: CapabilityContext
+) -> tuple[list[CapabilityDescriptor], dict[str, str]]:
+    async def run(
+        provider: CapabilityProvider,
+    ) -> tuple[CapabilityCategory, list[CapabilityDescriptor] | Exception]:
+        try:
+            return provider.category, await provider.resolve(context)
+        except Exception as exc:  # noqa: BLE001 - one provider must not break all
+            return provider.category, exc
+
+    resolved = await asyncio.gather(*(run(provider) for provider in providers))
+    capabilities: list[CapabilityDescriptor] = []
+    errors: dict[str, str] = {}
+    for provider_category, result in resolved:
+        if isinstance(result, Exception):
+            errors[provider_category.value] = f"{type(result).__name__}: {result}"
+        else:
+            capabilities.extend(result)
+    return capabilities, errors
+
+
 class CapabilityService:
     """Resolve capabilities only when the model explicitly asks for them."""
 
@@ -494,6 +688,43 @@ class CapabilityService:
         self.db = db
         self.providers = providers
         self.settings = settings or get_settings()
+
+    def _context(
+        self,
+        *,
+        user: UserContext,
+        agent: AgentSnapshot | None,
+        execution_id: str | None,
+        workspace_path: str | None,
+        workspace_writable: bool,
+    ) -> CapabilityContext:
+        return CapabilityContext(
+            user=user,
+            agent=agent,
+            execution_id=execution_id,
+            workspace_path=workspace_path,
+            workspace_writable=workspace_writable,
+            settings=self.settings,
+            db=self.db,
+        )
+
+    async def manifest(self, *, user: UserContext) -> dict[str, Any]:
+        """Stable metadata for every registered capability, resolved lazily."""
+        context = self._context(
+            user=user,
+            agent=None,
+            execution_id=None,
+            workspace_path=None,
+            workspace_writable=False,
+        )
+        capabilities, errors = await _resolve_providers(self.providers, context)
+        capabilities.sort(key=lambda item: (item.category.value, item.id))
+        return CapabilityManifestResponse(
+            generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
+            manifest_version=CAPABILITY_MANIFEST_VERSION,
+            capabilities=capabilities,
+            provider_errors=errors,
+        ).model_dump(mode="json")
 
     async def query(
         self,
@@ -512,37 +743,19 @@ class CapabilityService:
         search = " ".join((query or "").split()) or None
         limit = max(1, min(50, int(limit)))
         snapshot = await _load_snapshot(self.db, execution_id, agent_id)
-        context = CapabilityContext(
+        context = self._context(
             user=user,
             agent=snapshot,
             execution_id=execution_id,
             workspace_path=workspace_path,
             workspace_writable=workspace_writable,
-            settings=self.settings,
-            db=self.db,
         )
-        selected = [
+        selected = tuple(
             provider
             for provider in self.providers
             if requested is None or provider.category is requested
-        ]
-
-        async def run(
-            provider: CapabilityProvider,
-        ) -> tuple[CapabilityCategory, list[CapabilityDescriptor] | Exception]:
-            try:
-                return provider.category, await provider.resolve(context)
-            except Exception as exc:  # noqa: BLE001 - one provider must not break all
-                return provider.category, exc
-
-        resolved = await asyncio.gather(*(run(provider) for provider in selected))
-        capabilities: list[CapabilityDescriptor] = []
-        errors: dict[str, str] = {}
-        for provider_category, result in resolved:
-            if isinstance(result, Exception):
-                errors[provider_category.value] = f"{type(result).__name__}: {result}"
-            else:
-                capabilities.extend(result)
+        )
+        capabilities, errors = await _resolve_providers(selected, context)
         observed_at = datetime.now(UTC).isoformat(timespec="seconds")
         if requested is None and search is None:
             summaries: dict[str, dict[str, Any]] = {}
