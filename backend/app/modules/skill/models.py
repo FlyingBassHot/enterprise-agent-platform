@@ -34,6 +34,8 @@ class Skill(UUIDMixin, TimestampMixin, Base):
     __table_args__ = (UniqueConstraint("scope_id", "name", name="uq_skill_scope_name"),)
 
     name: Mapped[str] = mapped_column(String(120), index=True, nullable=False)
+    # Optional human-facing label; empty means "use ``name``".
+    display_name: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     current_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

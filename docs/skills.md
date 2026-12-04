@@ -68,7 +68,10 @@ API：
 | POST | `/skills/jobs/{id}/cancel` | 取消未安装任务 |
 | POST | `/skills/install` | `{job_id, candidate_ids}` 安装选中候选 |
 | PUT | `/skills/{id}/enabled` | 审核启用/禁用 |
+| PUT | `/skills/{id}/display-name` | 设置显示名称，提交 `{"display_name": ""}` 可恢复包名 |
 | DELETE | `/skills/{id}` | 卸载（仍被 Agent 绑定时拒绝） |
+
+Skill 管理列表支持按包名或显示名称搜索。改名后，Agent 编辑器显示新名称，已有配置继续通过原包名绑定。要删除已使用的 Skill，请先在对应 Agent 的配置中移除该 Skill 并重新发布，再从管理列表删除。内置 Skill 删除后，重启会保留删除状态；需要恢复时可运行 `python -m app.cli skills seed`。
 
 ## 安装与生命周期
 

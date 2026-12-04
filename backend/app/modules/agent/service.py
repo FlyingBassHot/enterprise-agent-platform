@@ -182,12 +182,7 @@ class AgentService:
             published_at=now,
         )
         self.db.add(version)
-        if skill_contexts:
-            from app.modules.skill.service import SkillService
-
-            await SkillService(self.db).sync_agent_bindings(
-                agent.id, skill_contexts, actor
-            )
+        await self._skill_service().sync_agent_bindings(agent.id, skill_contexts, actor)
         agent.status = "published"
         agent.current_version_id = version_id
         agent.published_at = now

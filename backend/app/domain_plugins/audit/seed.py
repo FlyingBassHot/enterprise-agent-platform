@@ -214,7 +214,8 @@ async def _ensure_skill(skill_service: Any, actor: UserContext) -> str | None:
     skills = await skill_service.list_skills(actor)
     skill = next((item for item in skills if _value(item, "name") == SKILL_NAME), None)
     if skill is None:
-        raise ValidationError(f"审计 Skill 未找到: {SKILL_NAME}")
+        # An administrator can uninstall the optional demo skill.
+        return None
     skill_id = _value(skill, "id")
     if not _value(skill, "enabled"):
         await skill_service.set_enabled(skill_id, True, actor)

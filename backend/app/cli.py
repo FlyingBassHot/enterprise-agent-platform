@@ -75,7 +75,7 @@ async def _run(args: argparse.Namespace) -> int:
             _print([skill.model_dump(mode="json") for skill in await service.sync(actor)])
         elif args.command == "seed":
             installer = SkillInstaller(db, store=SkillStore())
-            results = await installer.seed_builtin(actor=actor)
+            results = await installer.seed_builtin(actor=actor, restore_uninstalled=True)
             _print(
                 [
                     {

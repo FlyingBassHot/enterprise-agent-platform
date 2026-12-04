@@ -94,6 +94,19 @@ async def new_agent(db, name: str = "agent-1", skills: list[str] | None = None) 
     return agent
 
 
+async def test_deleted_builtin_is_only_restored_by_explicit_seed(db, tmp_path, monkeypatch):
+    seeds = tmp_path / "seeds"
+    write_skill(seeds, "example", name="example")
+    monkeypatch.setattr("app.modules.skill.store.default_builtin_dir", lambda: seeds)
+    service = SkillService(db, root=tmp_path / "managed")
+    [installed] = await service.installer.seed_builtin()
+    await service.uninstall(installed.skill.id, ADMIN)
+    assert await service.installer.seed_builtin() == []
+    assert await service.list_skills(ADMIN) == []
+    [restored] = await service.installer.seed_builtin(restore_uninstalled=True)
+    assert restored.skill.name == "example"
+
+
 async def test_install_is_idempotent_versions_and_rolls_back(db, tmp_path: Path) -> None:
     service = SkillService(db, root=tmp_path / "managed")
     package = write_skill(

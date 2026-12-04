@@ -27,6 +27,8 @@ const loading = ref(false)
 const error = ref('')
 const syncing = ref(false)
 const togglingId = ref('')
+const renamingId = ref('')
+const deletingId = ref('')
 
 const keyword = ref('')
 const enabledFilter = ref('all')
@@ -84,6 +86,7 @@ const filteredSkills = computed(() => {
     if (!text) return true
     return (
       skill.name.toLowerCase().includes(text) ||
+      (skill.display_name || '').toLowerCase().includes(text) ||
       skill.description.toLowerCase().includes(text)
     )
   })
@@ -101,6 +104,52 @@ function describeError(value: unknown): string {
     if (response?.data?.message) return response.data.message
   }
   return value instanceof Error ? value.message : '请求失败'
+}
+
+function skillLabel(skill: Pick<SkillInfo, 'name' | 'display_name'>): string {
+  return (skill.display_name || '').trim() || skill.name
+}
+
+function isRenamed(skill: Pick<SkillInfo, 'name' | 'display_name'>): boolean {
+  const display = (skill.display_name || '').trim()
+  return Boolean(display) && display !== skill.name
+}
+
+function applySkillUpdate(updated: SkillInfo) {
+  const index = skills.value.findIndex((item) => item.id === updated.id)
+  if (index >= 0) skills.value[index] = { ...skills.value[index], ...updated }
+  if (detailSkill.value?.id === updated.id) {
+    detailSkill.value = { ...detailSkill.value, ...updated }
+  }
+}
+
+function bindingConflictAgentIds(err: unknown): string[] | null {
+  const response = (
+    err as {
+      response?: { status?: number; data?: { details?: { agent_ids?: unknown } } }
+    }
+  )?.response
+  if (response?.status !== 409) return null
+  const ids = response.data?.details?.agent_ids
+  return Array.isArray(ids) ? ids.map(String) : []
+}
+
+async function guideUnbind(skill: SkillInfo, agentIds: string[]) {
+  const agents = agentIds.length ? agentIds.join('、') : '其他 Agent'
+  try {
+    await ElMessageBox.confirm(
+      `Skill「${skillLabel(skill)}」仍被 ${agents} 使用。请在对应的 Agent 编辑器中移除该 Skill 并重新发布，然后再删除。`,
+      '仍有 Agent 绑定',
+      {
+        type: 'warning',
+        confirmButtonText: '查看绑定',
+        cancelButtonText: '取消',
+      },
+    )
+  } catch {
+    return
+  }
+  await openDetail(skill)
 }
 
 async function load() {
@@ -264,24 +313,84 @@ function conflictText(conflict: Record<string, unknown> | null): string {
   return String(conflict.message || 'exists')
 }
 
-async function uninstallSkill(skill: SkillInfo) {
-  if (!canWrite.value) return
+async function renameSkill(skill: SkillInfo) {
+  if (!canWrite.value) {
+    ElMessage.warning('当前账号没有 Skill 重命名权限')
+    return
+  }
+  let input = ''
+  try {
+    const result = await ElMessageBox.prompt(
+      `留空并确认将恢复为包名「${skill.name}」。显示名称最长 120 个字符。`,
+      `重命名「${skillLabel(skill)}」`,
+      {
+        confirmButtonText: '保存',
+        cancelButtonText: '取消',
+        inputValue: skill.display_name || '',
+        inputPlaceholder: skill.name,
+        inputValidator: (value: string) => {
+          if (Array.from(value.trim()).length > 120) return '显示名称不能超过 120 个字符'
+          return true
+        },
+      },
+    )
+    input = result.value.trim()
+  } catch {
+    return
+  }
+  if (input === skillLabel(skill)) return
+  renamingId.value = skill.id
+  try {
+    const updated = await skillsApi.rename(skill.id, input)
+    applySkillUpdate(updated)
+    ElMessage.success(input ? '已重命名' : '已恢复为包名')
+  } catch {
+    // interceptor surfaces the backend message
+  } finally {
+    renamingId.value = ''
+  }
+}
+
+async function deleteSkill(skill: SkillInfo) {
+  if (!canWrite.value) {
+    ElMessage.warning('当前账号没有 Skill 删除权限')
+    return
+  }
+  let bound: SkillBindingInfo[] = []
+  try {
+    bound = await skillsApi.bindings(skill.id)
+  } catch {
+    // Fall through to the confirmation; the server still enforces bindings.
+  }
+  if (bound.length) {
+    await guideUnbind(skill, bound.map((item) => item.agent_id))
+    return
+  }
   try {
     await ElMessageBox.confirm(
-      `删除 Skill「${skill.name}」及其所有版本？已绑定 Agent 时会被拒绝。`,
-      '卸载 Skill',
-      { type: 'warning' }
+      `删除「${skillLabel(skill)}」及其所有版本？删除后无法撤销。`,
+      '删除 Skill',
+      {
+        type: 'warning',
+        confirmButtonText: '删除',
+        cancelButtonText: '取消',
+        confirmButtonClass: 'el-button--danger',
+      },
     )
   } catch {
     return
   }
+  deletingId.value = skill.id
   try {
     await skillsApi.uninstall(skill.id)
-    ElMessage.success('已卸载')
-    detailVisible.value = false
+    ElMessage.success('Skill 已删除')
+    if (detailSkill.value?.id === skill.id) detailVisible.value = false
     await load()
-  } catch {
-    // interceptor surfaces the backend message
+  } catch (err) {
+    const agentIds = bindingConflictAgentIds(err)
+    if (agentIds !== null) await guideUnbind(skill, agentIds)
+  } finally {
+    deletingId.value = ''
   }
 }
 
@@ -314,7 +423,12 @@ async function unbindAgent(skill: SkillInfo, binding: SkillBindingInfo) {
   try {
     await skillsApi.unbind(skill.id, binding.agent_id)
     bindings.value = bindings.value.filter((item) => item.id !== binding.id)
-    ElMessage.success('已解除绑定')
+    ElMessage({
+      type: 'success',
+      message: '已解除绑定。请到 Agent 编辑器移除该 Skill 并重新发布，避免已发布版本仍引用它。',
+      duration: 6000,
+      showClose: true,
+    })
   } catch {
     // interceptor surfaces the backend message
   }
@@ -330,8 +444,7 @@ async function toggleEnabled(skill: SkillInfo) {
     const updated = skill.enabled
       ? await skillsApi.disable(skill.id)
       : await skillsApi.enable(skill.id)
-    const index = skills.value.findIndex((item) => item.id === updated.id)
-    if (index >= 0) skills.value[index] = updated
+    applySkillUpdate(updated)
     ElMessage.success(updated.enabled ? 'Skill 已启用' : 'Skill 已停用')
   } catch {
     // interceptor surfaces the backend message
@@ -358,6 +471,7 @@ async function openDetail(skill: SkillInfo) {
   if (bindingResult.status === 'fulfilled') bindings.value = bindingResult.value
   bindingsLoading.value = false
   if (detailResult.status === 'fulfilled') {
+    detailSkill.value = detailResult.value
     detailInstructions.value = detailResult.value.instructions || ''
   }
   if (versionResult.status === 'fulfilled') {
@@ -419,8 +533,10 @@ onMounted(load)
         <el-table-column label="名称" min-width="160">
           <template #default="{ row }">
             <div class="name-cell">
-              <span class="name">{{ row.name }}</span>
-              <span class="muted mono">{{ shortId(row.id, 12) }}</span>
+              <span class="name">{{ skillLabel(row) }}</span>
+              <span class="muted mono">
+                {{ isRenamed(row) ? `包名 ${row.name}` : shortId(row.id, 12) }}
+              </span>
             </div>
           </template>
         </el-table-column>
@@ -482,10 +598,19 @@ onMounted(load)
         <el-table-column label="更新时间" width="166">
           <template #default="{ row }">{{ formatDate(row.updated_at) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="158" fixed="right">
+        <el-table-column label="操作" width="248" fixed="right">
           <template #default="{ row }">
             <div class="row-actions">
               <el-button link type="primary" @click="openDetail(row)">详情</el-button>
+              <el-button
+                v-if="canWrite"
+                link
+                type="primary"
+                :loading="renamingId === row.id"
+                @click="renameSkill(row)"
+              >
+                改名
+              </el-button>
               <el-button
                 v-if="canWrite"
                 link
@@ -496,6 +621,15 @@ onMounted(load)
               </el-button>
               <el-button v-if="canWrite" link type="primary" @click="updateSkill(row)">
                 更新
+              </el-button>
+              <el-button
+                v-if="canWrite"
+                link
+                type="danger"
+                :loading="deletingId === row.id"
+                @click="deleteSkill(row)"
+              >
+                删除
               </el-button>
             </div>
           </template>
@@ -509,17 +643,29 @@ onMounted(load)
     <el-drawer
       v-model="detailVisible"
       size="640px"
-      :title="detailSkill ? detailSkill.name : 'Skill 详情'"
+      :title="detailSkill ? skillLabel(detailSkill) : 'Skill 详情'"
     >
       <template v-if="detailSkill">
         <div class="detail-head">
           <div>
             <div class="detail-sub muted">{{ detailSkill.description || '暂无描述' }}</div>
+            <div v-if="isRenamed(detailSkill)" class="detail-sub muted mono">
+              包名：{{ detailSkill.name }}
+            </div>
             <div class="detail-meta">
               <span class="mono">v{{ detailSkill.current_version }}</span>
               <StatusTag :status="detailSkill.enabled ? 'enabled' : 'disabled'" />
               <el-tag size="small" effect="plain" class="mono">{{ detailSkill.source }}</el-tag>
               <el-tag size="small" effect="plain" class="mono">{{ detailSkill.scope_id }}</el-tag>
+              <el-button
+                v-if="canWrite"
+                link
+                type="primary"
+                :loading="renamingId === detailSkill.id"
+                @click="renameSkill(detailSkill)"
+              >
+                改名
+              </el-button>
               <span v-if="detailSkill.package_path" class="muted mono path">
                 {{ detailSkill.package_path }}
               </span>
@@ -679,10 +825,16 @@ onMounted(load)
         />
 
         <div v-if="canWrite" class="detail-danger">
-          <el-button type="danger" plain size="small" @click="uninstallSkill(detailSkill)">
-            卸载此 Skill
+          <el-button
+            type="danger"
+            plain
+            size="small"
+            :loading="deletingId === detailSkill.id"
+            @click="deleteSkill(detailSkill)"
+          >
+            删除此 Skill
           </el-button>
-          <span class="muted">已绑定 Agent 时必须先解绑；卸载会删除所有版本目录。</span>
+          <span class="muted">如有绑定，请先在对应的 Agent 中移除该 Skill 并重新发布。</span>
         </div>
       </template>
     </el-drawer>

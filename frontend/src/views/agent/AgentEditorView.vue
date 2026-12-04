@@ -110,6 +110,14 @@ const selectedSkillList = computed(() =>
     .filter((skill): skill is SkillInfo => Boolean(skill)),
 )
 
+function skillLabel(skill: SkillInfo): string {
+  return skill.display_name || skill.name
+}
+
+function skillIsRenamed(skill: SkillInfo): boolean {
+  return Boolean(skill.display_name) && skill.display_name !== skill.name
+}
+
 const publishedWorkflows = computed(() =>
   workflows.value.filter((workflow) => workflow.status === 'published'),
 )
@@ -716,11 +724,12 @@ onMounted(async () => {
             <el-option
               v-for="skill in selectableSkills"
               :key="skill.id"
-              :label="`${skill.name} · v${skill.current_version}`"
+              :label="`${skillLabel(skill)} · v${skill.current_version}`"
               :value="skill.name"
             >
               <div class="option-row">
-                <span>{{ skill.name }}</span>
+                <span>{{ skillLabel(skill) }}</span>
+                <span v-if="skillIsRenamed(skill)" class="muted mono">{{ skill.name }}</span>
                 <span class="muted">v{{ skill.current_version }}</span>
                 <el-tag v-if="skill.required_tools.length" size="small" effect="plain">
                   {{ skill.required_tools.length }} 工具
@@ -750,7 +759,8 @@ onMounted(async () => {
         <div v-if="selectedSkillList.length" class="skill-chips">
           <div v-for="skill in selectedSkillList" :key="skill.name" class="skill-chip">
             <div class="skill-chip-head">
-              <span class="tool-name">{{ skill.name }}</span>
+              <span class="tool-name">{{ skillLabel(skill) }}</span>
+              <span v-if="skillIsRenamed(skill)" class="muted mono">{{ skill.name }}</span>
               <span class="muted mono">v{{ skill.current_version }}</span>
               <el-tag v-if="!skill.enabled" size="small" type="info" effect="plain">
                 已停用

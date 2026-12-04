@@ -502,6 +502,7 @@ export interface RetrievalResult {
 export interface SkillInfo {
   id: string
   name: string
+  display_name: string
   description: string
   version: string
   current_version: number

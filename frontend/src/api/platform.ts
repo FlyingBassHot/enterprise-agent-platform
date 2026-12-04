@@ -397,6 +397,10 @@ export const skillsApi = {
     client.post<SkillImportJobInfo>(`/skills/jobs/${id}/cancel`).then((r) => r.data),
   setEnabled: (id: string, enabled: boolean) =>
     client.put<SkillInfo>(`/skills/${id}/enabled`, { enabled }).then((r) => r.data),
+  rename: (id: string, displayName: string) =>
+    client
+      .put<SkillInfo>(`/skills/${id}/display-name`, { display_name: displayName })
+      .then((r) => r.data),
   uninstall: (id: string) => client.delete(`/skills/${id}`),
   get: (id: string) => client.get<SkillInfo>(`/skills/${id}`).then((r) => r.data),
   enable: (id: string) => client.post<SkillInfo>(`/skills/${id}/enable`).then((r) => r.data),

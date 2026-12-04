@@ -39,6 +39,7 @@ from app.modules.skill.store import SkillStore, default_builtin_dir
 logger = get_logger(__name__)
 
 TOKEN_CHARS_PER_TOKEN = 4  # documented estimate used for L2 context accounting
+SKILL_DISPLAY_NAME_MAX_LENGTH = 120
 
 
 def _declared_version(latest: SkillVersion | None, fallback: int = 1) -> str:
@@ -377,6 +378,24 @@ class SkillService(SkillGateway):
 
     # ------------------------------------------------------------------ enable
 
+    async def set_display_name(
+        self, skill_id: str, display_name: str, actor: UserContext
+    ) -> SkillOut:
+        """Set the human-facing label; blank/whitespace restores the internal name."""
+
+        self._require(actor, "skills:write")
+        skill = await self._get_accessible(skill_id, actor)
+        self._authorize_scope(skill.scope_id, actor)
+        value = (display_name or "").strip()
+        if len(value) > SKILL_DISPLAY_NAME_MAX_LENGTH:
+            raise ValidationError(
+                f"Skill display name must be at most {SKILL_DISPLAY_NAME_MAX_LENGTH} characters"
+            )
+        skill.display_name = value
+        await self.db.commit()
+        latest = await self.repo.active_version(skill)
+        return self._out(skill, latest)
+
     async def set_enabled(
         self, skill_id: str, enabled: bool, actor: UserContext
     ) -> SkillOut:
@@ -566,7 +585,10 @@ class SkillService(SkillGateway):
             )
         versions = await self.repo.list_versions(skill.id)
         package_paths = [version.package_path for version in versions if version.package_path]
-        self._event(skill, action="uninstall", actor=actor, detail={"versions": len(versions)})
+        self._event(
+            skill, action="uninstall", actor=actor,
+            detail={"versions": len(versions), "scope_id": skill.scope_id, "name": skill.name},
+        )
         await self.db.delete(skill)
         await self.db.commit()
         for relative in package_paths:
@@ -981,6 +1003,7 @@ class SkillService(SkillGateway):
         return SkillOut(
             id=skill.id,
             name=skill.name,
+            display_name=skill.display_name or skill.name,
             description=skill.description,
             version=_declared_version(latest, skill.current_version or 1),
             current_version=skill.current_version,

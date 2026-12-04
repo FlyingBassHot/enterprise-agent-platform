@@ -13,6 +13,7 @@ from app.modules.skill.schemas import (
     SkillBindingOut,
     SkillBindRequest,
     SkillDetailOut,
+    SkillDisplayNameRequest,
     SkillEnabledRequest,
     SkillIndexOut,
     SkillInstallRequest,
@@ -201,6 +202,16 @@ async def put_skill_enabled(
     db: AsyncSession = Depends(get_db),
 ):
     return await SkillService(db).set_enabled(skill_id, payload.enabled, user)
+
+
+@router.put("/{skill_id}/display-name", response_model=SkillOut)
+async def put_skill_display_name(
+    skill_id: str,
+    payload: SkillDisplayNameRequest,
+    user: UserContext = Depends(require_permission("skills:write")),
+    db: AsyncSession = Depends(get_db),
+):
+    return await SkillService(db).set_display_name(skill_id, payload.display_name, user)
 
 
 @router.delete("/{skill_id}", status_code=204)

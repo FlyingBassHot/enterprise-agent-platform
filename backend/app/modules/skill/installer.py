@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -224,7 +225,9 @@ class SkillInstaller:
             review_status=review_status,
         )
 
-    async def seed_builtin(self, *, actor: UserContext | None = None) -> list[InstallResult]:
+    async def seed_builtin(
+        self, *, actor: UserContext | None = None, restore_uninstalled: bool = False
+    ) -> list[InstallResult]:
         """Install builtin_skills packages once; never overwrite published data."""
 
         from app.modules.skill.store import default_builtin_dir
@@ -237,6 +240,14 @@ class SkillInstaller:
             return []
         results: list[InstallResult] = []
         system = actor or system_actor()
+        removed_names = set()
+        if not restore_uninstalled:
+            removed_names.update(await self.db.scalars(
+                select(SkillInstallEvent.detail["name"].as_string()).where(
+                    SkillInstallEvent.action == "uninstall",
+                    SkillInstallEvent.detail["scope_id"].as_string() == "public",
+                )
+            ))
         loaded = []
         for package in packages:
             definition, files, content_hash = self._load_package(package)
@@ -254,6 +265,8 @@ class SkillInstaller:
                             extra={"event": "skill_seed_skipped", "skill": definition.name},
                         )
                         results.append(InstallResult(existing, latest))
+                    continue
+                if definition.name in removed_names:
                     continue
                 origin = self._origin(root, _package / SKILL_FILENAME)
                 results.append(

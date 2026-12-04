@@ -17,6 +17,7 @@ class SkillDependencyOut(BaseModel):
 class SkillOut(BaseModel):
     id: str
     name: str
+    display_name: str
     description: str
     version: str
     current_version: int
@@ -159,6 +160,10 @@ class SkillJobOut(BaseModel):
 
 class SkillEnabledRequest(BaseModel):
     enabled: bool
+
+
+class SkillDisplayNameRequest(BaseModel):
+    display_name: str
 
 
 class SkillRollbackRequest(BaseModel):
