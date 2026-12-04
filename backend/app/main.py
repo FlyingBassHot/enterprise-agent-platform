@@ -23,6 +23,8 @@ from app.modules.permission.service import PermissionService
 from app.modules.runtime.checkpoint import close_checkpointer
 from app.modules.tool.builtin import register as register_builtin_tools
 from app.modules.tool.service import ToolService
+from app.modules.workflow.seed import seed_deep_research_template
+from app.modules.workflow.service import WorkflowService
 
 configure_logging()
 logger = get_logger("app.main")
@@ -43,6 +45,12 @@ async def lifespan(app: FastAPI):
         register_builtin_tools()
         register_audit_plugin()
         await ToolService(db).sync_native()
+        seeded_workflow = await seed_deep_research_template(WorkflowService(db))
+        if seeded_workflow:
+            logger.info(
+                "deep research workflow template seeded",
+                extra={"event": "seed", **seeded_workflow},
+            )
         if settings.bootstrap_admin_username and settings.bootstrap_admin_password:
             if await service.count_users() == 0:
                 await service.bootstrap_admin(
