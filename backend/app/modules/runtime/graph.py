@@ -59,6 +59,12 @@ _TOOL_SEMAPHORES: weakref.WeakKeyDictionary[Any, asyncio.Semaphore] = (
 
 _WEB_CITATION_TOOLS = frozenset({"platform_web_search", "platform_web_fetch"})
 _MAX_WEB_CITATIONS = 20
+_EMPTY_RESPONSE_MAX_RETRIES = 1
+_EMPTY_RESPONSE_FEEDBACK = (
+    "上一次模型调用没有产生最终回答，可能只产生了推理内容。"
+    "请直接给出最终答案，不要输出推理过程；"
+    "如果信息不足，请明确说明缺少什么，而不是返回空内容。"
+)
 
 
 def _web_citation_url(value: Any) -> str | None:
@@ -316,6 +322,7 @@ def build_agent_graph(
         started = time.perf_counter()
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
+        finish_reason = "stop"
         usage = accumulate_usage(state.get("usage", {}), 0, 0, 0)
         error: str | None = None
         timeout_seconds = max(1, int(snapshot.timeout_seconds or settings.execution_timeout_seconds))
@@ -339,6 +346,7 @@ def build_agent_graph(
                     elif event.kind == "tool_call" and event.tool_call is not None:
                         tool_calls.append(event.tool_call)
                     elif event.kind == "done":
+                        finish_reason = event.finish_reason or finish_reason
                         usage = accumulate_usage(
                             state.get("usage", {}),
                             event.usage.prompt_tokens,
@@ -414,17 +422,65 @@ def build_agent_graph(
                     }
                 )
 
+        next_steps = steps + 1
+        empty_response = not text.strip() and not tool_calls and not error
+        if empty_response and not (
+            token_budget and int(usage.get("total_tokens", 0)) >= int(token_budget)
+        ):
+            attempt = int(state.get("empty_response_attempts", 0))
+            retry = attempt < _EMPTY_RESPONSE_MAX_RETRIES and next_steps < max_iterations
+            await sink.emit(
+                "model_empty_response",
+                {
+                    "attempt": attempt + 1,
+                    "retry": retry,
+                    "provider": provider,
+                    "model": model_name,
+                    "finish_reason": finish_reason,
+                    "prompt_tokens": usage.get("prompt_tokens", 0),
+                    "completion_tokens": usage.get("completion_tokens", 0),
+                    "total_tokens": usage.get("total_tokens", 0),
+                    "message": (
+                        "模型未返回有效回答，正在以简短提示重试一次。"
+                        if retry
+                        else "模型未返回有效回答；本轮标记为未完成，可继续发送下一条消息。"
+                    ),
+                },
+            )
+            if retry:
+                return {
+                    "messages": messages
+                    + [{"role": "system", "content": _EMPTY_RESPONSE_FEEDBACK}],
+                    "steps": next_steps,
+                    "error": None,
+                    "pending_tool_calls": [],
+                    "final_output": None,
+                    "stop_reason": None,
+                    "usage": usage,
+                    "empty_response_attempts": attempt + 1,
+                    "empty_response_retry": True,
+                }
+            return {
+                "messages": messages,
+                "steps": next_steps,
+                "error": None,
+                "pending_tool_calls": [],
+                "final_output": None,
+                "stop_reason": "empty_response",
+                "usage": usage,
+                "empty_response_attempts": attempt + 1,
+                "empty_response_retry": False,
+            }
+
         await sink.emit(
             "message_completed",
             {
                 "role": "assistant",
                 "content": text,
                 "tool_calls": [call.model_dump() for call in tool_calls],
-                "finish_reason": "tool_calls" if tool_calls else "stop",
+                "finish_reason": finish_reason if not tool_calls else "tool_calls",
             },
         )
-
-        next_steps = steps + 1
         if token_budget and int(usage.get("total_tokens", 0)) >= int(token_budget):
             await sink.emit(
                 "budget_exhausted",
@@ -447,6 +503,7 @@ def build_agent_graph(
                 "final_output": text or _last_assistant_text(messages),
                 "stop_reason": "token_budget",
                 "usage": usage,
+                "empty_response_retry": False,
             }
         if error:
             _abandon_tool_calls(
@@ -461,6 +518,7 @@ def build_agent_graph(
                 "pending_tool_calls": [],
                 "final_output": None,
                 "usage": usage,
+                "empty_response_retry": False,
             }
         if tool_calls:
             return {
@@ -471,6 +529,7 @@ def build_agent_graph(
                 "final_output": None,
                 "stop_reason": None,
                 "usage": usage,
+                "empty_response_retry": False,
             }
         return {
             "messages": messages,
@@ -480,6 +539,7 @@ def build_agent_graph(
             "final_output": text,
             "stop_reason": None,
             "usage": usage,
+            "empty_response_retry": False,
         }
 
     async def tools_node(state: AgentState) -> dict[str, Any]:
@@ -1039,10 +1099,12 @@ def build_agent_graph(
             return END
         if state.get("pending_tool_calls"):
             return "tools"
-        if state.get("stop_reason") in {"max_iterations", "token_budget"}:
-            # A truncated answer is not a completion claim: keep the budget
+        if state.get("stop_reason") in {"max_iterations", "token_budget", "empty_response"}:
+            # A truncated/empty answer is not a completion claim: keep the
             # reason and do not spend a verification retry on it.
             return END
+        if state.get("empty_response_retry"):
+            return "agent"
         return "verify"
 
     def route_after_verify(state: AgentState) -> str:
@@ -1065,7 +1127,9 @@ def build_agent_graph(
     graph.add_node("verify", verify_node)
     graph.add_edge(START, "agent")
     graph.add_conditional_edges(
-        "agent", route_after_agent, {"tools": "tools", "verify": "verify", END: END}
+        "agent",
+        route_after_agent,
+        {"agent": "agent", "tools": "tools", "verify": "verify", END: END},
     )
     graph.add_conditional_edges("tools", route_after_tools, {"agent": "agent", END: END})
     graph.add_conditional_edges(

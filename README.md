@@ -57,7 +57,7 @@ Agent 执行链路：
 | Workflow | 版本化 JSON 定义、Start/LLM/Agent/Tool/Knowledge/Deep Research（多轮补搜、来源质量、引用校验，内置模板 seed）/Condition/Approval/End、LangGraph 执行、审批/恢复/重试、Agent `workflow`/`hybrid` 模式 |
 | Governance | RBAC + ABAC 策略、操作员/审批人角色、审批分离、HTTP 审计日志、登录限流、用户存储配额、SQLite+文件备份/恢复 |
 | Runtime | S0 平台运行契约（不可被 Agent Prompt 覆盖）、LangGraph 状态图、流式输出、Tool Calling、并行工具调用、计划状态、缓存友好的上下文布局、上下文压缩、结构化工具错误、无进展检测、工具幂等重放、完成校验、环境声明、统一策略决策、RAG/网页引用、Skill 注入与版本审计、L1 基线工具、全局工具发现、按需能力感知、长期记忆注入、工具绑定校验 |
-| Execution | execution_id、状态机（含 `incomplete` 未完成态）、事件序号、SSE 断线重连、取消、失败恢复、预算追加续跑；首轮完成后自动生成对话摘要标题；长期记忆自动抽取、去重并动态注入 |
+| Execution | execution_id、状态机（含 `incomplete` 未完成态）、事件序号、SSE 断线重连、取消、失败恢复、预算追加续跑；空模型回答自动纠正重试并标记未完成，不再进入验证重试循环；首轮完成后自动生成对话摘要标题；长期记忆自动抽取、去重并动态注入 |
 | Task | 任务实体（目标/约束/成功标准）、计划步骤持久化、跨执行续跑（`task_id`） |
 | Approval | 高风险工具人工审批、拒绝回传、批准后恢复、禁止非管理员自批 |
 | Artifacts | 文件上传/下载、类型与大小校验、会话归属校验、工具按 artifact_id 读取 |

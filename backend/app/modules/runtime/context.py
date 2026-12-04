@@ -68,6 +68,9 @@ class AgentState(TypedDict, total=False):
     verification_attempts: int
     # Per-signature execution counts; the third identical call is refused.
     tool_call_counts: dict[str, int]
+    # Empty model responses get one corrective retry, never a verification loop.
+    empty_response_attempts: int
+    empty_response_retry: bool
 
 
 @dataclass(slots=True)

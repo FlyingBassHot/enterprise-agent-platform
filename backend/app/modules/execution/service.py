@@ -1537,12 +1537,14 @@ class ExecutionService:
             # because the checkpoint still owns that message.
             execution.status = ExecutionStatus.INCOMPLETE.value
             execution.output_text = result.output_text
+            if result.error:
+                execution.error = result.error
             execution.finished_at = _now()
             await self.db.commit()
             await self._sync_workflow_execution(
                 execution_id,
                 "failed",
-                error="execution stopped at the iteration budget",
+                error=result.error or "execution stopped before producing a complete answer",
             )
             await sink.emit(
                 "execution_incomplete",

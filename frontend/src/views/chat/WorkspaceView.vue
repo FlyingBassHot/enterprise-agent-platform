@@ -739,6 +739,14 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'message_completed':
       finalizeAssistant(payload)
       break
+    case 'model_empty_response':
+      liveStatus.value = 'running'
+      if (!payload.retry) {
+        chatError.value = String(
+          payload.message || '模型未返回有效回答；本轮未完成，可直接发送下一条消息继续。',
+        )
+      }
+      break
     case 'tool_call_started':
       liveStatus.value = 'running'
       upsertTool(payload, false)
@@ -794,6 +802,10 @@ function handleStreamEvent(event: ExecutionEventDto) {
     }
     case 'execution_incomplete': {
       stopDraftStreaming()
+      const stopReason = String(payload.stop_reason || '')
+      if (stopReason === 'empty_response' && !chatError.value) {
+        chatError.value = '模型未返回有效回答；本轮未完成，可直接发送下一条消息继续。'
+      }
       if (execution.value) {
         execution.value = {
           ...execution.value,

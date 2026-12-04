@@ -281,6 +281,8 @@ class RuntimeService:
             "workspace_path": workspace_path,
             "workspace_writable": bool(workspace_path) and workspace_writable,
             "tool_call_counts": {},
+            "empty_response_attempts": 0,
+            "empty_response_retry": False,
             "token_budget": snapshot.token_budget,
             "usage": {},
             "knowledge_citations": [
@@ -344,6 +346,9 @@ class RuntimeService:
         workspace_updates: dict[str, Any] = {
             "workspace_path": workspace_path,
             "workspace_writable": bool(workspace_path) and workspace_writable,
+            "empty_response_attempts": 0,
+            "empty_response_retry": False,
+            "stop_reason": None,
         }
         if (extra_iterations or extra_tokens) and decision is None and interrupt_id is None:
             # Raising the budget before resuming is what turns an exhausted run
@@ -568,6 +573,14 @@ class RuntimeService:
                 output_text=str(final_output),
                 output_payload=output_payload,
                 usage=usage,
+            )
+        if stop_reason == "empty_response" and final_output is None:
+            return RuntimeResult(
+                status="incomplete",
+                output_text=None,
+                output_payload=output_payload,
+                usage=usage,
+                error="模型未返回有效回答；本轮未完成，可继续发送下一条消息。",
             )
         if final_output is None:
             return RuntimeResult(
