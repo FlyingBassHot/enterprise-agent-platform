@@ -8,6 +8,7 @@ import ToolCallCard from '@/components/ToolCallCard.vue'
 import ApprovalDialog from '@/components/ApprovalDialog.vue'
 import KnowledgeCitations from '@/components/KnowledgeCitations.vue'
 import WebCitations from '@/components/WebCitations.vue'
+import CanvasPanel from '@/components/CanvasPanel.vue'
 import WorkspaceRootSidebar from '@/components/WorkspaceRootSidebar.vue'
 import WorkspaceFilePreview from '@/components/WorkspaceFilePreview.vue'
 import StatusTag from '@/components/StatusTag.vue'
@@ -98,6 +99,9 @@ const previewFile = ref<{
   rootName: string
   entry: FileRootEntry
 } | null>(null)
+
+const canvasOpen = ref(false)
+const canUseCanvas = computed(() => auth.has('tools:execute'))
 
 const messages = ref<ChatMessage[]>([])
 const messagesLoading = ref(false)
@@ -488,6 +492,7 @@ function selectFile(payload: {
   entry: FileRootEntry
 }) {
   previewFile.value = payload
+  canvasOpen.value = false
 }
 
 function rootLabel(rootId: string | null): string {
@@ -1081,6 +1086,15 @@ onMounted(async () => {
           </div>
           <div class="chat-head-right">
             <StatusTag v-if="status" :status="status" />
+            <el-button
+              v-if="canUseCanvas"
+              size="small"
+              plain
+              :type="canvasOpen ? 'primary' : undefined"
+              @click="canvasOpen = !canvasOpen"
+            >
+              Canvas
+            </el-button>
           </div>
         </div>
 
@@ -1245,9 +1259,13 @@ onMounted(async () => {
         </div>
       </section>
 
-      <aside class="workspace-right">
+      <aside class="workspace-right" :class="{ 'canvas-open': canvasOpen && canUseCanvas }">
+        <CanvasPanel
+          v-if="canvasOpen && canUseCanvas"
+          @close="canvasOpen = false"
+        />
         <WorkspaceFilePreview
-          v-if="previewFile"
+          v-else-if="previewFile"
           :agent-id="agentId"
           :root-id="previewFile.rootId"
           :root-name="previewFile.rootName"
@@ -1963,6 +1981,18 @@ onMounted(async () => {
 
   .workspace-right {
     display: none;
+  }
+
+  .workspace-right.canvas-open {
+    display: flex;
+    position: fixed;
+    top: 64px;
+    right: 12px;
+    bottom: 12px;
+    width: min(420px, calc(100vw - 24px));
+    z-index: 40;
+    background: var(--app-surface);
+    box-shadow: 0 18px 50px rgba(15, 23, 42, 0.22);
   }
 }
 

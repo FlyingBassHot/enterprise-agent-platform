@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import api_router
+from app.api.v1.sandbox import router as sandbox_router
 from app.core.audit_middleware import AuditMiddleware
 from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
@@ -81,6 +82,7 @@ def create_app() -> FastAPI:
     )
     register_exception_handlers(app)
     app.include_router(api_router, prefix=settings.api_prefix)
+    app.include_router(sandbox_router, prefix=settings.api_prefix)
 
     @app.get("/health", tags=["system"])
     async def health() -> dict[str, object]:

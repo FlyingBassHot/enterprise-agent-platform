@@ -14,6 +14,7 @@ from app.core.config import get_settings
 from app.core.contracts import AgentSnapshot, ToolDescriptor
 from app.core.plan import PLAN_STATUSES, PLAN_TOOL_NAME
 from app.modules.tool.builtin.artifacts import read_artifact_tool
+from app.modules.tool.builtin.browser import browser_tool
 from app.modules.tool.builtin.calculator import calculator_tool
 from app.modules.tool.builtin.http import http_request_tool
 from app.modules.tool.builtin.plan import update_plan_tool
@@ -32,6 +33,7 @@ TOOL_NAMES = (
     "platform_run_code",
     "platform_web_search",
     "platform_web_fetch",
+    "platform_browser",
     "platform_search_tools",
 )
 
@@ -45,6 +47,7 @@ BASELINE_TOOL_NAMES = (
     "platform_http_request",
     "platform_web_search",
     "platform_web_fetch",
+    "platform_browser",
     "platform_calculator",
     "platform_run_code",
     SEARCH_TOOL_NAME,
@@ -185,6 +188,39 @@ _WEB_FETCH_OUTPUT: dict[str, Any] = {
         "text",
         "links",
         "truncated",
+    ],
+}
+
+_BROWSER_OUTPUT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "url": {"type": "string"},
+        "final_url": {"type": "string"},
+        "title": {"type": "string"},
+        "text": {"type": "string"},
+        "truncated": {"type": "boolean"},
+        "total_chars": {"type": "integer"},
+        "action_errors": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer"},
+                    "type": {"type": "string"},
+                    "error": {"type": "string"},
+                },
+                "required": ["index", "type", "error"],
+            },
+        },
+    },
+    "required": [
+        "url",
+        "final_url",
+        "title",
+        "text",
+        "truncated",
+        "total_chars",
+        "action_errors",
     ],
 }
 
@@ -532,6 +568,73 @@ def build_descriptors() -> list[ToolDescriptor]:
             enabled=True,
         ),
         ToolDescriptor(
+            name="platform_browser",
+            description=(
+                "使用无头 Chromium 打开 http/https 页面，并按顺序执行点击、输入、"
+                "等待元素和按键操作，返回页面标题、最终 URL 与可见文本。"
+                "高风险操作，需要人工审批；禁止 file://、chrome:// 等非 http(s) 地址，"
+                "每次调用使用独立临时浏览器会话且不下载文件。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "minLength": 8,
+                        "maxLength": 2048,
+                        "description": "要打开的 http/https 页面地址",
+                    },
+                    "actions": {
+                        "type": "array",
+                        "maxItems": 20,
+                        "description": "按顺序执行的操作；失败的操作会记录在 action_errors 中",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": ["click", "type", "wait", "press"],
+                                },
+                                "selector": {
+                                    "type": "string",
+                                    "maxLength": 500,
+                                    "description": "CSS selector；click/type/wait 必填，press 可选",
+                                },
+                                "text": {
+                                    "type": "string",
+                                    "maxLength": 4000,
+                                    "description": "type 操作要输入的文本",
+                                },
+                                "key": {
+                                    "type": "string",
+                                    "maxLength": 50,
+                                    "description": "press 操作的按键，如 Enter、Tab、Escape",
+                                },
+                            },
+                            "required": ["type"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "minimum": 500,
+                        "maximum": 30000,
+                        "description": "返回可见文本的最大字符数，不超过平台配置上限",
+                    },
+                },
+                "required": ["url"],
+                "additionalProperties": False,
+            },
+            output_schema=_BROWSER_OUTPUT,
+            version="1.0.0",
+            source_type="native",
+            risk_level="high",
+            timeout_seconds=max(60, int(get_settings().browser_timeout_seconds) * 2 + 10),
+            permission_scope=[],
+            requires_approval=False,
+            enabled=get_settings().browser_enabled,
+        ),
+        ToolDescriptor(
             name=SEARCH_TOOL_NAME,
             description=(
                 "在平台已启用的扩展工具中检索。需要某项外部能力但工具列表里没有时，"
@@ -578,6 +681,7 @@ def tool_handlers() -> dict[str, _CALLABLE]:
         "platform_calculator": calculator_tool,
         "platform_web_search": web_search_tool,
         "platform_web_fetch": web_fetch_tool,
+        "platform_browser": browser_tool,
         "platform_run_code": run_code_tool,
         SEARCH_TOOL_NAME: search_tools_tool,
     }

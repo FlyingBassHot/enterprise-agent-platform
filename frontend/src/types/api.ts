@@ -637,3 +637,12 @@ export interface AccessPolicyInfo {
   enabled: boolean
   created_at: string
 }
+
+export interface SandboxRunResult {
+  stdout: string
+  stderr: string
+  exit_code: number
+  duration_ms: number
+  timed_out: boolean
+  truncated: boolean
+}

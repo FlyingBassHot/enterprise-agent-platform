@@ -47,6 +47,7 @@ import type {
   FileRootInfo,
   FileRootPermission,
   TaskInfo,
+  SandboxRunResult,
 } from '@/types/api'
 
 export const agentsApi = {
@@ -397,4 +398,12 @@ export const accessPoliciesApi = {
   update: (id: string, payload: Record<string, unknown>) =>
     client.patch<AccessPolicyInfo>(`/access-policies/${id}`, payload).then((r) => r.data),
   remove: (id: string) => client.delete(`/access-policies/${id}`),
+}
+
+export const sandboxApi = {
+  run: (payload: {
+    code: string
+    language: 'python' | 'javascript'
+    timeout_seconds?: number
+  }) => client.post<SandboxRunResult>('/sandbox/run', payload).then((r) => r.data),
 }

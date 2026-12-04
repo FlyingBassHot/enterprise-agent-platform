@@ -59,6 +59,12 @@ class Settings(BaseSettings):
     # routable on the public internet; allow them when the host uses such a proxy.
     web_fetch_allow_benchmark_ips: bool = True
 
+    # Headless Chromium automation for platform_browser. High risk: the policy
+    # layer requires approval. Requires Chromium and a matching chromedriver.
+    browser_enabled: bool = True
+    browser_timeout_seconds: int = 30
+    browser_max_text_chars: int = 12000
+
     # Scanned-PDF OCR. Requires pdftoppm/tesseract and the configured language
     # data (install chi_sim for Chinese).
     ocr_enabled: bool = True
