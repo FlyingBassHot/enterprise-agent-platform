@@ -55,6 +55,7 @@ import type {
   DirectoryListing,
   TaskInfo,
   SandboxRunResult,
+  MemoryInfo,
   CapabilityCategory,
   CapabilityKernel,
   CapabilityResponse,
@@ -477,4 +478,10 @@ export const capabilitiesApi = {
     limit?: number
   }) => client.get<CapabilityResponse>('/capabilities', { params }).then((r) => r.data),
   kernel: () => client.get<CapabilityKernel>('/capabilities/kernel').then((r) => r.data),
+}
+
+export const memoriesApi = {
+  list: () => client.get<MemoryInfo[]>('/memories').then((r) => r.data),
+  remove: (id: string) => client.delete(`/memories/${id}`),
+  clear: () => client.delete('/memories'),
 }

@@ -27,8 +27,16 @@ class ConversationOut(_ORMModel):
     user_id: str
     root_id: str | None = None
     title: str
+    parent_conversation_id: str | None = None
+    branch_from_message_id: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class ConversationBranchOut(ConversationOut):
+    """A newly created branch conversation plus its copied history size."""
+
+    copied_message_count: int
 
 
 class MessageOut(_ORMModel):
@@ -203,6 +211,7 @@ __all__ = [
     "ApprovalOut",
     "ArtifactOut",
     "CancelResult",
+    "ConversationBranchOut",
     "ConversationCreate",
     "ConversationOut",
     "ExecutionCreate",

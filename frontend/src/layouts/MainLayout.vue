@@ -3,6 +3,7 @@ import { computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   ChatDotRound,
+  Collection,
   Cpu,
   DataAnalysis,
   Document,
@@ -35,6 +36,12 @@ const menuItems = computed(() => [
     icon: FolderOpened,
     permission: 'agents:write',
   },
+  {
+    path: '/settings/memory',
+    label: '长期记忆',
+    icon: Collection,
+    permission: '',
+  },
   { path: '/knowledge', label: '知识库', icon: FolderOpened, permission: 'knowledge:read' },
   { path: '/skills', label: 'Skill 管理', icon: Reading, permission: 'skills:read' },
   { path: '/workflows', label: '工作流', icon: Share, permission: 'workflows:read' },
@@ -46,11 +53,12 @@ const menuItems = computed(() => [
   { path: '/audit', label: '审计演示', icon: Setting, permission: 'audit:read' },
   { path: '/audit-logs', label: '审计日志', icon: Tickets, permission: 'audit:logs:read' },
   { path: '/users', label: '用户与角色', icon: User, permission: 'users:manage' },
-].filter((item) => auth.has(item.permission)))
+].filter((item) => !item.permission || auth.has(item.permission)))
 
 const activeMenu = computed(() => {
   const path = route.path
   if (path.startsWith('/settings/file-roots')) return '/settings/file-roots'
+  if (path.startsWith('/settings/memory')) return '/settings/memory'
   if (path.startsWith('/agents')) return '/agents'
   if (path.startsWith('/workspaces')) return '/workspaces'
   if (path.startsWith('/executions')) return '/executions'

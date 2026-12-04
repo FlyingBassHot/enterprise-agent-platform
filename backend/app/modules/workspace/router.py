@@ -7,7 +7,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.dependencies import require_permission
 from app.core.contracts import UserContext
 from app.infrastructure.database.session import get_db
-from app.modules.execution.schemas import ConversationOut, ExecutionOut, MessageOut, TaskOut
+from app.modules.execution.schemas import (
+    ConversationBranchOut,
+    ConversationOut,
+    ExecutionOut,
+    MessageOut,
+    TaskOut,
+)
 from app.modules.workspace.schemas import (
     DirectoryListingOut,
     FileRootAccessOut,
@@ -18,6 +24,7 @@ from app.modules.workspace.schemas import (
     FileRootGrantOut,
     FileRootOut,
     UsableAgentOut,
+    WorkspaceConversationBranch,
     WorkspaceConversationCreate,
 )
 from app.modules.workspace.service import WorkspaceService
@@ -95,6 +102,27 @@ async def list_workspace_messages(
 ):
     return await service.list_messages(
         user, agent_id, conversation_id, limit=limit
+    )
+
+
+@router.post(
+    "/agents/{agent_id}/conversations/{conversation_id}/branches",
+    response_model=ConversationBranchOut,
+    status_code=201,
+)
+async def branch_workspace_conversation(
+    agent_id: str,
+    conversation_id: str,
+    payload: WorkspaceConversationBranch | None = None,
+    user: UserContext = Depends(require_permission("executions:write")),
+    service: WorkspaceService = Depends(get_workspace_service),
+):
+    return await service.branch_conversation(
+        user,
+        agent_id,
+        conversation_id,
+        message_id=(payload.message_id if payload else None),
+        title=(payload.title if payload else None),
     )
 
 

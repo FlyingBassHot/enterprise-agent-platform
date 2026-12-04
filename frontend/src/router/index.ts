@@ -46,6 +46,12 @@ const router = createRouter({
           meta: { title: '文件根目录', permission: 'agents:write' },
         },
         {
+          path: 'settings/memory',
+          name: 'settings-memory',
+          component: () => import('@/views/settings/MemoryView.vue'),
+          meta: { title: '长期记忆' },
+        },
+        {
           path: 'knowledge',
           name: 'knowledge',
           component: () => import('@/views/knowledge/KnowledgeView.vue'),

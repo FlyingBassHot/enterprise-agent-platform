@@ -826,3 +826,12 @@ export interface CapabilityKernel {
   version: string
   prompt: string
 }
+
+export interface MemoryInfo {
+  id: string
+  kind: string
+  content: string
+  confidence: number
+  conversation_id: string | null
+  updated_at: string
+}

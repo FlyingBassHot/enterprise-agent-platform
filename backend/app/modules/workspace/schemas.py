@@ -24,6 +24,11 @@ class WorkspaceConversationCreate(BaseModel):
     root_id: str | None = None
 
 
+class WorkspaceConversationBranch(BaseModel):
+    message_id: str | None = None
+    title: str | None = None
+
+
 class FileRootAccessOut(BaseModel):
     id: str
     name: str
@@ -102,5 +107,6 @@ __all__ = [
     "FileRootOut",
     "FileRootPermission",
     "UsableAgentOut",
+    "WorkspaceConversationBranch",
     "WorkspaceConversationCreate",
 ]
