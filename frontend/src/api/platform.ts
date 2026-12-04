@@ -21,6 +21,7 @@ import type {
   ExecutionDetail,
   ExecutionEventInfo,
   ConversationInfo,
+  ConversationBranchInfo,
   MessageInfo,
   ApprovalInfo,
   ArtifactInfo,
@@ -240,6 +241,17 @@ export const workspaceApi = {
     client
       .get<MessageInfo[]>(
         `/workspaces/agents/${agentId}/conversations/${conversationId}/messages`,
+      )
+      .then((r) => r.data),
+  branchConversation: (
+    agentId: string,
+    conversationId: string,
+    payload: { message_id?: string; title?: string } = {},
+  ) =>
+    client
+      .post<ConversationBranchInfo>(
+        `/workspaces/agents/${agentId}/conversations/${conversationId}/branches`,
+        payload,
       )
       .then((r) => r.data),
   fileRoots: (agentId: string) =>

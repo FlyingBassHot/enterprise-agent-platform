@@ -27,6 +27,7 @@ from app.core.enums import TERMINAL_EXECUTION_STATUSES, ExecutionStatus
 from app.core.exceptions import (
     ConflictError,
     ExecutionError,
+    ModelError,
     NotFoundError,
     PermissionDeniedError,
     ValidationError,
@@ -140,6 +141,23 @@ _RESULT_TO_EXECUTION_STATUS: dict[str, str] = {
 
 def _execution_lock(execution_id: str) -> asyncio.Lock:
     return _EXECUTION_LOCKS.setdefault(execution_id, asyncio.Lock())
+
+
+def _apply_model_override(
+    snapshot: AgentSnapshot, model_config_id: object
+) -> AgentSnapshot:
+    """Return a runtime copy with this execution's model binding applied.
+
+    The published AgentVersion snapshot is immutable: only the in-memory copy
+    handed to the runtime changes, so the pinned version stays reproducible.
+    """
+
+    if not isinstance(model_config_id, str) or not model_config_id:
+        return snapshot
+    if snapshot.model.config_id == model_config_id:
+        return snapshot
+    model = snapshot.model.model_copy(update={"config_id": model_config_id})
+    return snapshot.model_copy(update={"model": model})
 
 
 def _resume_lock(execution_id: str) -> asyncio.Lock:
@@ -443,6 +461,25 @@ class ExecutionService:
 
     # ---------------------------------------------------------------- create run
 
+    async def _validate_model_override(self, model_config_id: str) -> None:
+        """Reject an override the gateway could not resolve at runtime.
+
+        ``ModelService.resolve`` is the same check the runtime performs, so a
+        successful call here means the execution cannot fail later because the
+        config was deleted, disabled, or lost its provider.
+        """
+
+        from app.modules.model.service import ModelService
+
+        model_service = ModelService(self.db)
+        try:
+            await model_service.resolve(model_config_id)
+        except ModelError as exc:
+            # Disabled config/provider is a bad request, not a gateway outage.
+            raise ValidationError(str(exc)) from exc
+        if not await model_service.supports_tools(model_config_id):
+            raise ValidationError("Selected model does not support tool calls")
+
     async def create_execution(
         self, actor: UserContext, payload: ExecutionCreate
     ) -> ExecutionOut:
@@ -459,6 +496,15 @@ class ExecutionService:
                 loader = _agent_service(self.db)
             snapshot = await loader.load_published(payload.agent_id)
             self._check_agent_access(actor, snapshot)
+            if payload.model_config_id:
+                # The override replaces one agent's model binding; workflow and
+                # hybrid runs choose a model per node, so a single execution-wide
+                # override has no well-defined target there.
+                if (snapshot.mode or "agent") != "agent":
+                    raise ValidationError(
+                        "model_config_id is only allowed for agent-mode executions"
+                    )
+                await self._validate_model_override(payload.model_config_id)
             if snapshot.mode in {"workflow", "hybrid"}:
                 if not snapshot.workflow_id:
                     raise ValidationError("Agent workflow mode has no workflow binding")
@@ -471,6 +517,10 @@ class ExecutionService:
                 raise ValidationError("workflow_id is not allowed for agent-mode executions")
         else:
             self._require(actor, "workflows:read")
+            if payload.model_config_id:
+                raise ValidationError(
+                    "model_config_id is only allowed for agent executions"
+                )
             workflow_snapshot = await WorkflowService(self.db).load_published(
                 payload.workflow_id  # type: ignore[arg-type]
             )
@@ -564,6 +614,7 @@ class ExecutionService:
                 "attachments": attachments,
                 "variables": payload.variables,
                 "metadata": payload.metadata,
+                "model_config_id": payload.model_config_id,
                 "root_id": payload.root_id or None,
                 "workflow_id": workflow_snapshot.workflow_id if workflow_snapshot else None,
             },
@@ -1108,6 +1159,9 @@ class ExecutionService:
                 else:
                     snapshot = await self._pinned_agent_snapshot(
                         loader, execution.agent_id, execution.agent_version_id
+                    )
+                    snapshot = _apply_model_override(
+                        snapshot, (execution.input_payload or {}).get("model_config_id")
                     )
                     conversation_name = snapshot.agent_name
                     from app.modules.workspace.service import WorkspaceService

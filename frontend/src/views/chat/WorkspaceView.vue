@@ -126,6 +126,12 @@ const approvalDialogVisible = ref(false)
 const decisionLoading = ref(false)
 const cancelLoading = ref(false)
 const chatError = ref('')
+const branching = ref(false)
+const branchLoadingMessageId = ref('')
+const editVisible = ref(false)
+const editTargetId = ref('')
+const editDraft = ref('')
+const editInput = ref<{ focus: () => void } | null>(null)
 const streamSeq = ref(0)
 const assistantDraftId = ref('')
 const chatScroll = ref<HTMLElement | null>(null)
@@ -218,7 +224,21 @@ const canSend = computed(
 )
 
 const composerDisabled = computed(
-  () => !selectedAgent.value || rootUnavailable.value || isActive.value || sending.value,
+  () =>
+    !selectedAgent.value ||
+    rootUnavailable.value ||
+    isActive.value ||
+    sending.value ||
+    branching.value,
+)
+
+const messageActionsDisabled = computed(
+  () =>
+    !selectedConversation.value ||
+    messagesLoading.value ||
+    isActive.value ||
+    sending.value ||
+    branching.value,
 )
 
 function describeError(value: unknown): string {
@@ -903,6 +923,163 @@ async function send() {
   }
 }
 
+function isLocalMessage(message: ChatMessage): boolean {
+  return (
+    message.id.startsWith('local-') ||
+    Boolean(message.streaming) ||
+    Boolean(message.pending)
+  )
+}
+
+function messageIndex(message: ChatMessage): number {
+  return messages.value.findIndex((item) => item.id === message.id)
+}
+
+function precedingUserMessage(message: ChatMessage): ChatMessage | null {
+  const index = messageIndex(message)
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const candidate = messages.value[cursor]
+    if (candidate.role === 'user' && !isLocalMessage(candidate)) return candidate
+  }
+  return null
+}
+
+function canBranchMessage(message: ChatMessage): boolean {
+  if (!selectedConversationId.value || !selectedConversation.value) return false
+  if (isLocalMessage(message)) return false
+  if (message.role === 'user') return true
+  if (message.role === 'assistant') return precedingUserMessage(message) !== null
+  return false
+}
+
+function branchTitle(suffix: string): string {
+  const source = selectedConversation.value?.title?.trim() || '会话'
+  return `${source} · ${suffix}`.slice(0, 255)
+}
+
+async function branchAndSend(
+  requestAgentId: string,
+  sourceConversationId: string,
+  branchPointId: string | null,
+  text: string,
+  title: string,
+): Promise<boolean> {
+  const content = text.trim()
+  if (!requestAgentId || !sourceConversationId || !content) return false
+  if (isActive.value || sending.value) return false
+  branching.value = true
+  chatError.value = ''
+  try {
+    const sourceRootId =
+      selectedConversation.value?.id === sourceConversationId
+        ? selectedConversation.value.root_id
+        : null
+    const branchMessageId =
+      branchPointId && !branchPointId.startsWith('local-') ? branchPointId : null
+    // A null branch point means the target is the first message: start a fresh
+    // conversation instead of copying the source history.
+    const conversation = branchMessageId
+      ? await workspaceApi.branchConversation(requestAgentId, sourceConversationId, {
+          message_id: branchMessageId,
+          title,
+        })
+      : await workspaceApi.createConversation(requestAgentId, {
+          title,
+          root_id: sourceRootId,
+        })
+    if (requestAgentId !== agentId.value) return false
+    // Abort if the user switched conversations while the branch was created.
+    if (selectedConversationId.value !== sourceConversationId) return false
+    conversations.value = [
+      conversation,
+      ...conversations.value.filter((item) => item.id !== conversation.id),
+    ]
+    await selectConversation(conversation, true)
+    if (
+      requestAgentId !== agentId.value ||
+      selectedConversationId.value !== conversation.id
+    ) {
+      return false
+    }
+    void loadConversations()
+    draft.value = content
+    await send()
+    return true
+  } catch (err) {
+    if (requestAgentId === agentId.value) chatError.value = describeError(err)
+    return false
+  } finally {
+    branching.value = false
+  }
+}
+
+function openEditDialog(message: ChatMessage) {
+  if (
+    messageActionsDisabled.value ||
+    !canBranchMessage(message) ||
+    message.role !== 'user'
+  ) {
+    return
+  }
+  editTargetId.value = message.id
+  editDraft.value = message.content
+  editVisible.value = true
+  void nextTick(() => editInput.value?.focus())
+}
+
+function resetEditDialog() {
+  editTargetId.value = ''
+  editDraft.value = ''
+}
+
+async function submitEdit() {
+  if (branching.value) return
+  const target = messages.value.find((item) => item.id === editTargetId.value)
+  if (!target) return
+  const text = editDraft.value.trim()
+  if (!text) {
+    ElMessage.warning('消息内容不能为空')
+    return
+  }
+  const index = messageIndex(target)
+  if (index < 0) return
+  // Copy history strictly before the edited user message so the original
+  // message is never duplicated in the branch.
+  const branchPointId = index > 0 ? messages.value[index - 1].id : null
+  const ok = await branchAndSend(
+    agentId.value,
+    selectedConversationId.value,
+    branchPointId,
+    text,
+    branchTitle('编辑分支'),
+  )
+  if (ok) {
+    editVisible.value = false
+    resetEditDialog()
+  }
+}
+
+async function regenerate(message: ChatMessage) {
+  if (messageActionsDisabled.value || message.role !== 'assistant') return
+  const userMessage = precedingUserMessage(message)
+  if (!userMessage) return
+  const userIndex = messageIndex(userMessage)
+  if (userIndex < 0) return
+  const branchPointId = userIndex > 0 ? messages.value[userIndex - 1].id : null
+  branchLoadingMessageId.value = message.id
+  try {
+    await branchAndSend(
+      agentId.value,
+      selectedConversationId.value,
+      branchPointId,
+      userMessage.content,
+      branchTitle('重新生成'),
+    )
+  } finally {
+    branchLoadingMessageId.value = ''
+  }
+}
+
 function onEnter(event: Event) {
   const keyboard = event as KeyboardEvent
   if (keyboard.isComposing) return
@@ -1188,7 +1365,29 @@ onMounted(async () => {
               :created-at="message.created_at"
               :streaming="message.streaming"
               :pending="message.pending"
-            />
+            >
+              <template v-if="canBranchMessage(message)" #actions>
+                <el-button
+                  v-if="message.role === 'user'"
+                  link
+                  size="small"
+                  :disabled="messageActionsDisabled"
+                  @click="openEditDialog(message)"
+                >
+                  编辑并分支
+                </el-button>
+                <el-button
+                  v-else-if="message.role === 'assistant'"
+                  link
+                  size="small"
+                  :loading="branchLoadingMessageId === message.id"
+                  :disabled="messageActionsDisabled"
+                  @click="regenerate(message)"
+                >
+                  重新生成
+                </el-button>
+              </template>
+            </MessageBubble>
 
             <KnowledgeCitations
               v-if="knowledgeCitations.length"
@@ -1282,7 +1481,12 @@ onMounted(async () => {
                 <template v-else>Enter 发送 · Shift+Enter 换行</template>
               </span>
             </div>
-            <el-button type="primary" :loading="sending" :disabled="!canSend" @click="send">
+            <el-button
+              type="primary"
+              :loading="sending"
+              :disabled="!canSend || branching"
+              @click="send"
+            >
               <el-icon><Promotion /></el-icon>
               发送
             </el-button>
@@ -1367,7 +1571,10 @@ onMounted(async () => {
               :class="{ active: session.id === selectedConversationId }"
               @click="selectConversation(session)"
             >
-              <span class="recent-title">{{ session.title || '未命名会话' }}</span>
+              <span class="recent-title">
+                {{ session.title || '未命名会话' }}
+                <span v-if="session.parent_conversation_id" class="branch-tag">分支</span>
+              </span>
               <span class="recent-meta">
                 <span class="recent-root">{{ rootLabel(session.root_id) }}</span>
                 <span>{{ formatDate(session.updated_at) }}</span>
@@ -1384,6 +1591,42 @@ onMounted(async () => {
       :loading="decisionLoading"
       @decide="decide"
     />
+
+    <el-dialog
+      v-model="editVisible"
+      title="编辑消息并创建分支"
+      width="min(600px, 92vw)"
+      append-to-body
+      :close-on-click-modal="false"
+      @closed="resetEditDialog"
+    >
+      <p class="edit-hint">
+        将基于这条消息之前的历史创建分支，原会话保持不变；确认后会把修改后的内容作为新消息发送。
+      </p>
+      <el-input
+        ref="editInput"
+        v-model="editDraft"
+        type="textarea"
+        :autosize="{ minRows: 4, maxRows: 10 }"
+        resize="vertical"
+        maxlength="8000"
+        show-word-limit
+        placeholder="修改这条消息后发送"
+        @keydown.ctrl.enter.prevent="submitEdit"
+        @keydown.meta.enter.prevent="submitEdit"
+      />
+      <template #footer>
+        <el-button :disabled="branching" @click="editVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="branching"
+          :disabled="!editDraft.trim()"
+          @click="submitEdit"
+        >
+          发送修改并分支
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -2089,6 +2332,26 @@ onMounted(async () => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.branch-tag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary);
+  font-size: 10px;
+  font-weight: 550;
+  line-height: 16px;
+  vertical-align: 1px;
+}
+
+.edit-hint {
+  margin: 0 0 12px;
+  color: var(--app-muted);
+  font-size: 12px;
+  line-height: 1.6;
 }
 
 .recent-meta {

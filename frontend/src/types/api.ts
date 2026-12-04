@@ -321,8 +321,14 @@ export interface ConversationInfo {
   user_id: string
   root_id: string | null
   title: string
+  parent_conversation_id: string | null
+  branch_from_message_id: string | null
   created_at: string
   updated_at: string
+}
+
+export interface ConversationBranchInfo extends ConversationInfo {
+  copied_message_count: number
 }
 
 export interface MessageInfo {

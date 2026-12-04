@@ -34,20 +34,25 @@ const showPlaceholder = computed(
 
 <template>
   <div class="message-row" :class="meta.tone">
-    <div class="bubble">
-      <div class="head">
-        <span class="role">{{ meta.label }}</span>
-        <span v-if="createdAt" class="time">{{ formatDate(createdAt) }}</span>
+    <div class="message-col">
+      <div class="bubble">
+        <div class="head">
+          <span class="role">{{ meta.label }}</span>
+          <span v-if="createdAt" class="time">{{ formatDate(createdAt) }}</span>
+        </div>
+        <div v-if="content" class="content">{{ content }}</div>
+        <div v-else-if="showPlaceholder" class="content placeholder">
+          正在生成<span class="cursor" />
+        </div>
+        <div v-else class="content placeholder">（空消息）</div>
+        <div v-if="streaming && content" class="streaming-foot">
+          <span class="dot" /> 生成中
+        </div>
+        <div v-if="error" class="error-line">{{ error }}</div>
       </div>
-      <div v-if="content" class="content">{{ content }}</div>
-      <div v-else-if="showPlaceholder" class="content placeholder">
-        正在生成<span class="cursor" />
+      <div v-if="$slots.actions" class="message-actions">
+        <slot name="actions" />
       </div>
-      <div v-else class="content placeholder">（空消息）</div>
-      <div v-if="streaming && content" class="streaming-foot">
-        <span class="dot" /> 生成中
-      </div>
-      <div v-if="error" class="error-line">{{ error }}</div>
     </div>
   </div>
 </template>
@@ -69,12 +74,45 @@ const showPlaceholder = computed(
 }
 
 .bubble {
-  max-width: min(760px, 86%);
+  max-width: 100%;
   border-radius: 14px;
   padding: 12px 14px;
   border: 1px solid var(--app-border);
   background: #fff;
   box-shadow: 0 1px 2px rgba(23, 32, 51, 0.03);
+}
+
+.message-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  max-width: min(760px, 86%);
+}
+
+.user .message-col {
+  align-items: flex-end;
+}
+
+.message-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  margin-top: 2px;
+  opacity: 0.72;
+  transition: opacity 0.12s ease;
+}
+
+.message-actions:hover,
+.message-actions:focus-within {
+  opacity: 1;
+}
+
+.message-actions :deep(.el-button) {
+  height: auto;
+  padding: 2px 4px;
+  font-size: 11.5px;
 }
 
 .user .bubble {
