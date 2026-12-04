@@ -961,3 +961,22 @@ def test_blank_pdf_falls_back_to_ocr(monkeypatch: pytest.MonkeyPatch) -> None:
     assert parsed.text == "OCR fallback text"
     assert parsed.metadata.get("ocr") is True
     assert parsed.sections[0].metadata["page"] == 1
+
+
+@pytest.mark.skipif(
+    shutil.which("tesseract") is None or shutil.which("pdftoppm") is None,
+    reason="real OCR requires tesseract and pdftoppm",
+)
+def test_scanned_pdf_uses_real_ocr(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pypdf import PdfReader
+
+    fixture = Path(__file__).parent / "fixtures" / "scanned_ocr.pdf"
+    data = fixture.read_bytes()
+    assert not (PdfReader(io.BytesIO(data)).pages[0].extract_text() or "").strip()
+    monkeypatch.setattr(get_settings(), "ocr_languages", "eng")
+
+    parsed = parse_document("scanned.pdf", data, "application/pdf")
+
+    assert parsed.metadata.get("ocr") is True
+    assert parsed.text.strip()
+    assert parsed.sections and parsed.sections[0].metadata.get("ocr") is True

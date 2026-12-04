@@ -21,6 +21,7 @@ from app.modules.execution.service import _TASKS
 from app.modules.runtime.checkpoint import close_checkpointer
 from app.modules.tool.builtin import (
     BASELINE_TOOL_NAMES,
+    CAPABILITIES_TOOL_NAME,
     SEARCH_TOOL_NAME,
     TOOL_NAMES,
     effective_tool_names,
@@ -43,6 +44,7 @@ from app.modules.tool.registry import NativeToolRegistry
 from app.modules.tool.service import ToolService
 
 API = "/api/v1"
+RUN_EXTERNAL_SMOKE = os.getenv("APP_RUN_EXTERNAL_SMOKE") == "1"
 
 
 def _ctx(user: UserContext | None = None, tool_name: str = "platform_current_time") -> ToolContext:
@@ -673,6 +675,7 @@ def test_baseline_names_exclude_time_and_preserve_order() -> None:
         "platform_calculator",
         "platform_run_code",
         SEARCH_TOOL_NAME,
+        CAPABILITIES_TOOL_NAME,
     ]
     assert effective_tool_names(["echo", PLAN_TOOL_NAME]) == [
         *BASELINE_TOOL_NAMES,
@@ -970,6 +973,9 @@ async def test_run_code_disabled_fails_closed(
         await run_code_tool({"code": "print(1)"}, _sandbox_ctx())
 
 
+@pytest.mark.skipif(
+    not RUN_EXTERNAL_SMOKE, reason="set APP_RUN_EXTERNAL_SMOKE=1 for real Docker smoke"
+)
 async def test_run_code_real_docker_smoke() -> None:
     if not get_settings().sandbox_enabled:
         pytest.skip("sandbox is disabled")
@@ -1267,6 +1273,9 @@ def _browser_available() -> bool:
 
 
 @pytest.mark.skipif(
+    not RUN_EXTERNAL_SMOKE, reason="set APP_RUN_EXTERNAL_SMOKE=1 for real browser/network smoke"
+)
+@pytest.mark.skipif(
     not _browser_available(), reason="Chromium and ChromeDriver are not installed"
 )
 async def test_browser_real_smoke_example_com() -> None:
@@ -1304,3 +1313,41 @@ async def test_browser_action_timeout_is_reported(
     assert output["action_errors"][0]["type"] == "wait"
     assert output["action_errors"][0]["error"]
     assert driver.quit_called is True
+
+
+@pytest.mark.skipif(
+    shutil.which("tesseract") is None or shutil.which("pdftoppm") is None,
+    reason="real OCR requires tesseract and pdftoppm",
+)
+async def test_read_artifact_ocrs_scanned_pdf_through_tool(
+    client: AsyncClient,
+    admin: dict[str, str],
+    db,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pathlib import Path
+
+    from app.modules.permission.service import PermissionService
+
+    monkeypatch.setattr(get_settings(), "ocr_languages", "eng")
+    data = (Path(__file__).parent / "fixtures" / "scanned_ocr.pdf").read_bytes()
+    upload = await client.post(
+        f"{API}/artifacts",
+        headers=admin,
+        files={"file": ("scanned.pdf", data, "application/pdf")},
+    )
+    assert upload.status_code == 201, upload.text
+    artifact = upload.json()
+
+    permissions = PermissionService(db)
+    user = await permissions.repo.get_user_by_username("admin")
+    assert user is not None
+    actor = await permissions.load_context(user.id)
+    output = await read_artifact_tool(
+        {"artifact_id": artifact["id"]}, _ctx(actor, tool_name="platform_read_artifact")
+    )
+
+    assert output["metadata"].get("ocr") is True
+    assert output["content"].strip()
+    assert output["sections"]
+    assert output["sections"][0]["metadata"].get("ocr") is True

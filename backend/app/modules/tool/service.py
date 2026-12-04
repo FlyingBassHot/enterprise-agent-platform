@@ -36,7 +36,11 @@ from app.core.policy import (
     decide_tool_call,
 )
 from app.modules.tool.adapters.http import execute_http_tool
-from app.modules.tool.builtin import BASELINE_TOOL_NAMES, SEARCH_TOOL_NAME
+from app.modules.tool.builtin import (
+    BASELINE_TOOL_NAMES,
+    CAPABILITIES_TOOL_NAME,
+    SEARCH_TOOL_NAME,
+)
 from app.modules.tool.exceptions import (
     ToolDefinitionError,
     ToolExecutionError,
@@ -671,6 +675,23 @@ class ToolService(ToolGateway):
     ) -> Any:
         if tool.name == SEARCH_TOOL_NAME:
             return await self._search_tools(arguments, user)
+        if tool.name == CAPABILITIES_TOOL_NAME:
+            from app.modules.capability.service import CapabilityService
+
+            workspace_path, workspace_writable = await self._workspace_context(
+                execution_id, agent_id, user
+            )
+            return await CapabilityService(self.db).query(
+                user=user,
+                execution_id=execution_id,
+                agent_id=agent_id,
+                workspace_path=workspace_path,
+                workspace_writable=workspace_writable,
+                category=arguments.get("category"),
+                query=arguments.get("query"),
+                include_unavailable=bool(arguments.get("include_unavailable", True)),
+                limit=int(arguments.get("limit", 20)),
+            )
         if tool.source_type == ToolSourceType.NATIVE.value:
             entry = native_registry.get(tool.name)
             if entry is None:

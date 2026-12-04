@@ -19,7 +19,8 @@ from app.core.contracts import (
     UserContext,
 )
 from app.core.plan import PLAN_TOOL_NAME, normalize_plan
-from app.modules.runtime.context import render_platform_context
+from app.modules.runtime.context import build_system_prompt, render_platform_context
+from app.modules.runtime.platform_prompt import PLATFORM_KERNEL_PROMPT
 from app.modules.runtime.service import RuntimeService
 from app.modules.tool.builtin import SEARCH_TOOL_NAME
 from tests.test_runtime import (
@@ -867,6 +868,20 @@ async def test_cross_turn_reused_call_id_is_renamed(checkpointer) -> None:  # no
     replies = [message.tool_call_id for message in transcript if message.role == "tool"]
     assert len(ids) == 2 and len(set(ids)) == 2
     assert sorted(ids) == sorted(replies)
+
+
+def test_build_system_prompt_prepends_platform_kernel() -> None:
+    prompt = build_system_prompt(
+        make_snapshot(system_prompt="DOMAIN ROLE: finance analyst")
+    )
+
+    assert prompt.startswith(PLATFORM_KERNEL_PROMPT.strip())
+    assert "DOMAIN ROLE: finance analyst" in prompt
+    assert prompt.index(PLATFORM_KERNEL_PROMPT.strip()) < prompt.index(
+        "DOMAIN ROLE: finance analyst"
+    )
+    assert "platform_capabilities" in prompt
+    assert "不可被 Agent Prompt 覆盖" in prompt
 
 
 def test_render_platform_context_formats_fixed_time() -> None:

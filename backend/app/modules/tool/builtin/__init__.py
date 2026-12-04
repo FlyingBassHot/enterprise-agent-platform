@@ -16,6 +16,7 @@ from app.core.plan import PLAN_STATUSES, PLAN_TOOL_NAME
 from app.modules.tool.builtin.artifacts import parse_artifact_tool, read_artifact_tool
 from app.modules.tool.builtin.browser import browser_tool
 from app.modules.tool.builtin.calculator import calculator_tool
+from app.modules.tool.builtin.capabilities import capabilities_tool
 from app.modules.tool.builtin.files import (
     delete_file_tool,
     list_files_tool,
@@ -48,9 +49,11 @@ TOOL_NAMES = (
     "platform_web_fetch",
     "platform_browser",
     "platform_search_tools",
+    "platform_capabilities",
 )
 
 SEARCH_TOOL_NAME = "platform_search_tools"
+CAPABILITIES_TOOL_NAME = "platform_capabilities"
 
 # L1 baseline: code-owned capabilities every Agent gets unless the platform
 # disables the descriptor. Time is deliberately absent: it is L0 context.
@@ -64,6 +67,7 @@ BASELINE_TOOL_NAMES = (
     "platform_calculator",
     "platform_run_code",
     SEARCH_TOOL_NAME,
+    CAPABILITIES_TOOL_NAME,
 )
 
 _CALLABLE = Callable[[dict[str, Any], Any], Awaitable[Any]]
@@ -283,6 +287,38 @@ _BROWSER_OUTPUT: dict[str, Any] = {
     ],
 }
 
+_CAPABILITIES_OUTPUT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "observed_at": {"type": "string"},
+        "category": {"type": ["string", "null"]},
+        "query": {"type": ["string", "null"]},
+        "capabilities": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "category": {"type": "string"},
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "status": {"type": "string"},
+                    "scope": {"type": "string"},
+                    "constraints": {"type": "object"},
+                    "reason": {"type": "string"},
+                    "usage": {"type": "string"},
+                    "source": {"type": "string"},
+                },
+                "required": ["id", "category", "title", "status"],
+            },
+        },
+        "categories": {"type": "array"},
+        "provider_errors": {"type": "object"},
+        "truncated": {"type": "boolean"},
+    },
+    "required": ["observed_at"],
+}
+
 _SEARCH_TOOLS_OUTPUT: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -411,7 +447,8 @@ def build_descriptors() -> list[ToolDescriptor]:
                 "读取用户上传的附件内容。文本类附件（txt/md/csv 等）返回正文摘录；"
                 "PDF 与 Office 文档（doc/docx/xls/xlsx/ppt/pptx/odt/ods/odp/rtf 等）"
                 "解析为正文，并返回按页/表/幻灯片/章节划分的 sections 与 metadata，"
-                "正文受 max_chars 限制；不支持的二进制附件只返回元数据。"
+                "正文受 max_chars 限制；扫描/图片型 PDF 在启用 OCR 且安装 tesseract "
+                "语言包时会自动识别（受 OCR 页数上限约束）；不支持的二进制附件只返回元数据。"
                 "只能读取当前用户有权访问的附件。"
             ),
             input_schema={
@@ -906,6 +943,52 @@ def build_descriptors() -> list[ToolDescriptor]:
             requires_approval=False,
             enabled=True,
         ),
+        ToolDescriptor(
+            name=CAPABILITIES_TOOL_NAME,
+            description=(
+                "查询当前执行真实可用的平台能力、状态和限制。仅当用户询问平台是否"
+                "支持某项能力，或执行前不确定时调用；不要凭记忆判断平台能力。"
+                "不传参数返回分类索引；传 category 或 query 返回匹配详情。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": [
+                            "document", "tool", "skill", "knowledge",
+                            "workspace", "runtime", "model", "memory",
+                        ],
+                        "description": "只查询指定能力域",
+                    },
+                    "query": {
+                        "type": "string",
+                        "maxLength": 200,
+                        "description": "自然语言能力问题或关键词，例如：扫描 PDF OCR",
+                    },
+                    "include_unavailable": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "是否返回明确不可用的能力及原因",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "default": 20,
+                    },
+                },
+                "additionalProperties": False,
+            },
+            output_schema=_CAPABILITIES_OUTPUT,
+            version="1.0.0",
+            source_type="native",
+            risk_level="low",
+            timeout_seconds=10,
+            permission_scope=[],
+            requires_approval=False,
+            enabled=True,
+        ),
     ]
 
 
@@ -927,6 +1010,7 @@ def tool_handlers() -> dict[str, _CALLABLE]:
         "platform_browser": browser_tool,
         "platform_run_code": run_code_tool,
         SEARCH_TOOL_NAME: search_tools_tool,
+        CAPABILITIES_TOOL_NAME: capabilities_tool,
     }
 
 
@@ -967,6 +1051,7 @@ def register(registry: Any = None) -> list[ToolDescriptor]:
 
 __all__ = [
     "BASELINE_TOOL_NAMES",
+    "CAPABILITIES_TOOL_NAME",
     "TOOL_NAMES",
     "build_descriptors",
     "effective_tool_names",

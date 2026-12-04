@@ -21,6 +21,7 @@ from app.core.contracts import (
     SkillContext,
     UserContext,
 )
+from app.modules.runtime.platform_prompt import PLATFORM_KERNEL_PROMPT
 
 PLAN_REMINDER_FLAG = "_plan_reminder"
 
@@ -192,7 +193,7 @@ def build_system_prompt(
     # Prompt templates are resolved and validated once at publish time. Applying
     # str.format again here would corrupt literal JSON/code braces and could
     # raise on dotted placeholders, so snapshots are used verbatim.
-    parts = [snapshot.system_prompt.strip()]
+    parts = [PLATFORM_KERNEL_PROMPT.strip(), snapshot.system_prompt.strip()]
     if snapshot.task_prompt:
         task = snapshot.task_prompt.strip()
         if task:
