@@ -66,7 +66,13 @@ def default_scan_root() -> Path:
 
 
 def split_front_matter(text: str, *, source: str = "") -> tuple[str | None, str]:
-    """Split ``---`` delimited YAML front matter from the markdown body."""
+    """Split ``---`` delimited YAML front matter from the markdown body.
+
+    Front matter is size-limited and alias-limited before YAML parsing to
+    reduce billion-laughs style expansion attacks.
+    """
+
+    from app.core.config import get_settings
 
     cleaned = text.lstrip("\ufeff")
     lines = cleaned.splitlines(keepends=True)
@@ -74,7 +80,17 @@ def split_front_matter(text: str, *, source: str = "") -> tuple[str | None, str]
         return None, cleaned
     for index in range(1, len(lines)):
         if lines[index].strip() in {"---", "..."}:
-            return "".join(lines[1:index]), "".join(lines[index + 1 :]).lstrip("\r\n")
+            front = "".join(lines[1:index])
+            limit = get_settings().skill_front_matter_max_kb * 1024
+            if len(front.encode("utf-8")) > limit:
+                raise SkillDefinitionError(
+                    f"YAML front matter in {source or SKILL_FILENAME} exceeds {limit // 1024} KB"
+                )
+            if front.count("*") > 50:
+                raise SkillDefinitionError(
+                    f"YAML front matter in {source or SKILL_FILENAME} has too many aliases"
+                )
+            return front, "".join(lines[index + 1 :]).lstrip("\r\n")
     raise SkillDefinitionError(
         f"Unterminated YAML front matter in {source or SKILL_FILENAME}"
     )

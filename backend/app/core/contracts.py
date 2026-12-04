@@ -190,6 +190,9 @@ class AgentSnapshot(BaseModel):
     tool_names: list[str] = Field(default_factory=list)
     tool_versions: dict[str, str] = Field(default_factory=dict)
     skill_names: list[str] = Field(default_factory=list)
+    # name -> immutable skill version id pinned at publish time. Legacy
+    # snapshots omit this map and fall back to the skill's active version.
+    skill_versions: dict[str, str] = Field(default_factory=dict)
     knowledge_base_ids: list[str] = Field(default_factory=list)
     retrieval_top_k: int = 5
     retrieval_enabled: bool = True
@@ -252,6 +255,8 @@ class ToolContext(BaseModel):
     tool_name: str
     execution_id: str | None = None
     agent_id: str | None = None
+    workspace_path: str | None = None
+    workspace_writable: bool = False
 
 
 class ArtifactInfo(BaseModel):
@@ -383,11 +388,25 @@ class SkillContext(BaseModel):
     instructions: str
     required_tools: list[str] = Field(default_factory=list)
     required_permissions: list[str] = Field(default_factory=list)
+    skill_id: str = ""
+    version_id: str = ""
+    description: str = ""
+    scope_id: str = "public"
+    # L1 metadata only; full content is loaded in L2.
+    tags: list[str] = Field(default_factory=list)
+    reference_files: list[str] = Field(default_factory=list)
+    estimated_tokens: int = 0
 
 
 class SkillGateway(Protocol):
     async def resolve_for_agent(
-        self, skill_names: Sequence[str], user: UserContext
+        self,
+        skill_names: Sequence[str],
+        user: UserContext,
+        *,
+        agent_id: str | None = None,
+        pinned: dict[str, str] | None = None,
+        query: str | None = None,
     ) -> list[SkillContext]: ...
 
 

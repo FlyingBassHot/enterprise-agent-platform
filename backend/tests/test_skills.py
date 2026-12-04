@@ -11,12 +11,18 @@ from sqlalchemy import delete, select
 
 from app.core.config import get_settings
 from app.core.contracts import UserContext
-from app.core.exceptions import PermissionDeniedError, ValidationError
+from app.core.exceptions import NotFoundError, PermissionDeniedError, ValidationError
 from app.infrastructure.database.session import init_db
 from app.main import app
 from app.modules.permission.models import Permission
 from app.modules.skill.exceptions import SkillDefinitionError
-from app.modules.skill.models import Skill, SkillDependency, SkillVersion
+from app.modules.skill.models import (
+    AgentSkillBinding,
+    Skill,
+    SkillDependency,
+    SkillInstallEvent,
+    SkillVersion,
+)
 from app.modules.skill.router import router as skill_router
 from app.modules.skill.service import SkillService
 from app.modules.tool.models import Tool
@@ -47,6 +53,8 @@ async def clean_skill_db(db):
 
 
 async def _purge(db) -> None:
+    await db.execute(delete(AgentSkillBinding))
+    await db.execute(delete(SkillInstallEvent))
     await db.execute(delete(SkillDependency))
     await db.execute(delete(SkillVersion))
     await db.execute(delete(Skill))
@@ -395,6 +403,106 @@ async def test_validate_bindings_checks_tools_and_permissions(db, tmp_path: Path
 
 
 # ---------------------------------------------------------------------------
+# Display name
+# ---------------------------------------------------------------------------
+
+
+async def test_display_name_falls_back_to_name(db, tmp_path: Path) -> None:
+    write_skill(
+        tmp_path,
+        "display_skill",
+        front={"name": "display_skill", "version": "1.0.0"},
+    )
+    service = SkillService(db, scan_root=tmp_path)
+    skill = (await service.sync(ADMIN))[0]
+    assert skill.display_name == "display_skill"
+    assert (await service.get_skill(skill.id)).display_name == "display_skill"
+
+    renamed = await service.set_display_name(skill.id, "  报表生成器  ", ADMIN)
+    assert renamed.display_name == "报表生成器"
+    assert renamed.name == "display_skill"
+    assert (await service.get_skill(skill.id)).display_name == "报表生成器"
+    assert (await service.list_skills(ADMIN))[0].display_name == "报表生成器"
+
+    reset = await service.set_display_name(skill.id, "   ", ADMIN)
+    assert reset.display_name == "display_skill"
+    # The internal name, versions and identity are untouched.
+    assert reset.name == "display_skill"
+    assert reset.current_version == 1
+
+
+async def test_display_name_length_limit_counts_characters(db, tmp_path: Path) -> None:
+    write_skill(
+        tmp_path,
+        "length_skill",
+        front={"name": "length_skill", "version": "1.0.0"},
+    )
+    service = SkillService(db, scan_root=tmp_path)
+    skill = (await service.sync(ADMIN))[0]
+
+    allowed = "名" * 120
+    assert (await service.set_display_name(skill.id, allowed, ADMIN)).display_name == allowed
+    with pytest.raises(ValidationError):
+        await service.set_display_name(skill.id, "名" * 121, ADMIN)
+    assert (await service.get_skill(skill.id)).display_name == allowed
+
+
+async def test_display_name_requires_scope_management(db, tmp_path: Path) -> None:
+    write_skill(
+        tmp_path,
+        "scoped_display_skill",
+        front={"name": "scoped_display_skill", "version": "1.0.0"},
+    )
+    service = SkillService(db, scan_root=tmp_path)
+    skill = (await service.sync(ADMIN))[0]
+
+    with pytest.raises(PermissionDeniedError):
+        await service.set_display_name(skill.id, "无权限", actor("skills:read"))
+    assert (await service.get_skill(skill.id)).display_name == "scoped_display_skill"
+
+    shared = Skill(name="shared_scope_skill", scope_id="extensions")
+    db.add(shared)
+    await db.commit()
+    with pytest.raises(PermissionDeniedError):
+        await service.set_display_name(shared.id, "共享", actor("skills:write"))
+
+    tenant_skill = Skill(name="tenant_scope_skill", scope_id="tenant:acme")
+    db.add(tenant_skill)
+    await db.commit()
+    tenant_actor = actor("skills:write")
+    tenant_actor.tenant_id = "acme"
+    renamed = await service.set_display_name(tenant_skill.id, "租户技能", tenant_actor)
+    assert renamed.display_name == "租户技能"
+
+    other_actor = actor("skills:write")
+    other_actor.tenant_id = "other"
+    with pytest.raises(NotFoundError):
+        await service.set_display_name(tenant_skill.id, "越权", other_actor)
+
+
+async def test_display_name_survives_install_update(db, tmp_path: Path) -> None:
+    write_skill(
+        tmp_path,
+        "updatable_display_skill",
+        front={"name": "updatable_display_skill", "version": "1.0.0"},
+    )
+    service = SkillService(db, scan_root=tmp_path)
+    skill = (await service.sync(ADMIN))[0]
+    await service.set_display_name(skill.id, "更新后保留", ADMIN)
+
+    write_skill(
+        tmp_path,
+        "updatable_display_skill",
+        front={"name": "updatable_display_skill", "version": "1.1.0"},
+        body="New checklist body.",
+    )
+    updated = (await service.sync(ADMIN))[0]
+    assert updated.current_version == 2
+    assert updated.name == "updatable_display_skill"
+    assert updated.display_name == "更新后保留"
+
+
+# ---------------------------------------------------------------------------
 # API
 # ---------------------------------------------------------------------------
 
@@ -444,6 +552,49 @@ async def test_skill_api_with_admin(client: AsyncClient, admin: dict[str, str]) 
     assert versions[0]["content"]
 
 
+async def test_skill_api_display_name(client: AsyncClient, admin: dict[str, str]) -> None:
+    response = await client.post(f"{SKILLS_API}/sync", headers=admin)
+    assert response.status_code == 200, response.text
+    audit = next(
+        skill for skill in response.json() if skill["name"] == "bank_transaction_audit"
+    )
+    assert audit["display_name"] == "bank_transaction_audit"
+
+    response = await client.put(
+        f"{SKILLS_API}/{audit['id']}/display-name",
+        headers=admin,
+        json={"display_name": "  银行流水审计  "},
+    )
+    assert response.status_code == 200, response.text
+    renamed = response.json()
+    assert renamed["display_name"] == "银行流水审计"
+    assert renamed["name"] == "bank_transaction_audit"
+
+    listed = (await client.get(SKILLS_API, headers=admin)).json()
+    assert next(s for s in listed if s["id"] == audit["id"])["display_name"] == "银行流水审计"
+    detail = (await client.get(f"{SKILLS_API}/{audit['id']}", headers=admin)).json()
+    assert detail["display_name"] == "银行流水审计"
+    assert "银行流水异常审计方法" in detail["instructions"]
+
+    response = await client.put(
+        f"{SKILLS_API}/{audit['id']}/display-name",
+        headers=admin,
+        json={"display_name": "名" * 121},
+    )
+    assert response.status_code == 422, response.text
+
+    response = await client.put(
+        f"{SKILLS_API}/{audit['id']}/display-name",
+        headers=admin,
+        json={"display_name": "  "},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["display_name"] == "bank_transaction_audit"
+    assert (await client.get(f"{SKILLS_API}/{audit['id']}", headers=admin)).json()[
+        "display_name"
+    ] == "bank_transaction_audit"
+
+
 async def test_skill_api_requires_write_permission(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
@@ -460,7 +611,17 @@ async def test_skill_api_requires_write_permission(
     assert response.status_code == 201, response.text
     headers = await _login(client, username, "developer-pass-123")
 
-    # Developers can read skills but cannot sync or toggle them.
+    # Developers can read skills but cannot sync, toggle, or rename them.
     assert (await client.get(SKILLS_API, headers=headers)).status_code == 200
     assert (await client.post(f"{SKILLS_API}/sync", headers=headers)).status_code == 403
+    assert (await client.post(f"{SKILLS_API}/sync", headers=admin)).status_code == 200
+    skills = (await client.get(SKILLS_API, headers=admin)).json()
+    skill_id = skills[0]["id"]
+    assert (
+        await client.put(
+            f"{SKILLS_API}/{skill_id}/display-name",
+            headers=headers,
+            json={"display_name": "改名"},
+        )
+    ).status_code == 403
     assert (await client.get(SKILLS_API, headers={})).status_code == 401

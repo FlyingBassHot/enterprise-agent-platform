@@ -44,6 +44,24 @@ class FileRootCreate(BaseModel):
     description: str = ""
 
 
+class FileRootFromPathCreate(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+    name: str = Field(default="", max_length=120)
+
+
+class DirectoryEntryOut(BaseModel):
+    name: str
+    path: str
+
+
+class DirectoryListingOut(BaseModel):
+    path: str
+    name: str
+    parent: str | None = None
+    roots: list[str] = Field(default_factory=list)
+    entries: list[DirectoryEntryOut] = Field(default_factory=list)
+
+
 class FileRootOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -73,9 +91,12 @@ class FileRootGrantOut(BaseModel):
 
 
 __all__ = [
+    "DirectoryEntryOut",
+    "DirectoryListingOut",
     "FileRootAccessOut",
     "FileRootCreate",
     "FileRootEntryOut",
+    "FileRootFromPathCreate",
     "FileRootGrantCreate",
     "FileRootGrantOut",
     "FileRootOut",

@@ -40,11 +40,13 @@
 | 沉浸式工作区 | `frontend/src/views/chat/WorkspaceView.vue` | 全屏三栏、无全局导航、根目录/会话/文件预览编排 |
 | 工作区侧栏 | `frontend/src/components/WorkspaceRootSidebar.vue` | 根目录分组、会话列表、文件树与面包屑 |
 | 文件预览 | `frontend/src/components/WorkspaceFilePreview.vue` | 文本/图片/PDF/二进制预览与下载 |
+| 目录选择器 | `frontend/src/components/DirectoryPicker.vue` | 浏览服务端允许的本地目录并注册为工作区 |
+| 文件工具 | `backend/app/modules/tool/builtin/files.py` | 工作区限定的列目录/读/写/替换/删除 |
 | 配置中心 | `frontend/src/views/settings/FileRootsView.vue` | 新建根目录、授权/撤销、权限级别 |
 | 前端 API | `frontend/src/api/platform.ts`、`frontend/src/types/api.ts` | workspace/file-root 类型与调用 |
 | 路由 | `frontend/src/router/index.ts` | 工作区路由移出 MainLayout，`immersive` |
 | Agent 列表 | `frontend/src/views/agent/AgentListView.vue` | “进入工作区”快捷入口 |
-| 测试 | `backend/tests/test_workspace.py` | 18 个隔离/越权/路径/根目录绑定用例 |
+| 测试 | `backend/tests/test_workspace.py` | 22 个隔离/越权/路径/根目录/本地目录/文件工具用例 |
 
 ## 3. 数据模型与迁移
 
@@ -108,17 +110,29 @@ POST   /api/v1/file-roots
 GET    /api/v1/file-roots/{root_id}/permissions
 POST   /api/v1/file-roots/{root_id}/permissions
 DELETE /api/v1/file-roots/{root_id}/permissions/{agent_id}
+
+GET    /api/v1/file-system/directories?path=     服务端本地目录浏览（仅 APP_WORKSPACE_ROOTS 内）
+POST   /api/v1/file-roots/register               把本地目录注册为工作区
 ```
 
 发送消息复用既有 `POST /api/v1/executions`；请求可带 `root_id`，服务端校验 Agent 对该根目录的授权，并把新会话绑定到该工作区。`conversation_id` 与 `root_id` 不一致时返回 409。
+
+本地目录模式：
+
+- Docker 默认把宿主 `$HOME` 挂到容器 `/host-home`，并设置 `APP_WORKSPACE_ROOTS=/host-home`；任何人 clone 后直接 `docker compose up` 即可浏览自己的主目录并选择项目。
+  - 该挂载默认是**读写**，范围是整个 `$HOME`。生产/多用户部署应改为专用目录（例如 `APP_WORKSPACE_ROOTS=/workspaces` 并把 `$HOME` 替换成该目录），或使用原生模式按需设置更窄的根。
+- 原生开发 `make dev` 设置 `APP_WORKSPACE_ROOTS=$HOME`；也可手动指定多个根，例如 `APP_WORKSPACE_ROOTS=/home/me/work,/mnt/data`。
+- 工作区根目录的 `storage_path` 可以是平台托管相对路径，也可以是绝对本机路径；绝对路径必须位于 `APP_WORKSPACE_ROOTS` 内，否则拒绝。
+- Agent 通过 `platform_list_files` / `platform_read_file` / `platform_write_file` / `platform_replace_in_file` / `platform_delete_file` 管理当前工作区；工具只在当前会话绑定了 `root_id` 时可用，写/删除工具还要求 Agent 为读写授权且用户有写权限。写/删除工具属于高风险，默认触发人工审批；删除支持单个文件或递归删除当前工作区内的子目录，拒绝根目录、挂载点、符号链接目标和越界路径。其他工作区或非工作区路径统一拒绝并提示。
+- 容器以 root 运行时，新建文件会自动 chown 到挂载根目录的宿主 owner，避免出现 root 所有、宿主用户无法继续编辑的文件。
 
 ## 6. 前端行为
 
 - `/workspaces` 仍是 Agent 选择页；进入 `/workspaces/:agentId` 后路由位于 MainLayout 之外，**不渲染全局导航栏**，只保留顶部“退出工作区”按钮。
 - 沉浸式三栏：
-  - 左栏“工作区”：按已授权文件根目录分组，每个根目录下展示该工作区的会话；另有“未归档”组容纳没有根目录的历史会话；根目录被撤销后其会话归入“其他会话”，文件不可浏览。
+  - 左栏“工作区”：直接列出“默认工作区”以及进入过/已有会话的工作区，可同时看到多个；点击任意一行切换当前工作区。顶部**文件夹图标**和列表底部“打开本地目录”用于浏览/新增工作区。下方只展示当前工作区的会话；根目录被撤销后其会话归入“其他会话”。
   - 中栏：当前工作区会话的对话与输入框；新会话会绑定当前根目录。
-  - 右栏：默认展示此 Agent 最近 8 个会话；点击左侧文件后，右栏切换为文件内容预览（文本/图片/PDF），关闭预览恢复会话列表。
+  - 右栏“目录”标签上下分栏：上方目录树（含文件夹与文件，可逐级展开），下方显示上方点击文件的内容并支持下载；未选文件时显示提示。“最近会话”标签可切回最近 8 个会话。
 - 深链接 `/workspaces/:agentId/chat/:sessionId` 会服务端校验归属；不属于该 Agent 时提示并回到基础工作区。
 - 每个用户+Agent 在 `localStorage` 记录上次会话；进入基础工作区时恢复（仅 UI 选择，不注入提示词）。
 - 文件根只读时只允许浏览/预览；读写根目录才显示写操作（当前侧栏仅浏览与预览）。
@@ -128,7 +142,7 @@ DELETE /api/v1/file-roots/{root_id}/permissions/{agent_id}
 命令与结果：
 
 ```text
-cd backend && uv run pytest -q          # 258 passed
+cd backend && uv run pytest -q          # 262 passed
 cd backend && uv run ruff check app tests  # All checks passed
 cd frontend && npm run build            # vue-tsc + vite build passed
 ```
@@ -148,6 +162,9 @@ cd frontend && npm run build            # vue-tsc + vite build passed
 - 旧 `POST /conversations` 拒绝不存在或已停用的 Agent；
 - 文件根目录管理按 owner 隔离，非 owner 不能授权/撤销；
 - 会话与执行绑定根目录工作区：新会话落到指定 root，跨工作区继续会话返回 409，未授权 root 返回 404；
+- 本地目录浏览只能停留在 `APP_WORKSPACE_ROOTS` 内，目录注册幂等；
+- 文件工具只能访问当前工作区，拒绝 `../`、绝对路径、符号链接写入/删除和只读工作区写入/删除；
+- 工具服务按会话 `root_id` 解析工作区路径，撤销 Agent 授权后立即失效。
 - Run 绑定发布版本：v1 执行保持 v1，v2 发布后新执行绑定 v2。
 
 验收矩阵：

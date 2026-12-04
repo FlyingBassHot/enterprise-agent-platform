@@ -27,6 +27,28 @@ def execute(command: str, filename: Path, data_dir: Path, reviewer: str) -> list
             university_data.upsert_verified_record(item["source"], item["program"], item["record"])
             for item in payload
         ]
+    if command in {
+        "import-programs",
+        "import-schools",
+        "import-campuses",
+        "import-enrollment-plans",
+        "import-admission-stats",
+    }:
+        import university_data
+
+        if not isinstance(payload, dict):
+            raise ValueError("Batch import must be an object with source and items")
+        source = payload.get("source")
+        os.environ["POSTGRAD_ALLOW_VERIFIED_WRITE"] = "1"
+        if command == "import-programs":
+            return university_data.upsert_programs(payload.get("programs"), source)
+        if command == "import-schools":
+            return university_data.upsert_schools(payload.get("schools"), source)
+        if command == "import-campuses":
+            return university_data.upsert_campuses(payload.get("campuses"), source)
+        if command == "import-enrollment-plans":
+            return university_data.upsert_enrollment_plans(payload.get("plans"), source)
+        return university_data.upsert_admission_stats(payload.get("stats"), source)
     import exam_knowledge
 
     store = exam_knowledge.KnowledgeStore(data_dir / "exam_knowledge.sqlite3")
@@ -41,7 +63,17 @@ def execute(command: str, filename: Path, data_dir: Path, reviewer: str) -> list
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", choices=["import-admissions", "review-knowledge", "import-question"]
+        "command",
+        choices=[
+            "import-admissions",
+            "import-programs",
+            "import-schools",
+            "import-campuses",
+            "import-enrollment-plans",
+            "import-admission-stats",
+            "review-knowledge",
+            "import-question",
+        ],
     )
     parser.add_argument("filename", type=Path)
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
@@ -53,6 +85,7 @@ if __name__ == "__main__":
     if any(
         r.get("ok") is False
         or r.get("status") in {"rejected", "storage_error", "disabled", "invalid_request"}
+        or r.get("rejected", 0) > 0
         for r in results
     ):
         sys.exit(1)

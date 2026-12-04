@@ -1,6 +1,8 @@
-# 考研双智能体扩展
+# 考研扩展：资料教练与院校推荐（Phase 1）
 
-独立新增 `postgrad-university-advisor`（院校推荐）与 `postgrad-exam-coach`（资料与练习），包含 14 个本地 Skill、6 个 stdio MCP、显式注册/卸载 CLI 和隔离验收测试。**没有修改平台核心、公共 Schema、路由、默认 Agent、基础依赖或原 compose 文件。**
+本扩展包含两个隔离实例：`postgrad-exam-coach`（资料与练习，9 个本地 Skill、4 个 stdio MCP）和 `postgrad-university-advisor`（院校推荐，当前 Phase 1 仅含 `user-profile` 画像 Skill）。注册/卸载 CLI 与隔离验收测试仍在同一扩展内。**没有修改平台核心、公共 Schema、路由、默认 Agent、基础依赖或原 compose 文件。**
+
+> 2026-11-23：旧院校推荐实例及其专属 `postgrad-university-data`、`postgrad-admission-ml` 已删除，不恢复。现按新方案重建 `postgrad-university-advisor` Phase 1：只绑定 `user-profile`，不联网、不写工作区、不输出院校推荐或录取概率。后续 Skill 逐项实现。
 
 业务数据库、文档、导出和限流记录位于本扩展 `data/`（可配置），不混入主库业务表。主库只使用现有 Agent/Prompt/Skill/MCP/Tool 注册实体。
 
@@ -8,15 +10,14 @@
 
 | 模块 | 已实现 | 条件或限制 |
 | --- | --- | --- |
-| 院校推荐 | 六个研究/抽取/核验/地理/风险/排序 Skill；五类分数线独立存储与证据查询 | 空库不生成院校数据；真实数据须管理员核验导入；未导入至少五所同专业真实院校，不能宣称 P1 数据验收完成 |
-| 研究 MCP | Brave 搜索、公开 HTTPS 文本抓取、高德校区地址编码 | Key/主机白名单为可选配置；缺少时返回 unavailable；搜索摘要不当作已验证来源 |
-| ML MCP | 六个稳定接口，严格无模型回退 | 未训练/加载任何模型，不返回录取概率；P4 训练、校准和在线推理未实现 |
-| 资料练习 | 大纲与知识点提案/审核、关系/先修查询、按课程隔离检索、题目与作答记录 | MVP 是结构化过滤 + 词项匹配，不是向量或完整 BM25；知识图谱审核由管理员执行 |
-| 文档 MCP | 限范围 PDF/DOCX/文本解析，带页码或段落定位；DOCX 导出 | 管理员先导入 `data/documents`；没有聊天二进制附件自动导入、OCR、PDF 导出或网页二进制下载 |
-| 通知 MCP | 邮件/企微接口、白名单、授权记录、幂等、限流、状态查询与 dry-run | 默认不外发；没有定时调度；当前不发送附件，只发送正文，导出文件由管理员另行交付 |
-| 外部浏览器 | 未安装 | 可另行审核并注册 Playwright MCP，当前实例不声称拥有浏览器能力 |
-
-所有测试数据都在临时目录，**不作为真实招生数据或真题导入业务库**。模型为 Mock 时，只能验证链路，不能代替业务 LLM 生成推荐/练习。
+| 择校画像 | `postgrad-university-advisor` + `user-profile`：本科背景、目标专业、成绩口径、地区、预算与风险偏好结构化 | Phase 1；不联网、不查院校、不写工作区、不输出录取概率 |
+| 大纲与资料 | 大纲识别、章节/知识点抽取、真题来源核验、资料检索 | 空库不生成数据；真实大纲/真题须管理员核验导入 |
+| 知识图谱 | 节点/关系提案、先修查询、管理员审核 | LLM 只提案，审核由管理员执行 |
+| 练习 | 分层原创题、答案复核、按课程隔离检索 | 真题/改编题只能管理员离线导入；原创题须二次审核 |
+| 通知 | 邮件/企微接口、白名单、授权、幂等、限流、dry-run | 默认不外发；没有定时调度；不发附件 |
+| 文档 | 限范围 PDF/DOCX/文本解析，DOCX 导出 | 管理员先导入 `data/documents`；无 OCR、PDF 导出 |
+| 研究 | Brave 搜索、公开 HTTPS 文本抓取、高德校区编码 | Key/主机白名单可选；缺少时返回 unavailable |
+| 外部浏览器 | 未安装 | 可另行审核并注册 Playwright MCP |
 
 ## 运行前检查
 
@@ -41,19 +42,14 @@ cd backend
 
 重复安装不新建相同 Agent/Prompt/Skill 版本。遇到同名其他资源或已被管理员禁用的服务器会拒绝覆盖。安装中的网络/进程错误可能留下部分注册，修复后重复执行即可；服务层自行提交，因此不承诺跨实体原子安装。
 
-## Docker 接入（涉及现有服务变更，执行前确认）
-
-2026-11-18 升级前实测：旧后端为 `APP_ENV=prod`，镜像中没有 `mcp`、`app.modules.skill` 或 `app.modules.tool.mcp_service`，不能直接接入。用户确认后已完成升级及两个实例发布，当前状态见 [部署记录](docs/deployment-report.md)。
-
-兼容方式是先备份主库与现有镜像，再使用**仓库既有** Dockerfile/迁移升级平台版本，并额外挂载本扩展。此操作会重启后端且执行已有迁移，是单独的部署动作，不是本扩展改内核。未获确认前不运行，不跳过或修改迁移。
+## Docker 接入
 
 ```bash
-# 从项目根目录，完成备份与升级确认后执行。
 docker compose -f docker-compose.yml -f extensions/postgraduate/compose.override.yml up -d --build backend
 docker compose exec -T backend /app/.venv/bin/python /app/extensions/postgraduate/manage.py install --actor admin --data-dir /postgraduate-data
 ```
 
-override 仅挂载扩展代码（只读）和独立 `postgraduate-data` 卷；不改原 compose。以后启动需继续带上两个 `-f`。旧镜像无法接入时应停在兼容性报告，不通过复制/覆盖核心模块绕过。
+override 仅挂载扩展代码（只读）和独立 `postgraduate-data` 卷；不改原 compose。以后启动需继续带上两个 `-f`。
 
 ## 可选外部配置
 
@@ -69,15 +65,14 @@ cd backend
 ## 数据与管理员操作
 
 - 将有权处理的文件放进业务目录 `documents/` 后，Agent 调用 `parse_document(filename=...)`；不能读取任意平台附件路径。
-- 招生写入、图谱审核和真题导入只通过管理员离线 CLI：
+- 知识图谱审核和真题导入只通过管理员离线 CLI：
 
 ```bash
-backend/.venv/bin/python extensions/postgraduate/admin.py import-admissions /path/to/verified-records.json
 backend/.venv/bin/python extensions/postgraduate/admin.py review-knowledge /path/to/decisions.json --reviewer operator
 backend/.venv/bin/python extensions/postgraduate/admin.py import-question /path/to/verified-question.json
 ```
 
-招生文件为 `[{"source": {...}, "program": {...}, "record": {...}}]`，字段详见 MCP 的 `upsert_verified_record` docstring。审核文件为 `[{"proposal_id": "...", "decision": "approve", "note": "..."}]`。导入题目文件采用 `save_verified_question` 工具参数格式；真题/改编题需管理员独立核验来源与版权。CLI 按记录返回结果，招生批次可部分成功，退出码 1 表示至少一条失败。
+审核文件为 `[{"proposal_id": "...", "decision": "approve", "note": "..."}]`。导入题目文件采用 `save_verified_question` 工具参数格式；真题/改编题需管理员独立核验来源与版权。CLI 按记录返回结果，退出码 1 表示至少一条失败。
 
 管理员命令可用 `--data-dir` 指向 Docker 独立卷挂载位置。此 CLI 不把写入或审核工具暴露给普通 Agent。来源证据格式验证不等于联网鉴定真伪；运营方需承担核验步骤。
 
@@ -88,7 +83,7 @@ backend/.venv/bin/python -m pytest -c extensions/postgraduate/pytest.ini extensi
 backend/.venv/bin/python -m ruff check --config backend/pyproject.toml extensions/postgraduate
 ```
 
-真实 stdio 测试需要允许创建子进程与管道；限制该能力的沙箱需在授权后运行。测试使用临时主库与业务库，不使用现有服务数据库。结果见 [test-report.md](docs/test-report.md)。
+真实 stdio 测试需要允许创建子进程与管道；限制该能力的沙箱需在授权后运行。测试使用临时主库与业务库，不使用现有服务数据库。
 
 ```bash
 cd backend

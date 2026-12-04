@@ -65,6 +65,16 @@ GRANT_ACTIONS = {"execute", "*", "tools:execute"}
 
 logger = get_logger(__name__)
 
+_WORKSPACE_TOOL_NAMES = frozenset(
+    {
+        "platform_list_files",
+        "platform_read_file",
+        "platform_write_file",
+        "platform_replace_in_file",
+        "platform_delete_file",
+    }
+)
+
 
 def _canonical(snapshot: Mapping[str, Any] | None) -> str:
     return json.dumps(snapshot or {}, sort_keys=True, separators=(",", ":"), default=str)
@@ -553,6 +563,51 @@ class ToolService(ToolGateway):
             tool_call_id=tool_call_id,
         )
 
+    async def _workspace_context(
+        self, execution_id: str | None, agent_id: str | None, user: UserContext
+    ) -> tuple[str | None, bool]:
+        if not execution_id:
+            return None, False
+        from app.modules.execution.models import AgentExecution, Conversation
+        from app.modules.permission.service import PermissionService
+        from app.modules.workspace.service import WorkspaceService
+
+        execution = await self.db.get(AgentExecution, execution_id)
+        if execution is None or not execution.conversation_id:
+            return None, False
+        conversation = await self.db.get(Conversation, execution.conversation_id)
+        if conversation is None or not conversation.root_id:
+            return None, False
+        service = WorkspaceService(self.db)
+        root = await service.repo.get_root(conversation.root_id)
+        if root is None:
+            return None, False
+        effective_agent_id = agent_id or execution.agent_id
+        grant = await service.repo.get_agent_root(effective_agent_id, root.id)
+        if grant is None:
+            return None, False
+        permissions = PermissionService(self.db)
+        readable = await permissions.can_access_resource(
+            user,
+            resource_type="file_root",
+            resource_id=root.id,
+            action="read",
+            owner_id=root.owner_id,
+        )
+        if not readable:
+            return None, False
+        writable = grant.permission == "write" and await permissions.can_access_resource(
+            user,
+            resource_type="file_root",
+            resource_id=root.id,
+            action="write",
+            owner_id=root.owner_id,
+        )
+        try:
+            return str(service.root_path(root)), writable
+        except AppError:
+            return None, False
+
     async def _search_tools(
         self,
         arguments: dict[str, Any],
@@ -622,11 +677,19 @@ class ToolService(ToolGateway):
                 raise ToolExecutionError(
                     f"Native handler for tool {tool.name} is not registered in this process"
                 )
+            workspace_path: str | None = None
+            workspace_writable = False
+            if tool.name in _WORKSPACE_TOOL_NAMES:
+                workspace_path, workspace_writable = await self._workspace_context(
+                    execution_id, agent_id, user
+                )
             context = ToolContext(
                 user=user,
                 tool_name=tool.name,
                 execution_id=execution_id,
                 agent_id=agent_id,
+                workspace_path=workspace_path,
+                workspace_writable=workspace_writable,
             )
             return await entry.handler(dict(arguments), context)
         if tool.source_type == ToolSourceType.HTTP.value:

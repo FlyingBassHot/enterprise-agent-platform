@@ -1,7 +1,8 @@
 {
   "name": "postgrad-university-advisor",
-  "description": "考研院校推荐：核验招生来源、区分历史分数线口径、按专业年份与校区匹配；无合格模型不输出录取概率。",
-  "servers": ["postgrad-university-data", "postgrad-admission-ml", "postgrad-research", "postgrad-documents"],
-  "exclude_tools": ["mcp__postgrad-documents__export_docx"],
-  "skills": ["university-research", "admission-extraction", "source-verification", "geo-analysis", "admission-risk-analysis", "school-recommendation"]
+  "description": "考研院校推荐：当前阶段收集并标准化考生画像（本科背景、目标专业、成绩、地区与偏好）；不联网、不做院校推荐，后续接入公开检索、证据核验与 MCDA。",
+  "servers": [],
+  "builtin_tools": [],
+  "exclude_tools": [],
+  "skills": ["user-profile"]
 }

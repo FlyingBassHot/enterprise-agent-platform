@@ -9,9 +9,11 @@ from app.core.contracts import UserContext
 from app.infrastructure.database.session import get_db
 from app.modules.execution.schemas import ConversationOut, ExecutionOut, MessageOut, TaskOut
 from app.modules.workspace.schemas import (
+    DirectoryListingOut,
     FileRootAccessOut,
     FileRootCreate,
     FileRootEntryOut,
+    FileRootFromPathCreate,
     FileRootGrantCreate,
     FileRootGrantOut,
     FileRootOut,
@@ -185,6 +187,28 @@ async def delete_workspace_file(
 
 
 # --------------------------------------------------------------- admin: roots
+
+
+@file_roots_router.get(
+    "/file-system/directories", response_model=DirectoryListingOut
+)
+async def browse_local_directories(
+    path: str | None = Query(default=None),
+    user: UserContext = Depends(require_permission("agents:write")),
+    service: WorkspaceService = Depends(get_workspace_service),
+):
+    return await service.browse_directories(user, path)
+
+
+@file_roots_router.post(
+    "/file-roots/register", response_model=FileRootOut, status_code=201
+)
+async def register_local_file_root(
+    payload: FileRootFromPathCreate,
+    user: UserContext = Depends(require_permission("agents:write")),
+    service: WorkspaceService = Depends(get_workspace_service),
+):
+    return await service.create_root_from_path(user, payload)
 
 
 @file_roots_router.post("/file-roots", response_model=FileRootOut, status_code=201)

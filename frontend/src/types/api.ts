@@ -185,6 +185,19 @@ export interface FileRootInfo {
   updated_at: string
 }
 
+export interface DirectoryEntry {
+  name: string
+  path: string
+}
+
+export interface DirectoryListing {
+  path: string
+  name: string
+  parent: string | null
+  roots: string[]
+  entries: DirectoryEntry[]
+}
+
 export interface FileRootAccess {
   id: string
   name: string
@@ -489,20 +502,109 @@ export interface RetrievalResult {
 export interface SkillInfo {
   id: string
   name: string
+  display_name: string
   description: string
   version: string
   current_version: number
   enabled: boolean
+  source: string
+  scope_id: string
+  content_hash: string
   source_path: string | null
+  source_ref: string
+  package_path: string
+  status: string
+  version_id: string
   required_tools: string[]
   required_permissions: string[]
   inputs: string[]
   outputs: string[]
   metadata: Record<string, unknown>
   instructions?: string
+  files?: string[]
+  references?: string[]
   dependencies?: Array<{ id: string; kind: string; ref: string }>
   created_at: string
   updated_at: string
+}
+
+export interface SkillIndexInfo {
+  id: string
+  name: string
+  description: string
+  version: string
+  current_version: number
+  enabled: boolean
+  source: string
+  scope_id: string
+  tags: string[]
+  estimated_tokens: number
+  score: number
+}
+
+export interface SkillPreviewInfo {
+  name: string
+  declared_version: string
+  description: string
+  content_hash: string
+  files: number
+  origin: string
+  conflict: string
+  metadata: Record<string, unknown>
+}
+
+export interface SkillCandidateInfo {
+  id: string
+  name: string
+  description: string
+  declared_version: string
+  relative_path: string
+  content_hash: string
+  files: string[]
+  scripts: string[]
+  dependencies: Record<string, unknown>
+  risks: Array<{ code: string; level: string; message: string }>
+  risk_level: string
+  conflict: Record<string, unknown> | null
+}
+
+export interface SkillImportJobInfo {
+  id: string
+  status: string
+  source_type: string
+  source: Record<string, unknown>
+  repository: string
+  ref: string | null
+  commit_sha: string
+  subpath: string
+  candidates: SkillCandidateInfo[]
+  result: Record<string, unknown>
+  error: string
+  created_at: string
+  updated_at: string
+}
+
+export interface SkillSourceInfo {
+  source_type: string
+  repository: string
+  ref: string | null
+  subpath: string | null
+  selected_skills: string[]
+  origin: string
+  command: string | null
+}
+
+export interface SkillBindingInfo {
+  id: string
+  agent_id: string
+  skill_id: string
+  skill_name: string
+  version_id: string | null
+  version: number | null
+  declared_version: string
+  enabled: boolean
+  bound_by: string | null
+  created_at: string
 }
 
 export interface SkillVersionInfo {
@@ -511,6 +613,11 @@ export interface SkillVersionInfo {
   version: number
   content: string
   snapshot: Record<string, unknown>
+  content_hash: string
+  package_path: string
+  source_ref: string
+  status: string
+  created_by: string | null
   created_at: string
 }
 

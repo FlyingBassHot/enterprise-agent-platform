@@ -1,5 +1,7 @@
 # 生产升级与注册记录（2026-11-18）
 
+> 2026-11-23：旧 `postgrad-university-advisor` 及其专属 Skill/MCP 曾删除；晚间已按新方案重建 Phase 1（仅 `user-profile`，不联网、不写工作区）。旧 `university-data`/`admission-ml` 未恢复。本文其余内容为 2026-11-18 历史部署记录。
+
 用户确认“升级”后执行。后端现已升级，两个 Agent 已实际注册和发布；前端保持原镜像，访问入口仍是 http://localhost:8081/agents。
 
 ## 部署状态

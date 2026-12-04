@@ -1,5 +1,7 @@
 # 操作手册
 
+> 2026-11-23（晚间）：旧 `postgrad-university-advisor` 及其专属 Skill/MCP 已删除后，按新方案重建 Phase 1，仅绑定 `user-profile`；旧 `university-data`/`admission-ml` 不恢复。当前实例：`postgrad-exam-coach` 与 `postgrad-university-advisor`。
+
 ## 安装前
 
 1. 阅读 integration-audit，确认后端确有 Skill/MCP 扩展接口，使用与后端相同的工作目录和数据库配置。

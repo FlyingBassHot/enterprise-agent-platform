@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
@@ -28,9 +29,12 @@ from app.modules.permission.service import PermissionService
 from app.modules.workspace.models import AgentFileRoot, FileRoot
 from app.modules.workspace.repository import WorkspaceRepository
 from app.modules.workspace.schemas import (
+    DirectoryEntryOut,
+    DirectoryListingOut,
     FileRootAccessOut,
     FileRootCreate,
     FileRootEntryOut,
+    FileRootFromPathCreate,
     FileRootGrantCreate,
     FileRootGrantOut,
     FileRootOut,
@@ -274,14 +278,57 @@ class WorkspaceService:
     def _storage_base(self) -> Path:
         return Path(get_settings().storage_dir).resolve()
 
+    def _workspace_roots(self) -> list[Path]:
+        roots: list[Path] = []
+        for raw in get_settings().workspace_roots:
+            try:
+                roots.append(Path(raw).expanduser().resolve())
+            except OSError:
+                continue
+        return roots
+
     def _root_path(self, root: FileRoot) -> Path:
+        raw = Path(root.storage_path).expanduser()
+        if raw.is_absolute():
+            path = raw.resolve()
+            allowed = self._workspace_roots()
+            if not any(path == base or base in path.parents for base in allowed):
+                raise ValidationError("File root is outside configured workspace roots")
+            return path
         base = self._storage_base()
         try:
-            path = (base / root.storage_path).resolve()
+            path = (base / raw).resolve()
             path.relative_to(base)
         except ValueError as exc:
             raise ValidationError("Invalid file root storage path") from exc
         return path
+
+    def root_path(self, root: FileRoot) -> Path:
+        """Public containment-checked path used by file tools."""
+
+        return self._root_path(root)
+
+    @staticmethod
+    def adopt_ownership(target: Path, root: Path) -> None:
+        """When running as root in Docker, hand new files to the mount owner."""
+
+        if os.geteuid() != 0 or target == root:
+            return
+        try:
+            stat = root.stat()
+        except OSError:
+            return
+        if stat.st_uid == 0:
+            return
+        current = target
+        while current != root:
+            try:
+                os.chown(current, stat.st_uid, stat.st_gid)
+            except OSError:
+                pass
+            if root not in current.parents:
+                break
+            current = current.parent
 
     @staticmethod
     def _relative_path(raw: str | None) -> PurePosixPath:
@@ -415,6 +462,7 @@ class WorkspaceService:
 
         target.parent.mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(target.write_bytes, data)
+        await asyncio.to_thread(self.adopt_ownership, target, root_path)
         stat = target.stat()
         return FileRootEntryOut(
             name=target.name,
@@ -490,6 +538,89 @@ class WorkspaceService:
         if not actor.is_superuser:
             roots = [root for root in roots if root.owner_id == actor.user_id]
         return [FileRootOut.model_validate(root) for root in roots]
+
+    def _resolve_local_path(self, raw: str) -> tuple[Path, Path]:
+        bases = self._workspace_roots()
+        if not bases:
+            raise ValidationError("No local workspace roots configured")
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            raise ValidationError("Directory path must be absolute")
+        path = candidate.resolve()
+        for base in bases:
+            if path == base or base in path.parents:
+                return path, base
+        raise NotFoundError("Directory not found")
+
+    async def browse_directories(
+        self, actor: UserContext, path: str | None = None
+    ) -> DirectoryListingOut:
+        await self.permissions.require_permission(actor, "agents:write")
+        bases = self._workspace_roots()
+        if not bases:
+            raise ValidationError("No local workspace roots configured")
+        target, base = self._resolve_local_path(path or str(bases[0]))
+        if not target.is_dir():
+            raise NotFoundError("Directory not found")
+
+        entries: list[DirectoryEntryOut] = []
+        for child in sorted(target.iterdir(), key=lambda item: item.name):
+            if child.name.startswith("."):
+                continue
+            try:
+                resolved = child.resolve()
+                if not resolved.is_dir():
+                    continue
+                resolved.relative_to(base)
+            except (OSError, ValueError):
+                continue
+            entries.append(DirectoryEntryOut(name=child.name, path=str(resolved)))
+
+        parent = None if target == base else str(target.parent)
+        return DirectoryListingOut(
+            path=str(target),
+            name=target.name or str(target),
+            parent=parent,
+            roots=[str(item) for item in bases],
+            entries=entries,
+        )
+
+    async def create_root_from_path(
+        self, actor: UserContext, payload: FileRootFromPathCreate
+    ) -> FileRootOut:
+        await self.permissions.require_permission(actor, "agents:write")
+        path, _ = self._resolve_local_path(payload.path)
+        if not path.is_dir():
+            raise NotFoundError("Directory not found")
+
+        existing = await self.repo.get_root_by_storage_path(str(path))
+        if existing is not None:
+            self._require_root_manager(actor, existing)
+            return FileRootOut.model_validate(existing)
+
+        base_name = (payload.name or path.name or "workspace").strip() or "workspace"
+        name = base_name
+        suffix = 2
+        while await self.repo.get_root_by_name(name):
+            name = f"{base_name}-{suffix}"
+            suffix += 1
+        root = FileRoot(
+            name=name,
+            description=f"本地目录 {path}",
+            owner_id=actor.user_id,
+            storage_path=str(path),
+        )
+        self.db.add(root)
+        await self.db.flush()
+        await self._audit(
+            actor,
+            "file_root.register_local",
+            root.id,
+            details={"name": name, "path": str(path)},
+        )
+        await self.db.commit()
+        await self.db.refresh(root)
+        return FileRootOut.model_validate(root)
 
     async def list_root_grants(
         self, actor: UserContext, root_id: str

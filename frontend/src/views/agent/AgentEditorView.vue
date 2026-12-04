@@ -110,6 +110,14 @@ const selectedSkillList = computed(() =>
     .filter((skill): skill is SkillInfo => Boolean(skill)),
 )
 
+function skillLabel(skill: SkillInfo): string {
+  return skill.display_name || skill.name
+}
+
+function skillIsRenamed(skill: SkillInfo): boolean {
+  return Boolean(skill.display_name) && skill.display_name !== skill.name
+}
+
 const publishedWorkflows = computed(() =>
   workflows.value.filter((workflow) => workflow.status === 'published'),
 )
@@ -645,7 +653,7 @@ onMounted(async () => {
           <span class="muted">扩展工具由模型按需发现，无需逐个绑定</span>
         </div>
         <p class="inline-hint muted">
-          基础能力始终启用；扩展工具通过工具发现自动加载，不能在此手动选择。
+          发布时会校验并绑定所选 Skill 依赖的工具。其他扩展工具可在对话中按需发现。
         </p>
       </div>
 
@@ -716,11 +724,12 @@ onMounted(async () => {
             <el-option
               v-for="skill in selectableSkills"
               :key="skill.id"
-              :label="`${skill.name} · v${skill.current_version}`"
+              :label="`${skillLabel(skill)} · v${skill.current_version}`"
               :value="skill.name"
             >
               <div class="option-row">
-                <span>{{ skill.name }}</span>
+                <span>{{ skillLabel(skill) }}</span>
+                <span v-if="skillIsRenamed(skill)" class="muted mono">{{ skill.name }}</span>
                 <span class="muted">v{{ skill.current_version }}</span>
                 <el-tag v-if="skill.required_tools.length" size="small" effect="plain">
                   {{ skill.required_tools.length }} 工具
@@ -740,14 +749,18 @@ onMounted(async () => {
             </el-option>
           </el-select>
           <div v-if="!skillsLoading && !skills.length" class="inline-hint muted">
-            暂无 Skill，可先在「Skill 管理」中同步。
+            暂无可用 Skill，可在「Skill 管理」中导入并启用。
+          </div>
+          <div v-else-if="skills.some(skill => !skill.enabled)" class="inline-hint muted">
+            找不到已有的 Skill？请到 <router-link to="/skills">Skill 管理</router-link> 确认它已启用。
           </div>
         </el-form-item>
 
         <div v-if="selectedSkillList.length" class="skill-chips">
           <div v-for="skill in selectedSkillList" :key="skill.name" class="skill-chip">
             <div class="skill-chip-head">
-              <span class="tool-name">{{ skill.name }}</span>
+              <span class="tool-name">{{ skillLabel(skill) }}</span>
+              <span v-if="skillIsRenamed(skill)" class="muted mono">{{ skill.name }}</span>
               <span class="muted mono">v{{ skill.current_version }}</span>
               <el-tag v-if="!skill.enabled" size="small" type="info" effect="plain">
                 已停用

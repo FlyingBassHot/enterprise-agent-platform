@@ -1,5 +1,7 @@
 # P0 接入勘察（2026-11-18）
 
+> 2026-11-23（晚间）：已按新方案重建 `postgrad-university-advisor` Phase 1，仅绑定 `user-profile`；旧 `university-data`/`admission-ml` 不恢复。下文的删除记录保留为历史，不再代表当前状态。
+
 ## 已确认的框架接口
 
 | 能力 | 真实路径及接入方式 |
@@ -35,3 +37,17 @@
 ## P0 验收方法
 
 使用独立临时平台库和真实 stdio ping，验证发现→调用→禁用→卸载；发布两个 Agent 并比较快照工具集合；安装重复执行不新增版本；检查原 Agent 配置保持相同。完整结果记入 `test-report.md`，未执行项目不得标成通过。
+
+## 2026-11-23 删除记录
+
+院校推荐实例及其专属能力已按用户要求删除：
+
+- 删除 Agent：`postgrad-university-advisor`
+- 删除 Skills：`university-research`、`admission-extraction`、`source-verification`、`geo-analysis`、`admission-risk-analysis`、`school-recommendation`、`workspace-document-crud`
+- 删除 MCP：`postgrad-university-data`、`postgrad-admission-ml`
+- 删除 Prompt：`postgrad-university-advisor-system`
+- 删除数据：`/postgraduate-data/university_data.sqlite3`
+- 删除代码：`extensions/postgraduate/agents/university-advisor/`、`mcp/university_data.py`、`mcp/admission_ml.py`
+- 保留：`postgrad-exam-coach` 及其 9 个 Skill；共享 MCP `postgrad-exam-knowledge`、`postgrad-notification`、`postgrad-research`、`postgrad-documents`
+
+本文档前面的两实例描述属于 2026-11-18 历史记录，不再是当前状态。

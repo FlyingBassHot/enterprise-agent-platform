@@ -92,12 +92,18 @@ class RuntimeService:
         return await get_checkpointer()
 
     async def _resolve_skills(
-        self, snapshot: AgentSnapshot, user: UserContext
+        self, snapshot: AgentSnapshot, user: UserContext, query: str
     ) -> list[SkillContext]:
         if not snapshot.skill_names or self.skill_gateway is None:
             return []
         try:
-            return await self.skill_gateway.resolve_for_agent(snapshot.skill_names, user)
+            return await self.skill_gateway.resolve_for_agent(
+                snapshot.skill_names,
+                user,
+                agent_id=snapshot.agent_id,
+                pinned=snapshot.skill_versions,
+                query=query,
+            )
         except Exception as exc:  # noqa: BLE001 - bound skills must fail closed
             raise RuntimeError(f"skill resolution failed: {exc}") from exc
 
@@ -161,7 +167,28 @@ class RuntimeService:
                 )
             except Exception:  # noqa: BLE001 - memory must not block a run
                 logger.exception("failed to load long-term memory")
-        skills = await self._resolve_skills(snapshot, user)
+        skills = await self._resolve_skills(snapshot, user, user_text)
+        if skills:
+            # L2 accounting: record exactly which immutable versions entered
+            # this prompt and their estimated token cost.
+            await self.sink.emit(
+                "skills_loaded",
+                {
+                    "count": len(skills),
+                    "estimated_tokens": sum(item.estimated_tokens for item in skills),
+                    "skills": [
+                        {
+                            "id": item.skill_id,
+                            "name": item.name,
+                            "version": item.version,
+                            "version_id": item.version_id,
+                            "estimated_tokens": item.estimated_tokens,
+                            "references": list(item.reference_files),
+                        }
+                        for item in skills
+                    ],
+                },
+            )
         chunks: list[RetrievalChunk] = []
         if snapshot.retrieval_enabled and snapshot.knowledge_base_ids and user_text.strip():
             if self.knowledge_gateway is None:
@@ -300,7 +327,7 @@ class RuntimeService:
         extra_tokens: int | None = None,
     ) -> RuntimeResult:
         checkpointer = await self._resolve_checkpointer()
-        skills = await self._resolve_skills(snapshot, user) if snapshot else []
+        skills = await self._resolve_skills(snapshot, user, "") if snapshot else []
         graph = self._graph(snapshot, user, checkpointer, skills)  # type: ignore[arg-type]
         config = self._config(execution_id, snapshot)
         await self._open_environment(execution_id, user)

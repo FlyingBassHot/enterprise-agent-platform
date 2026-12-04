@@ -11,6 +11,7 @@ import WebCitations from '@/components/WebCitations.vue'
 import CanvasPanel from '@/components/CanvasPanel.vue'
 import WorkspaceRootSidebar from '@/components/WorkspaceRootSidebar.vue'
 import WorkspaceFilePreview from '@/components/WorkspaceFilePreview.vue'
+import WorkspaceFileTree from '@/components/WorkspaceFileTree.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import {
   approvalsApi,
@@ -94,6 +95,7 @@ const fileRootsError = ref('')
 
 const activeRootId = ref<string | null>(null)
 const pendingRootId = ref<string | null>(null)
+const rightTab = ref<'files' | 'sessions'>('sessions')
 const previewFile = ref<{
   rootId: string
   rootName: string
@@ -149,7 +151,7 @@ const activeRoot = computed(
 )
 
 const activeRootName = computed(
-  () => activeRoot.value?.name || (activeRootId.value ? '其他会话' : '未归档工作区'),
+  () => activeRoot.value?.name || (activeRootId.value ? '其他会话' : '默认工作区'),
 )
 
 const rootUnavailable = computed(
@@ -447,6 +449,8 @@ async function selectConversation(conversation: ConversationInfo, syncRoute = tr
   selectedConversationId.value = conversation.id
   activeRootId.value = conversation.root_id
   pendingRootId.value = null
+  rightTab.value =
+    conversation.root_id && hasFileRoot(conversation.root_id) ? 'files' : 'sessions'
   previewFile.value = null
   rememberSession(conversation.id)
   messagesToken += 1
@@ -462,6 +466,10 @@ async function selectConversation(conversation: ConversationInfo, syncRoute = tr
   await loadMessages(conversation.id)
 }
 
+function hasFileRoot(rootId: string | null): boolean {
+  return Boolean(rootId && fileRoots.value.some((root) => root.id === rootId))
+}
+
 function newChat(rootId: string | null = null) {
   if (isActive.value || sending.value) {
     ElMessage.warning('当前执行仍在进行，请等待结束或先取消执行')
@@ -469,6 +477,7 @@ function newChat(rootId: string | null = null) {
   }
   activeRootId.value = rootId
   pendingRootId.value = rootId
+  rightTab.value = hasFileRoot(rootId) ? 'files' : 'sessions'
   previewFile.value = null
   forgetSession()
   clearChatState()
@@ -479,6 +488,7 @@ function selectRoot(rootId: string | null) {
   if (isActive.value || sending.value) return
   activeRootId.value = rootId
   pendingRootId.value = rootId
+  rightTab.value = hasFileRoot(rootId) ? 'files' : 'sessions'
   previewFile.value = null
   if (selectedConversationId.value) {
     clearChatState()
@@ -495,9 +505,18 @@ function selectFile(payload: {
   canvasOpen.value = false
 }
 
+function selectTreeFile(entry: FileRootEntry) {
+  if (!activeRoot.value) return
+  selectFile({
+    rootId: activeRoot.value.id,
+    rootName: activeRoot.value.name,
+    entry,
+  })
+}
+
 function rootLabel(rootId: string | null): string {
-  if (!rootId) return '未归档'
-  return fileRoots.value.find((root) => root.id === rootId)?.name || '已撤销工作区'
+  if (!rootId) return '默认工作区'
+  return fileRoots.value.find((root) => root.id === rootId)?.name || '其他会话'
 }
 
 async function refreshWorkspace() {
@@ -977,6 +996,7 @@ watch(
     fileRootsError.value = ''
     activeRootId.value = null
     pendingRootId.value = null
+    rightTab.value = 'sessions'
     previewFile.value = null
     await loadAgents()
     if (selectedAgent.value) {
@@ -1069,7 +1089,6 @@ onMounted(async () => {
           @select-root="selectRoot"
           @new-session="newChat"
           @select-session="selectConversation"
-          @select-file="selectFile"
           @refresh="refreshWorkspace"
         />
         <div v-if="fileRootsError" class="side-error">{{ fileRootsError }}</div>
@@ -1264,22 +1283,33 @@ onMounted(async () => {
           v-if="canvasOpen && canUseCanvas"
           @close="canvasOpen = false"
         />
-        <WorkspaceFilePreview
-          v-else-if="previewFile"
-          :agent-id="agentId"
-          :root-id="previewFile.rootId"
-          :root-name="previewFile.rootName"
-          :file="previewFile.entry"
-          @close="previewFile = null"
-        />
-
         <template v-else>
           <div class="right-head">
-            <div>
-              <div class="right-title">最近会话</div>
-              <div class="right-sub">{{ activeRootName }} · {{ selectedAgent?.name || 'Agent' }}</div>
+            <div class="right-tabs" role="tablist" aria-label="右侧面板">
+              <button
+                type="button"
+                role="tab"
+                class="right-tab"
+                :class="{ active: rightTab === 'files' }"
+                :aria-selected="rightTab === 'files'"
+                :disabled="!activeRoot"
+                @click="rightTab = 'files'"
+              >
+                目录
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="right-tab"
+                :class="{ active: rightTab === 'sessions' }"
+                :aria-selected="rightTab === 'sessions'"
+                @click="rightTab = 'sessions'"
+              >
+                最近会话
+              </button>
             </div>
             <el-button
+              v-if="rightTab === 'sessions'"
               link
               size="small"
               :icon="Refresh"
@@ -1288,7 +1318,32 @@ onMounted(async () => {
               @click="refreshWorkspace"
             />
           </div>
-          <div class="right-body">
+
+          <div v-if="rightTab === 'files' && activeRoot" class="right-files">
+            <div class="right-tree">
+              <WorkspaceFileTree
+                :agent-id="agentId"
+                :root-id="activeRoot.id"
+                :root-name="activeRoot.name"
+                @select-file="selectTreeFile"
+              />
+            </div>
+            <div class="right-preview">
+              <WorkspaceFilePreview
+                v-if="previewFile"
+                :agent-id="agentId"
+                :root-id="previewFile.rootId"
+                :root-name="previewFile.rootName"
+                :file="previewFile.entry"
+                @close="previewFile = null"
+              />
+              <div v-else class="preview-empty">
+                点击上方文件查看内容，支持下载。
+              </div>
+            </div>
+          </div>
+
+          <div v-else class="right-body">
             <div v-if="!recentSessions.length" class="empty-hint">
               该 Agent 还没有会话，发送第一条消息即可创建。
             </div>
@@ -1888,12 +1943,85 @@ onMounted(async () => {
 
 .right-head {
   flex: none;
-  padding: 14px 16px 10px;
+  padding: 10px 12px;
   border-bottom: 1px solid var(--app-border);
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.right-tabs {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.right-tab {
+  padding: 5px 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--app-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.right-tab:hover:not(:disabled) {
+  background: var(--app-bg);
+}
+
+.right-tab.active {
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary);
+  font-weight: 600;
+}
+
+.right-tab:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.right-files {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.right-tree {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.right-tree > * {
+  height: 100%;
+}
+
+.right-preview {
+  flex: 0 0 42%;
+  min-height: 160px;
+  border-top: 1px solid var(--app-border);
+  display: flex;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.right-preview > * {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.preview-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  color: var(--app-muted);
+  font-size: 12px;
+  text-align: center;
 }
 
 .right-title {

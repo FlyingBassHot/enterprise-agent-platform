@@ -21,6 +21,8 @@ from app.modules.execution.service import (
 )
 from app.modules.permission.service import PermissionService
 from app.modules.runtime.checkpoint import close_checkpointer
+from app.modules.skill.import_service import SkillImportService
+from app.modules.skill.service import SkillService
 from app.modules.tool.builtin import register as register_builtin_tools
 from app.modules.tool.service import ToolService
 from app.modules.workflow.seed import seed_deep_research_template
@@ -51,6 +53,8 @@ async def lifespan(app: FastAPI):
                 "deep research workflow template seeded",
                 extra={"event": "seed", **seeded_workflow},
             )
+        await SkillService(db).bootstrap()
+        await SkillImportService(db).cleanup_stale()
         if settings.bootstrap_admin_username and settings.bootstrap_admin_password:
             if await service.count_users() == 0:
                 await service.bootstrap_admin(

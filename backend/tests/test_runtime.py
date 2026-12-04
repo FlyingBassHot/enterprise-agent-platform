@@ -578,7 +578,7 @@ class FakeSkills:
     def __init__(self, contexts):
         self.contexts = contexts
 
-    async def resolve_for_agent(self, skill_names, user):
+    async def resolve_for_agent(self, skill_names, user, **kwargs):
         return [context for context in self.contexts if context.name in set(skill_names)]
 
 
