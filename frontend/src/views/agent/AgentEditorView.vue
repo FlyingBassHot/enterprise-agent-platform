@@ -5,12 +5,13 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, View } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
-import { agentsApi, knowledgeApi, modelsApi, promptsApi, skillsApi, usersApi, workflowApi } from '@/api/platform'
+import { agentsApi, capabilitiesApi, knowledgeApi, modelsApi, promptsApi, skillsApi, usersApi, workflowApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
 import type {
   AgentConfig,
   AgentInfo,
   AgentValidation,
+  CapabilityKernel,
   KnowledgeBaseInfo,
   ModelConfig,
   PermissionInfo,
@@ -61,6 +62,10 @@ const previewVisible = ref(false)
 const preview = ref<ResolvedPrompt | null>(null)
 const previewError = ref('')
 const previewLoading = ref(false)
+const kernelVisible = ref(false)
+const kernel = ref<CapabilityKernel | null>(null)
+const kernelError = ref('')
+const kernelLoading = ref(false)
 
 const riskLevels = [
   { value: 'low', label: '低' },
@@ -408,6 +413,20 @@ async function openPreview() {
   }
 }
 
+async function openKernel() {
+  kernelVisible.value = true
+  kernelError.value = ''
+  kernelLoading.value = true
+  try {
+    kernel.value = await capabilitiesApi.kernel()
+  } catch (err) {
+    kernel.value = null
+    kernelError.value = describeError(err)
+  } finally {
+    kernelLoading.value = false
+  }
+}
+
 function goBack() {
   void router.push('/agents')
 }
@@ -429,6 +448,7 @@ onMounted(async () => {
     >
       <template #actions>
         <el-button :icon="ArrowLeft" @click="goBack">返回</el-button>
+        <el-button @click="openKernel">平台内核 S0</el-button>
         <el-button :icon="View" :disabled="!config.prompt.prompt_id" @click="openPreview">
           Prompt 预览
         </el-button>
@@ -969,7 +989,14 @@ onMounted(async () => {
       </template>
     </el-dialog>
 
-    <el-dialog v-model="previewVisible" title="Prompt 渲染预览" width="720px">
+    <el-dialog v-model="previewVisible" title="Developer Prompt 渲染预览" width="720px">
+      <el-alert
+        class="preview-notice"
+        type="info"
+        :closable="false"
+        show-icon
+        title="此处仅展示开发者配置的 Prompt，不包含平台内核 S0、运行时工具协议或完整的系统消息。完整运行时系统消息由平台在每次执行时组装。"
+      />
       <el-skeleton v-if="previewLoading" :rows="8" animated />
       <el-alert
         v-else-if="previewError"
@@ -983,15 +1010,15 @@ onMounted(async () => {
           版本 v{{ preview.version }} · {{ preview.version_id }}
         </div>
         <div class="preview-section">
-          <div class="sub-label">System Prompt</div>
+          <div class="sub-label">System Prompt（开发者）</div>
           <pre>{{ preview.system_prompt || '（空）' }}</pre>
         </div>
         <div class="preview-section">
-          <div class="sub-label">Task Prompt</div>
+          <div class="sub-label">Task Prompt（开发者）</div>
           <pre>{{ preview.task_prompt || '（空）' }}</pre>
         </div>
         <div class="preview-section">
-          <div class="sub-label">Tool Instructions</div>
+          <div class="sub-label">Tool Instructions（开发者）</div>
           <pre>{{ preview.tool_instructions || '（空）' }}</pre>
         </div>
       </template>
@@ -1000,6 +1027,42 @@ onMounted(async () => {
         <el-button @click="previewVisible = false">关闭</el-button>
       </template>
     </el-dialog>
+
+    <el-drawer
+      v-model="kernelVisible"
+      title="平台内核 S0"
+      direction="rtl"
+      size="640px"
+    >
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        class="kernel-notice"
+        title="只读：S0 由平台代码维护，不可在 Agent 中编辑。它是运行时系统消息的一部分，会与开发者 Prompt 一起组装。"
+      />
+      <el-skeleton v-if="kernelLoading" :rows="10" animated />
+      <el-alert
+        v-else-if="kernelError"
+        type="error"
+        :closable="false"
+        show-icon
+        :title="kernelError"
+      >
+        <el-button link type="primary" @click="openKernel">重试</el-button>
+      </el-alert>
+      <template v-else-if="kernel">
+        <div class="kernel-meta muted">
+          <el-tag size="small" effect="plain">只读</el-tag>
+          <span>版本 {{ kernel.version || '-' }}</span>
+        </div>
+        <pre class="kernel-pre">{{ kernel.prompt || '（空）' }}</pre>
+      </template>
+      <el-empty v-else description="暂无内核内容" :image-size="60" />
+      <template #footer>
+        <el-button @click="kernelVisible = false">关闭</el-button>
+      </template>
+    </el-drawer>
   </div>
 </template>
 
@@ -1202,6 +1265,35 @@ onMounted(async () => {
 
 .preview-section {
   margin-bottom: 12px;
+}
+
+.preview-notice {
+  margin-bottom: 12px;
+}
+
+.kernel-notice {
+  margin-bottom: 12px;
+}
+
+.kernel-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+
+.kernel-pre {
+  margin: 0;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: #0f172a;
+  color: #d7e2f5;
+  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .preview-section pre {

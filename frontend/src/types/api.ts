@@ -753,3 +753,51 @@ export interface SandboxRunResult {
   timed_out: boolean
   truncated: boolean
 }
+
+export type CapabilityCategory =
+  | 'document'
+  | 'tool'
+  | 'skill'
+  | 'knowledge'
+  | 'workspace'
+  | 'runtime'
+  | 'model'
+  | 'memory'
+
+export type CapabilityStatus = 'available' | 'degraded' | 'unavailable'
+
+export interface CapabilityDescriptor {
+  id: string
+  category: CapabilityCategory
+  title: string
+  description: string
+  status: CapabilityStatus
+  scope: string
+  constraints: Record<string, unknown>
+  reason: string
+  usage: string
+  source: string
+}
+
+export interface CapabilityCategorySummary {
+  category: CapabilityCategory
+  count: number
+  available: number
+  degraded: number
+  unavailable: number
+}
+
+export interface CapabilityResponse {
+  observed_at: string
+  category: CapabilityCategory | null
+  query: string | null
+  capabilities: CapabilityDescriptor[]
+  categories: CapabilityCategorySummary[]
+  provider_errors: Record<string, string>
+  truncated: boolean
+}
+
+export interface CapabilityKernel {
+  version: string
+  prompt: string
+}

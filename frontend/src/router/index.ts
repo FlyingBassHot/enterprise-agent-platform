@@ -82,6 +82,12 @@ const router = createRouter({
           meta: { title: '工具管理', permission: 'tools:read' },
         },
         {
+          path: 'capabilities',
+          name: 'capabilities',
+          component: () => import('@/views/capability/CapabilityView.vue'),
+          meta: { title: '平台能力', permission: 'tools:read' },
+        },
+        {
           path: 'workspaces',
           name: 'workspaces',
           component: () => import('@/views/chat/WorkspaceSelectView.vue'),

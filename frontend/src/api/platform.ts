@@ -54,6 +54,9 @@ import type {
   DirectoryListing,
   TaskInfo,
   SandboxRunResult,
+  CapabilityCategory,
+  CapabilityKernel,
+  CapabilityResponse,
 } from '@/types/api'
 
 export const agentsApi = {
@@ -460,4 +463,15 @@ export const sandboxApi = {
     language: 'python' | 'javascript'
     timeout_seconds?: number
   }) => client.post<SandboxRunResult>('/sandbox/run', payload).then((r) => r.data),
+}
+
+export const capabilitiesApi = {
+  query: (params?: {
+    category?: CapabilityCategory | ''
+    query?: string
+    agent_id?: string
+    include_unavailable?: boolean
+    limit?: number
+  }) => client.get<CapabilityResponse>('/capabilities', { params }).then((r) => r.data),
+  kernel: () => client.get<CapabilityKernel>('/capabilities/kernel').then((r) => r.data),
 }

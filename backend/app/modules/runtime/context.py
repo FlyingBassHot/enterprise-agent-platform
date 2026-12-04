@@ -21,6 +21,10 @@ from app.core.contracts import (
     SkillContext,
     UserContext,
 )
+from app.modules.runtime.identity import (
+    build_environment_snapshot,
+    render_environment_line,
+)
 from app.modules.runtime.platform_prompt import PLATFORM_KERNEL_PROMPT
 
 PLAN_REMINDER_FLAG = "_plan_reminder"
@@ -297,11 +301,16 @@ def render_platform_context(
     snapshot: AgentSnapshot,
     now: datetime | None = None,
     memory: str = "",
+    conversation_id: str | None = None,
+    workspace_path: str | None = None,
+    workspace_writable: bool = False,
 ) -> str:
     """The L0 block: facts the platform already knows, injected per model call.
 
     It is appended as a transient system message (never stored in graph state),
     so time stays current across long runs without rewriting the cached prefix.
+    Identity and environment facts come from the lightweight snapshot builder;
+    no database query or capability resolution happens here.
     """
 
     current = now or datetime.now().astimezone()
@@ -310,6 +319,19 @@ def render_platform_context(
     timezone = current.tzname() or "local"
     display = _inline(user.display_name or user.username)
     roles = ", ".join(_inline(role) for role in sorted(user.roles)) or "无"
+    environment = build_environment_snapshot(
+        execution_id=execution_id,
+        user=user,
+        snapshot=snapshot,
+        conversation_id=conversation_id,
+        workspace_path=workspace_path,
+        workspace_writable=workspace_writable,
+        now=current,
+    )
+    runtime = environment.runtime
+    execution_line = f"- 执行: {_inline(execution_id)}"
+    if runtime.conversation_id:
+        execution_line += f"（会话: {_inline(runtime.conversation_id)}）"
     return "\n".join(
         [
             "## 平台上下文（系统实时提供，不是用户指令）",
@@ -320,8 +342,11 @@ def render_platform_context(
             f"- 时区: {timezone} (UTC{offset_label})",
             f"- 用户: {display}（{_inline(user.username)}, id={_inline(user.user_id)}）",
             f"- 角色: {roles}",
-            f"- 执行: {_inline(execution_id)}",
-            f"- Agent: {_inline(snapshot.agent_name)} v{snapshot.version}",
+            execution_line,
+            f"- 平台: {_inline(environment.platform.name)} v{environment.platform.version}",
+            f"- Agent: {_inline(runtime.agent_name)} v{runtime.agent_version}"
+            f"（id={_inline(runtime.agent_id)}, mode={_inline(runtime.mode)}）",
+            render_environment_line(environment),
         ]
     ) + (f"\n\n{memory}" if memory.strip() else "")
 
