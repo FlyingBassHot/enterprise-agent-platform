@@ -741,7 +741,30 @@ class SkillService(SkillGateway):
         *,
         pinned: dict[str, str] | None = None,
     ) -> list[SkillContext]:
-        """Validate Agent skill bindings at publish time and return pinned contexts."""
+        """Validate skill dependencies against an explicitly supplied tool set."""
+        contexts = await self.resolve_publish_skills(skill_names, actor, pinned=pinned)
+        bound = set(bound_tools or ())
+        missing_tools = {}
+        for context in contexts:
+            absent = sorted(set(context.required_tools) - bound)
+            if absent:
+                missing_tools[context.name] = absent
+        if missing_tools:
+            raise SkillDependencyError(
+                "Skill required tools must be bound to the Agent: "
+                + ", ".join(f"{name} ({', '.join(tools)})" for name, tools in missing_tools.items()),
+                details={"missing_tools": missing_tools},
+            )
+        return contexts
+
+    async def resolve_publish_skills(
+        self,
+        skill_names: Sequence[str],
+        actor: UserContext,
+        *,
+        pinned: dict[str, str] | None = None,
+    ) -> list[SkillContext]:
+        """Resolve visible, enabled versions and the dependencies to authorize for publication."""
 
         requested = self._requested_names(skill_names)
         if not requested:
@@ -749,9 +772,7 @@ class SkillService(SkillGateway):
         by_name = await self.repo.get_many_by_names(requested)
         self._ensure_available(requested, by_name)
         missing_permissions: set[str] = set()
-        bound = set(bound_tools or ())
-        missing_tools: dict[str, list[str]] = {}
-        resolved: list[tuple[SkillContext, Skill | None, SkillVersion | None]] = []
+        contexts: list[SkillContext] = []
         for name in requested:
             skill = by_name[name]
             if not self._can_access(skill, actor):
@@ -761,17 +782,14 @@ class SkillService(SkillGateway):
                 )
             version = await self._pinned_version(skill, (pinned or {}).get(name), None)
             requirements = self._requirements(skill, version)
-            absent = sorted(set(requirements["required_tools"]) - bound)
-            if absent:
-                missing_tools[name] = absent
             missing_permissions.update(requirements["required_permissions"])
-            resolved.append((self._context(skill, version), skill, version))
-        if missing_tools:
-            raise SkillDependencyError(
-                "Skill required tools must be bound to the Agent: "
-                + ", ".join(f"{name} ({', '.join(tools)})" for name, tools in missing_tools.items()),
-                details={"missing_tools": missing_tools},
-            )
+            context = self._context(skill, version)
+            context.required_tools = requirements["required_tools"]
+            context.required_permissions = requirements["required_permissions"]
+            context.tags = _skill_tags(skill)
+            if version is not None and version.package_path:
+                context.reference_files = self.store.reference_files(version.package_path)
+            contexts.append(context)
         if missing_permissions:
             known = {
                 permission.code
@@ -785,16 +803,6 @@ class SkillService(SkillGateway):
                     "Unknown skill permissions: " + ", ".join(unknown),
                     details={"unknown_permissions": unknown},
                 )
-        contexts: list[SkillContext] = []
-        for context, skill, version in resolved:
-            context.description = skill.description
-            context.tags = _skill_tags(skill)
-            context.reference_files = (
-                self.store.reference_files(version.package_path)
-                if version is not None and version.package_path
-                else []
-            )
-            contexts.append(context)
         return contexts
 
     # ---------------------------------------------------------------- helpers

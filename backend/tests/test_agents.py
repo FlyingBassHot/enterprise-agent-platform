@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -240,6 +241,56 @@ async def test_agent_publish_and_version_immutability(
     assert disabled.json()["status"] == "disabled"
     with pytest.raises(ConflictError):
         await AgentService(db).load_published(agent_id)
+
+
+async def test_two_agents_can_publish_the_same_skill_with_its_required_tools(
+    client: AsyncClient, admin: dict[str, str], db: AsyncSession, tmp_path: Path
+) -> None:
+    name = unique_name("shared-skill")
+    (tmp_path / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: Reads a document\nversion: 1.0.0\n"
+        "required_tools: [platform_read_artifact, platform_parse_artifact]\n---\nRead it.",
+        encoding="utf-8",
+    )
+    installed = await client.post(
+        "/api/v1/skills/install", headers=admin, json={"source": str(tmp_path), "enable": True}
+    )
+    assert installed.status_code == 200, installed.text
+    config_id = await create_model_config(client, admin)
+    prompt = await create_prompt(client, admin)
+    config = agent_config(config_id=config_id, prompt_id=prompt["prompt"]["id"])
+    config["skill_names"] = [name]
+    snapshots = []
+    for _ in range(2):
+        created = await client.post(
+            AGENTS, headers=admin, json={"name": unique_name("agent"), "config": config}
+        )
+        assert created.status_code == 201, created.text
+        agent_id = created.json()["id"]
+        valid = await client.post(f"{AGENTS}/{agent_id}/validate", headers=admin)
+        assert valid.json()["valid"], valid.text
+        published = await client.post(f"{AGENTS}/{agent_id}/publish", headers=admin)
+        assert published.status_code == 200, published.text
+        assert published.json()["draft_config"]["tools"] == []
+        snapshots.append(await AgentService(db).load_published(agent_id))
+    for snapshot in snapshots:
+        assert snapshot.tool_names == ["platform_read_artifact", "platform_parse_artifact"]
+        assert set(snapshot.tool_versions) == set(snapshot.tool_names)
+        assert snapshot.skill_versions[name] == snapshots[0].skill_versions[name]
+    skill_id = installed.json()[0]["id"]
+    bindings = await client.get(f"/api/v1/skills/{skill_id}/bindings", headers=admin)
+    assert {item["agent_id"] for item in bindings.json()} == {s.agent_id for s in snapshots}
+
+    # Losing access to the required tools blocks a subsequent publication.
+    from app.modules.permission.service import PermissionService
+
+    async def no_tools(names, actor):
+        return []
+
+    owner = await PermissionService(db).load_context(snapshots[0].owner_id)
+    result = await AgentService(db, tool_catalog=no_tools).validate(snapshots[0].agent_id, owner)
+    assert not result.valid
+    assert any("platform_parse_artifact" in error for error in result.errors)
 
 
 async def test_agent_validation_rejects_invalid_configuration(

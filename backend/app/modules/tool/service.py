@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -35,6 +36,7 @@ from app.core.policy import (
     decide_tool_call,
 )
 from app.modules.tool.adapters.http import execute_http_tool
+from app.modules.tool.builtin import BASELINE_TOOL_NAMES, SEARCH_TOOL_NAME
 from app.modules.tool.exceptions import (
     ToolDefinitionError,
     ToolExecutionError,
@@ -490,7 +492,14 @@ class ToolService(ToolGateway):
         timeout_seconds = self._timeout(tool)
         try:
             output = await asyncio.wait_for(
-                self._invoke(tool, arguments, user, execution_id, agent_id, timeout_seconds),
+                self._invoke(
+                    tool,
+                    arguments,
+                    user,
+                    execution_id,
+                    agent_id,
+                    timeout_seconds,
+                ),
                 timeout=timeout_seconds,
             )
         except (TimeoutError, ToolTimeoutError) as exc:
@@ -599,6 +608,58 @@ class ToolService(ToolGateway):
         except AppError:
             return None, False
 
+    async def _search_tools(
+        self,
+        arguments: dict[str, Any],
+        user: UserContext,
+    ) -> dict[str, Any]:
+        """Rank enabled extension tools globally; basics stay out of the search.
+
+        Tool ownership no longer gates discovery. The user access policy and the
+        tool's own permission scope still filter candidates, so private tools do
+        not leak into another user's result set.
+        """
+
+        query = str(arguments.get("query") or "").strip()
+        if not query:
+            raise ToolExecutionError("query is required")
+        try:
+            limit = int(arguments.get("limit") or 5)
+        except (TypeError, ValueError) as exc:
+            raise ToolExecutionError("limit must be an integer") from exc
+        limit = max(1, min(10, limit))
+
+        all_tools = await self.repo.list_tools()
+        candidates = [
+            tool
+            for tool in all_tools
+            if tool.enabled
+            and tool.name not in BASELINE_TOOL_NAMES
+            and tool.name != SEARCH_TOOL_NAME
+        ]
+        grants = await self.repo.grants_for_tools([tool.id for tool in candidates])
+        eligible = [
+            tool
+            for tool in candidates
+            if self._decide_access(tool, user, grants.get(tool.id, [])).allowed
+        ]
+        ranked = sorted(
+            ((_tool_search_score(query, tool), tool) for tool in eligible),
+            key=lambda item: (-item[0], item[1].name),
+        )
+        matches = [
+            {
+                "name": tool.name,
+                "display_name": tool.display_name,
+                "description": (tool.description or "")[:240],
+                "risk_level": tool.risk_level,
+                "source_type": tool.source_type,
+            }
+            for score, tool in ranked
+            if score > 0
+        ][:limit]
+        return {"query": query, "count": len(matches), "tools": matches}
+
     async def _invoke(
         self,
         tool: Tool,
@@ -608,6 +669,8 @@ class ToolService(ToolGateway):
         agent_id: str | None,
         timeout_seconds: float,
     ) -> Any:
+        if tool.name == SEARCH_TOOL_NAME:
+            return await self._search_tools(arguments, user)
         if tool.source_type == ToolSourceType.NATIVE.value:
             entry = native_registry.get(tool.name)
             if entry is None:
@@ -921,6 +984,7 @@ class ToolService(ToolGateway):
             permission_scope=list(tool.permission_scope or []),
             requires_approval=tool.requires_approval,
             enabled=tool.enabled,
+            is_baseline=tool.name in BASELINE_TOOL_NAMES,
             config={} if redact_config else (tool.config or {}),
             sensitive_fields=list(tool.sensitive_fields or []),
             created_by=tool.created_by,
@@ -938,3 +1002,36 @@ class ToolService(ToolGateway):
             duration_ms=result.duration_ms,
             masked_arguments=result.masked_arguments,
         )
+
+
+_WORD_RE = re.compile(r"[a-z0-9_]+")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _search_terms(text: str) -> set[str]:
+    lowered = text.lower()
+    terms = set(_WORD_RE.findall(lowered))
+    chars = _CJK_RE.findall(lowered)
+    terms.update(chars)
+    terms.update(chars[index] + chars[index + 1] for index in range(len(chars) - 1))
+    return terms
+
+
+def _tool_search_score(query: str, tool: Tool) -> int:
+    lowered = query.lower().strip()
+    if not lowered:
+        return 0
+    name = (tool.name or "").lower()
+    display = (tool.display_name or "").lower()
+    description = (tool.description or "").lower()
+    score = 0
+    if lowered in name:
+        score += 100
+    for term in _search_terms(lowered):
+        if term in name:
+            score += 8
+        elif term in display:
+            score += 5
+        elif term in description:
+            score += 2
+    return score

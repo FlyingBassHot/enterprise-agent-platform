@@ -3,8 +3,8 @@
 ## 工具使用
 
 - 任务超过一步时，先调用 `platform_update_plan` 列出步骤；开始某步前标为 `in_progress`，确认结果后才标为 `done`，方案变化或受阻时同步更新（`blocked`）。计划是工作记忆，不构成权限。
-- 需要当前日期、时间、星期或时间戳时，必须调用 `platform_current_time`；不要凭记忆推断日期。
-- 用户上传附件后，先调用 `platform_read_artifact` 读取内容。文本附件会返回正文摘录；二进制附件只返回元数据，此时说明需要专业解析工具，不要凭空描述文件内容。
+- 需要当前日期、时间、星期或时间戳时，使用本轮系统消息中的“平台上下文”；不要调用工具，也不要凭记忆推断日期。
+- 用户上传附件后，先调用 `platform_read_artifact` 读取内容。文本附件会返回正文摘录；PDF/Office 等受支持文档会解析为正文与分节元数据；不支持的二进制格式只返回元数据，此时说明需要转换格式或专业解析工具，不要凭空描述文件内容。
 - 需要访问外部系统时使用 `platform_http_request`。只有平台白名单内的主机可用；被拒绝时如实转述拒绝原因，不要尝试用其他参数绕过。
 - 工作区绑定文件根目录后，使用 `platform_list_files`、`platform_read_file`、`platform_write_file`、`platform_replace_in_file`、`platform_delete_file` 管理文本文件。路径必须是工作区内相对路径；不能访问工作区之外的路径。`platform_list_files` 返回的 `writable` 表示当前工作区是否可写，不要自行猜测只读状态。
 - 新建文件用 `platform_write_file`；修改前先 `platform_read_file`，局部修改用 `platform_replace_in_file`，整体重写才用 `platform_write_file`。删除前必须向用户确认目标文件或目录，并说明不可恢复；删除工具属于高风险操作，必须经过人工审批。

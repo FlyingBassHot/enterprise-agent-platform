@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from app.core.config import get_settings
 from app.core.contracts import (
     AgentSnapshot,
     ChatMessage,
@@ -14,6 +15,7 @@ from app.core.contracts import (
     ModelConfigResolver,
     RetrievalChunk,
     ToolCall,
+    ToolContext,
     ToolDescriptor,
     ToolExecutionResult,
     ToolInvocation,
@@ -23,6 +25,7 @@ from app.core.contracts import (
 )
 from app.modules.runtime.checkpoint import close_checkpointer, create_checkpointer
 from app.modules.runtime.context import ApprovalHandle, LLMCallRecord
+from app.modules.workflow.deep_research import parse_query_plan
 from app.modules.workflow.engine import evaluate_condition, render_text
 from app.modules.workflow.executor import WorkflowRuntime
 from app.modules.workflow.schemas import (
@@ -30,6 +33,7 @@ from app.modules.workflow.schemas import (
     WorkflowDefinition,
     WorkflowNode,
     WorkflowSnapshot,
+    validate_definition,
 )
 
 USER = UserContext(
@@ -882,3 +886,314 @@ async def test_agent_node_denies_tools_that_are_not_bound(checkpointer) -> None:
         if event["type"] == "tool_call_completed"
     ]
     assert denied and denied[-1]["error_code"] == "tool_not_bound"
+
+
+# ---------------------------------------------------------------------------
+# Deep research node
+# ---------------------------------------------------------------------------
+
+
+class DeepResearchTools:
+    """Fake search/fetch gateway; no network is involved."""
+
+    def __init__(
+        self,
+        search_results: dict[str, list[dict[str, str]]],
+        pages: dict[str, dict[str, Any]],
+    ) -> None:
+        self.descriptors = {
+            "platform_web_search": make_tool("platform_web_search"),
+            "platform_web_fetch": make_tool("platform_web_fetch"),
+        }
+        self.search_results = search_results
+        self.pages = pages
+        self.invocations: list[ToolInvocation] = []
+        self.searches: list[str] = []
+        self.fetches: list[str] = []
+
+    async def describe(
+        self, names: Sequence[str], user: UserContext
+    ) -> list[ToolDescriptor]:
+        return [self.descriptors[name] for name in names if name in self.descriptors]
+
+    async def execute(
+        self, invocation: ToolInvocation, user: UserContext
+    ) -> ToolExecutionResult:
+        self.invocations.append(invocation)
+        if invocation.tool_name == "platform_web_search":
+            query = str(invocation.arguments.get("query") or "")
+            self.searches.append(query)
+            results = self.search_results.get(query, [])
+            return ToolExecutionResult(
+                ok=True,
+                status="success",
+                output={"query": query, "count": len(results), "results": results},
+                duration_ms=1,
+            )
+        url = str(invocation.arguments.get("url") or "")
+        self.fetches.append(url)
+        page = self.pages.get(url)
+        if page is None:
+            return ToolExecutionResult(
+                ok=False, status="failed", error="fetch failed", duration_ms=1
+            )
+        return ToolExecutionResult(
+            ok=True, status="success", output=dict(page), duration_ms=1
+        )
+
+
+class UnconfiguredSearchTools(DeepResearchTools):
+    """Delegates search to the real tool so the APP_SEARCH_URL failure is real."""
+
+    async def execute(
+        self, invocation: ToolInvocation, user: UserContext
+    ) -> ToolExecutionResult:
+        if invocation.tool_name == "platform_web_search":
+            from app.core.exceptions import ToolError
+            from app.modules.tool.builtin.search import web_search_tool
+
+            self.invocations.append(invocation)
+            self.searches.append(str(invocation.arguments.get("query") or ""))
+            try:
+                output = await web_search_tool(
+                    invocation.arguments,
+                    ToolContext(user=user, tool_name=invocation.tool_name),
+                )
+            except ToolError as exc:
+                return ToolExecutionResult(
+                    ok=False, status="failed", error=str(exc), duration_ms=1
+                )
+            return ToolExecutionResult(
+                ok=True, status="success", output=output, duration_ms=1
+            )
+        return await super().execute(invocation, user)
+
+
+class SequentialModel(FakeModel):
+    """Returns one canned reply per model call (planning, then synthesis)."""
+
+    def __init__(self, replies: Sequence[str]) -> None:
+        super().__init__()
+        self.replies = list(replies)
+
+    async def chat(
+        self,
+        *,
+        model_config_id: str | None,
+        messages: Sequence[ChatMessage],
+        tools: Sequence[ToolSpec] = (),
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        execution_id: str | None = None,
+    ) -> ChatResult:
+        self.calls.append(
+            {
+                "messages": list(messages),
+                "tools": [tool.name for tool in tools],
+                "model_config_id": model_config_id,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "execution_id": execution_id,
+            }
+        )
+        reply = (
+            self.replies[min(len(self.calls) - 1, len(self.replies) - 1)]
+            if self.replies
+            else ""
+        )
+        return ChatResult(
+            message=ChatMessage(role="assistant", content=reply),
+            usage=Usage(prompt_tokens=4, completion_tokens=2, total_tokens=6),
+        )
+
+
+def _deep_research_definition(
+    config: dict[str, Any] | None = None,
+) -> WorkflowDefinition:
+    return WorkflowDefinition(
+        nodes=[
+            WorkflowNode(id="start", type="start", next="research"),
+            WorkflowNode(
+                id="research",
+                type="deep_research",
+                name="Deep research",
+                config=config or {},
+                next="end",
+            ),
+            WorkflowNode(id="end", type="end"),
+        ],
+        output="{{ research_report }}",
+    )
+
+
+async def test_deep_research_plans_searches_fetches_and_cites(checkpointer) -> None:
+    search_results = {
+        "q1": [
+            {"title": "Alpha", "url": "https://a.test/alpha", "snippet": "alpha snippet"},
+            {"title": "Beta", "url": "https://b.test/beta", "snippet": "beta snippet"},
+        ],
+        "q2": [
+            {"title": "Beta", "url": "https://b.test/beta", "snippet": "beta snippet"},
+            {"title": "Gamma", "url": "https://c.test/gamma", "snippet": "gamma snippet"},
+        ],
+        "q3": [
+            {"title": "Delta", "url": "https://d.test/delta", "snippet": "delta snippet"}
+        ],
+    }
+    pages = {
+        "https://a.test/alpha": {
+            "url": "https://a.test/alpha",
+            "final_url": "https://a.test/alpha",
+            "title": "Alpha page",
+            "text": "Alpha evidence supports the first finding.",
+        },
+        "https://b.test/beta": {
+            "url": "https://b.test/beta",
+            "final_url": "https://b.test/beta?ref=research",
+            "title": "Beta page",
+            "text": "Beta evidence appears in two result sets.",
+        },
+        "https://c.test/gamma": {
+            "url": "https://c.test/gamma",
+            "final_url": "https://c.test/gamma",
+            "title": "Gamma page",
+            "text": "Gamma evidence is secondary.",
+        },
+        "https://d.test/delta": {
+            "url": "https://d.test/delta",
+            "final_url": "https://d.test/delta",
+            "title": "Delta page",
+            "text": "Delta evidence is a single result.",
+        },
+    }
+    model = SequentialModel(
+        [
+            json.dumps({"queries": ["q1", "q2", "q3"]}),
+            "# Findings\n\nAlpha [1], beta [2], delta [3] and gamma [4] agree.",
+        ]
+    )
+    sink = FakeSink()
+    tools = DeepResearchTools(search_results, pages)
+    runtime = make_runtime(model=model, tools=tools, sink=sink, checkpointer=checkpointer)
+
+    result = await runtime.run(
+        execution_id="exec-deep-research",
+        snapshot=make_snapshot(_deep_research_definition()),
+        user=USER,
+        input_text="What changed in the market?",
+    )
+
+    assert result.status == "completed", result.error
+    assert result.error is None
+    assert tools.searches == ["q1", "q2", "q3"]
+    assert tools.fetches == [
+        "https://b.test/beta",
+        "https://a.test/alpha",
+        "https://d.test/delta",
+        "https://c.test/gamma",
+    ]
+    citations = result.output_payload["citations"]
+    assert [item["url"] for item in citations] == [
+        "https://b.test/beta?ref=research",
+        "https://a.test/alpha",
+        "https://d.test/delta",
+        "https://c.test/gamma",
+    ]
+    assert [item["index"] for item in citations] == [1, 2, 3, 4]
+    assert citations[0]["title"] == "Beta page"
+    assert citations[0]["snippet"] == "beta snippet"
+    assert result.output_text is not None
+    assert result.output_text.startswith("# Findings")
+    assert "## Sources" in result.output_text
+    assert "https://b.test/beta?ref=research" in result.output_text
+    assert result.output_payload["node_outputs"]["research"] == result.output_text
+    assert result.usage == {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12}
+    assert len(model.calls) == 2
+    assert "Sources:" in model.calls[1]["messages"][-1].content
+    assert "[1] Beta page" in model.calls[1]["messages"][-1].content
+
+    planned = sink.payloads("deep_research_planned")[0]
+    assert planned["queries"] == ["q1", "q2", "q3"]
+    assert sink.payloads("deep_research_sources_ready")[0]["count"] == 4
+    assert sink.types().count("tool_call_started") == 7
+    assert sink.types().count("tool_call_completed") == 7
+    assert "message_completed" in sink.types()
+    completed = sink.payloads("deep_research_completed")[0]
+    assert completed["report_chars"] == len(result.output_text)
+    assert len(sink.llm_calls) == 2
+
+
+async def test_deep_research_surfaces_unconfigured_search(
+    monkeypatch: pytest.MonkeyPatch, checkpointer
+) -> None:
+    monkeypatch.setattr(get_settings(), "search_url", "", raising=False)
+    sink = FakeSink()
+    tools = UnconfiguredSearchTools({}, {})
+    model = SequentialModel([json.dumps({"queries": ["q1", "q2"]})])
+    runtime = make_runtime(model=model, tools=tools, sink=sink, checkpointer=checkpointer)
+
+    result = await runtime.run(
+        execution_id="exec-deep-research-unconfigured",
+        snapshot=make_snapshot(_deep_research_definition()),
+        user=USER,
+        input_text="What changed in the market?",
+    )
+
+    assert result.status == "failed"
+    assert result.error is not None
+    assert "APP_SEARCH_URL" in result.error
+    assert tools.searches == ["q1", "q2"]
+    assert tools.fetches == []
+    assert len(model.calls) == 1
+    assert result.output_payload["citations"] == []
+    assert sink.payloads("deep_research_query_failed")
+    assert "deep_research_completed" not in sink.types()
+    failed = sink.payloads("workflow_node_failed")[0]
+    assert "APP_SEARCH_URL" in failed["error"]
+
+
+async def test_deep_research_without_results_fails_clearly(checkpointer) -> None:
+    sink = FakeSink()
+    tools = DeepResearchTools({"q1": [], "q2": []}, {})
+    model = SequentialModel([json.dumps({"queries": ["q1", "q2"]})])
+    runtime = make_runtime(model=model, tools=tools, sink=sink, checkpointer=checkpointer)
+
+    result = await runtime.run(
+        execution_id="exec-deep-research-empty",
+        snapshot=make_snapshot(_deep_research_definition()),
+        user=USER,
+        input_text="An obscure question",
+    )
+
+    assert result.status == "failed"
+    assert result.error is not None and "search failed" in result.error
+    assert tools.fetches == []
+    assert len(model.calls) == 1
+    assert "deep_research_completed" not in sink.types()
+
+
+def test_parse_query_plan_handles_json_and_plain_lists() -> None:
+    assert parse_query_plan(
+        '{"queries": ["alpha", "beta", "alpha"]}', question="topic", maximum=4
+    ) == ["alpha", "beta"]
+    assert parse_query_plan("1. alpha\n2. beta", question="topic", maximum=4) == [
+        "alpha",
+        "beta",
+    ]
+    assert parse_query_plan(
+        '{"queries": ["alpha"]}', question="topic", maximum=4
+    ) == ["alpha", "topic"]
+    with pytest.raises(ValueError):
+        parse_query_plan("", question="topic", maximum=4)
+
+
+def test_deep_research_definition_validation() -> None:
+    definition = _deep_research_definition(
+        {"max_queries": 1, "max_sources": 99, "output_key": "bad key"}
+    )
+    result = validate_definition(definition)
+    assert not result.valid
+    errors = " ".join(result.errors)
+    assert "max_queries" in errors
+    assert "max_sources" in errors
+    assert "output_key" in errors

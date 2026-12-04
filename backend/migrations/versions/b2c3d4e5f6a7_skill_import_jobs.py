@@ -17,7 +17,27 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _needs_skill_repository_repair() -> bool:
+    """Detect a database stamped a1b2c3d4e5f6 by the old memory-only branch.
+
+    That branch never ran the skill-repository migration, but shares its
+    revision id, so Alembic considers it applied. The ``skills`` table is the
+    cheapest marker: a1b2c3d4e5f6 adds its ``source`` column.
+    """
+    inspector = sa.inspect(op.get_bind())
+    if "skills" not in inspector.get_table_names():
+        return False
+    return "source" not in {column["name"] for column in inspector.get_columns("skills")}
+
+
 def upgrade() -> None:
+    if _needs_skill_repository_repair():
+        # Replay the missed a1b2c3d4e5f6 DDL instead of duplicating it here, so
+        # both branches converge on one schema without touching existing rows.
+        script = op.get_context().script
+        assert script is not None
+        script.get_revision("a1b2c3d4e5f6").module.upgrade()
+
     with op.batch_alter_table("skills", schema=None) as batch_op:
         batch_op.add_column(
             sa.Column(

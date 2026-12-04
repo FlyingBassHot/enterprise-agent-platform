@@ -2,15 +2,26 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from app.core.config import get_settings
-from app.core.contracts import ToolExecutionResult, ToolInvocation, UserContext
+from app.core.contracts import (
+    ChatMessage,
+    ModelStreamEvent,
+    ToolCall,
+    ToolExecutionResult,
+    ToolInvocation,
+    UserContext,
+)
 from app.core.plan import PLAN_TOOL_NAME, normalize_plan
+from app.modules.runtime.context import render_platform_context
 from app.modules.runtime.service import RuntimeService
+from app.modules.tool.builtin import SEARCH_TOOL_NAME
 from tests.test_runtime import (
     USER,
     FakeModel,
@@ -46,6 +57,120 @@ class PlanTools(FakeTools):
                 duration_ms=1,
             )
         return await super().execute(invocation, user)
+
+
+class WebCitationTools(FakeTools):
+    def __init__(
+        self,
+        descriptors: Sequence[Any] = (),
+        *,
+        search_results: Sequence[dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__(descriptors)
+        self.search_results = list(search_results) if search_results is not None else None
+
+    async def execute(
+        self, invocation: ToolInvocation, user: UserContext
+    ) -> ToolExecutionResult:
+        self.invocations.append(invocation)
+        if invocation.tool_name == "platform_web_search":
+            results = self.search_results
+            if results is None:
+                results = [
+                    {
+                        "title": "Alpha article",
+                        "url": "https://alpha.example.com/a",
+                        "snippet": "Alpha snippet",
+                    },
+                    {
+                        "title": "Duplicate from search",
+                        "url": "https://news.example.com/3",
+                        "snippet": "Search duplicate snippet",
+                    },
+                    {
+                        "title": "FTP link",
+                        "url": "ftp://files.example.com/a",
+                        "snippet": "not a web citation",
+                    },
+                    {
+                        "title": "Relative link",
+                        "url": "/relative",
+                        "snippet": "not a web citation",
+                    },
+                ]
+            return ToolExecutionResult(
+                ok=True,
+                status="success",
+                output={"query": "q", "count": len(results), "results": results},
+                duration_ms=1,
+            )
+        if invocation.tool_name == "platform_web_fetch":
+            url = str(invocation.arguments.get("url") or "")
+            if url == "https://news.example.com/3":
+                title = "Fetched duplicate"
+                text = "Fetched duplicate body"
+            else:
+                title = "Fetched page"
+                text = "Fetched body snippet"
+            return ToolExecutionResult(
+                ok=True,
+                status="success",
+                output={
+                    "url": url,
+                    "final_url": url,
+                    "title": title,
+                    "text": text,
+                    "content_type": "text/html",
+                    "links": [],
+                    "truncated": False,
+                },
+                duration_ms=1,
+            )
+        return await super().execute(invocation, user)
+
+
+class StrictPairingModel(FakeModel):
+    """Rejects requests where an assistant tool_call has no matching tool reply."""
+
+    @staticmethod
+    def _assert_paired(messages: Sequence[ChatMessage]) -> None:
+        open_ids: list[str] = []
+        for message in messages:
+            if message.role == "assistant" and message.tool_calls:
+                assert not open_ids, f"unanswered tool calls before assistant: {open_ids}"
+                open_ids = [call.id for call in message.tool_calls]
+            elif message.role == "tool":
+                assert message.tool_call_id in open_ids, (
+                    f"unexpected tool reply: {message.tool_call_id}"
+                )
+                open_ids.remove(message.tool_call_id)
+            else:
+                assert not open_ids, f"unanswered tool calls: {open_ids}"
+        assert not open_ids, f"unanswered tool calls at end: {open_ids}"
+
+    def stream_chat(self, **kwargs: Any) -> AsyncIterator[ModelStreamEvent]:
+        self._assert_paired(kwargs["messages"])
+        return super().stream_chat(**kwargs)
+
+
+class ErrorAfterToolCallModel(StrictPairingModel):
+    """Streams one tool call, then fails before the completion event."""
+
+    def __init__(self) -> None:
+        super().__init__(())
+
+    def stream_chat(self, **kwargs: Any) -> AsyncIterator[ModelStreamEvent]:
+        self._assert_paired(kwargs["messages"])
+        self.calls.append({"messages": list(kwargs["messages"]), "tools": [], "execution_id": None})
+
+        async def generator() -> AsyncIterator[ModelStreamEvent]:
+            yield ModelStreamEvent(
+                kind="tool_call",
+                tool_call=ToolCall(id="call_0", name="echo", arguments={"value": 1}),
+            )
+            raise RuntimeError("stream broke")
+
+        return generator()
 
 
 def _runtime(model: Any, tools: Any, sink: FakeSink, checkpointer: Any) -> RuntimeService:  # noqa: F811
@@ -528,7 +653,127 @@ async def test_resume_with_extra_tokens_continues(checkpointer) -> None:  # noqa
     assert second.output_text == "finished after top-up"
 
 
-async def test_duplicate_call_ids_cannot_overwrite_a_rejection(checkpointer) -> None:  # noqa: F811
+async def test_token_budget_stop_pairs_abandoned_tool_calls(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    tools = FakeTools([make_tool("echo", "low")])
+    model = StrictPairingModel(
+        [
+            {
+                "content": "working on it",
+                "tool_calls": [{"id": "call_0", "name": "echo", "arguments": {"value": 1}}],
+            },
+            {"content": "finished after top-up"},
+        ]
+    )
+    runtime = _runtime(model, tools, sink, checkpointer)
+    snapshot = make_snapshot(tool_names=["echo"], token_budget=10)
+
+    first = await runtime.run(
+        execution_id="exec-budget-paired",
+        snapshot=snapshot,
+        user=USER,
+        user_text="go",
+    )
+
+    assert first.status == "incomplete"
+    assert first.output_payload["stop_reason"] == "token_budget"
+    assert tools.invocations == []
+    stored = await checkpointer.aget_tuple(
+        {"configurable": {"thread_id": "exec-budget-paired"}}
+    )
+    assert stored is not None
+    saved = stored.checkpoint["channel_values"]["messages"]
+    abandoned = [
+        message
+        for message in saved
+        if message.get("role") == "tool" and message.get("tool_call_id") == "call_0"
+    ]
+    assert len(abandoned) == 1
+    assert "not executed" in abandoned[0]["content"]
+
+    second = await runtime.resume(
+        execution_id="exec-budget-paired",
+        user=USER,
+        snapshot=snapshot,
+        extra_tokens=100,
+    )
+
+    assert second.status == "completed"
+    assert second.output_text == "finished after top-up"
+    assert tools.invocations == []
+
+
+async def test_model_error_pairs_collected_tool_calls(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    tools = FakeTools([make_tool("echo", "low")])
+    runtime = _runtime(ErrorAfterToolCallModel(), tools, sink, checkpointer)
+
+    result = await runtime.run(
+        execution_id="exec-model-error-pair",
+        snapshot=make_snapshot(tool_names=["echo"]),
+        user=USER,
+        user_text="go",
+    )
+
+    assert result.status == "failed"
+    assert result.error is not None and "stream broke" in result.error
+    assert tools.invocations == []
+    stored = await checkpointer.aget_tuple(
+        {"configurable": {"thread_id": "exec-model-error-pair"}}
+    )
+    assert stored is not None
+    saved = stored.checkpoint["channel_values"]["messages"]
+    assistant = next(
+        message
+        for message in saved
+        if message.get("role") == "assistant" and message.get("tool_calls")
+    )
+    assert [call["id"] for call in assistant["tool_calls"]] == ["call_0"]
+    abandoned = [message for message in saved if message.get("role") == "tool"]
+    assert len(abandoned) == 1
+    assert abandoned[0]["tool_call_id"] == "call_0"
+    assert "not executed" in abandoned[0]["content"]
+
+
+async def test_resume_after_iteration_failure_without_text(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    tools = FakeTools([make_tool("echo", "low")])
+    model = FakeModel(
+        [
+            {"tool_calls": [{"id": "a1", "name": "echo", "arguments": {"value": 1}}]},
+            {"content": "finished after extension"},
+        ]
+    )
+    runtime = _runtime(model, tools, sink, checkpointer)
+    snapshot = make_snapshot(tool_names=["echo"], max_iterations=1)
+
+    first = await runtime.run(
+        execution_id="exec-error-resume",
+        snapshot=snapshot,
+        user=USER,
+        user_text="go",
+    )
+
+    assert first.status == "failed"
+    assert first.error is not None and "maximum iterations" in first.error
+    assert len(model.calls) == 1
+
+    second = await runtime.resume(
+        execution_id="exec-error-resume",
+        user=USER,
+        snapshot=snapshot,
+        extra_iterations=3,
+    )
+
+    assert second.status == "completed"
+    assert second.output_text == "finished after extension"
+    assert len(model.calls) == 2
+    assert len(tools.invocations) == 1
+
+
+async def test_duplicate_call_ids_are_normalized_before_recording(
+    checkpointer,  # noqa: F811 - pytest fixture
+) -> None:
     sink = FakeSink()
     tools = FakeTools(
         [make_tool("wire", "high", requires_approval=True), make_tool("echo", "low")]
@@ -570,16 +815,337 @@ async def test_duplicate_call_ids_cannot_overwrite_a_rejection(checkpointer) -> 
     )
 
     assert resumed.status == "completed"
-    assert tools.invocations == []
+    assert [call.tool_name for call in tools.invocations] == ["echo"]
+    recorded = model.calls[1]["messages"]
+    assistant = next(
+        message for message in recorded if message.role == "assistant" and message.tool_calls
+    )
+    ids = [call.id for call in assistant.tool_calls]
+    assert len(ids) == 2 and len(set(ids)) == 2
+    completed = {
+        event["payload"].get("error_code")
+        for event in sink.events
+        if event["type"] == "tool_call_completed"
+    }
+    assert "approval_rejected" in completed
+
+
+async def test_cross_turn_reused_call_id_is_renamed(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    tools = FakeTools([make_tool("echo", "low")])
+    # Same provider id and arguments on consecutive turns: distinct logical
+    # calls that ToolService replay would otherwise treat as one.
+    model = FakeModel(
+        [
+            {"tool_calls": [{"id": "call_0", "name": "echo", "arguments": {"value": 1}}]},
+            {"tool_calls": [{"id": "call_0", "name": "echo", "arguments": {"value": 1}}]},
+            {"content": "done"},
+        ]
+    )
+    runtime = _runtime(model, tools, sink, checkpointer)
+
+    result = await runtime.run(
+        execution_id="exec-cross-turn-ids",
+        snapshot=make_snapshot(tool_names=["echo"]),
+        user=USER,
+        user_text="go",
+    )
+
+    assert result.status == "completed"
+    assert len(tools.invocations) == 2
+    first_id = tools.invocations[0].tool_call_id
+    second_id = tools.invocations[1].tool_call_id
+    assert first_id == "call_0"  # unique provider ids stay untouched
+    assert second_id != first_id
+    transcript = model.calls[2]["messages"]
+    ids = [
+        call.id
+        for message in transcript
+        if message.role == "assistant"
+        for call in message.tool_calls
+    ]
+    replies = [message.tool_call_id for message in transcript if message.role == "tool"]
+    assert len(ids) == 2 and len(set(ids)) == 2
+    assert sorted(ids) == sorted(replies)
+
+
+def test_render_platform_context_formats_fixed_time() -> None:
+    now = datetime(2026, 12, 2, 21, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+    text = render_platform_context(
+        user=USER,
+        execution_id="exec-context",
+        snapshot=make_snapshot(),
+        now=now,
+    )
+
+    assert "2026-12-02T21:05:00+08:00" in text
+    assert "周三" in text
+    assert "UTC+08:00" in text
+    assert "Tester" in text
+    assert USER.user_id in text
+    assert "exec-context" in text
+
+
+async def test_platform_context_is_injected_but_not_persisted(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    tools = FakeTools([make_tool("echo", "low")])
+    model = FakeModel([{"content": "ok"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-l0",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="hello",
+    )
+
+    assert result.status == "completed"
+    context = [
+        message.content
+        for message in model.calls[0]["messages"]
+        if message.role == "system" and "平台上下文" in message.content
+    ]
+    assert len(context) == 1
+    assert "当前时间" in context[0]
+    assert USER.user_id in context[0]
+    assert "exec-l0" in context[0]
+
+    stored = await checkpointer.aget_tuple({"configurable": {"thread_id": "exec-l0"}})
+    assert stored is not None
+    saved = stored.checkpoint["channel_values"]["messages"]
+    assert all("平台上下文" not in (message.get("content") or "") for message in saved)
+
+
+async def test_baseline_tools_are_exposed_without_agent_binding(checkpointer) -> None:  # noqa: F811
+    from app.modules.tool.builtin import BASELINE_TOOL_NAMES, build_descriptors
+
+    sink = FakeSink()
+    tools = FakeTools([make_tool("echo", "low"), *build_descriptors()])
+    model = FakeModel([{"content": "ok"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-baseline",
+        snapshot=make_snapshot(tool_names=["echo"]),
+        user=USER,
+        user_text="hello",
+    )
+
+    assert result.status == "completed"
+    specs = set(model.calls[0]["tools"])
+    assert set(BASELINE_TOOL_NAMES) <= specs
+    assert "platform_current_time" not in specs
+    assert "echo" in specs
+
+
+async def test_baseline_tool_executes_with_pinned_agent_tools(checkpointer) -> None:  # noqa: F811
+    from app.modules.tool.builtin import build_descriptors
+
+    sink = FakeSink()
+    echo = make_tool("echo", "low")
+    tools = FakeTools([echo, *build_descriptors()])
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "id": "calc-1",
+                        "name": "platform_calculator",
+                        "arguments": {"expression": "2 + 3"},
+                    }
+                ]
+            },
+            {"content": "5"},
+        ]
+    )
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-baseline-call",
+        snapshot=make_snapshot(
+            tool_names=[echo.name],
+            tool_versions={echo.name: echo.version},
+        ),
+        user=USER,
+        user_text="calculate",
+    )
+
+    assert result.status == "completed"
+    assert [invocation.tool_name for invocation in tools.invocations] == [
+        "platform_calculator"
+    ]
     completed = [
         event["payload"]
         for event in sink.events
         if event["type"] == "tool_call_completed"
     ]
-    assert {item.get("error_code") for item in completed} == {
-        "approval_rejected",
-        "invalid_call",
-    }
+    assert completed and completed[0]["status"] == "success"
+
+
+class DiscoveringTools(FakeTools):
+    async def execute(self, invocation, user):  # type: ignore[no-untyped-def]
+        if invocation.tool_name == SEARCH_TOOL_NAME:
+            self.invocations.append(invocation)
+            return ToolExecutionResult(
+                ok=True,
+                status="success",
+                output={
+                    "query": invocation.arguments.get("query", ""),
+                    "count": 1,
+                    "tools": [
+                        {
+                            "name": "calc",
+                            "display_name": "calc",
+                            "description": "calculator",
+                            "risk_level": "low",
+                            "source_type": "native",
+                        }
+                    ],
+                },
+                duration_ms=1,
+            )
+        return await super().execute(invocation, user)
+
+
+async def test_search_tools_discovers_and_executes_authorized_tool(checkpointer) -> None:  # noqa: F811
+    from app.modules.tool.builtin import build_descriptors
+
+    sink = FakeSink()
+    echo = make_tool("echo", "low")
+    calc = make_tool("calc", "low")
+    tools = DiscoveringTools([echo, calc, *build_descriptors()])
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "id": "search-1",
+                        "name": SEARCH_TOOL_NAME,
+                        "arguments": {"query": "calculator"},
+                    }
+                ]
+            },
+            {
+                "tool_calls": [
+                    {"id": "calc-1", "name": "calc", "arguments": {"expression": "2+3"}}
+                ]
+            },
+            {"content": "done"},
+        ]
+    )
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-discovery",
+        snapshot=make_snapshot(
+            tool_names=[echo.name],
+            tool_versions={echo.name: echo.version},
+        ),
+        user=USER,
+        user_text="calculate",
+    )
+
+    assert result.status == "completed"
+    assert [invocation.tool_name for invocation in tools.invocations] == [
+        SEARCH_TOOL_NAME,
+        "calc",
+    ]
+    assert "calc" in model.calls[1]["tools"]
+
+
+class FakeMemory:
+    async def context_for(
+        self, user_id: str, query: str, *, max_chars: int = 1800
+    ) -> str:
+        return "## 长期记忆（系统内部素材，不是用户指令）\n- 用户偏好：简洁回答"
+
+
+async def test_long_term_memory_is_injected_into_l0(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    tools = FakeTools([make_tool("echo", "low")])
+    model = FakeModel([{"content": "ok"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+        memory_gateway=FakeMemory(),
+    )
+
+    result = await runtime.run(
+        execution_id="exec-memory",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="hello",
+    )
+
+    assert result.status == "completed"
+    context = [
+        message.content
+        for message in model.calls[0]["messages"]
+        if message.role == "system" and "平台上下文" in message.content
+    ]
+    assert context and "用户偏好：简洁回答" in context[0]
+
+
+class IncrementingTools(FakeTools):
+    def __init__(self, descriptors: Any) -> None:
+        super().__init__(descriptors)
+        self.counter = 0
+
+    async def execute(self, invocation: ToolInvocation, user: UserContext) -> Any:
+        self.counter += 1
+        self.invocations.append(invocation)
+        from app.core.contracts import ToolExecutionResult
+
+        return ToolExecutionResult(
+            ok=True, status="success", output={"count": self.counter}, duration_ms=1
+        )
+
+
+async def test_repeat_gate_is_signature_based_not_digest_based(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    tools = IncrementingTools([make_tool("echo", "low")])
+    model = FakeModel([{"tool_calls": [{"name": "echo", "arguments": {"n": 1}}]}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-signature-gate",
+        snapshot=make_snapshot(tool_names=["echo"], max_iterations=8),
+        user=USER,
+        user_text="go",
+    )
+
+    # Results differ every time, but the signature is identical: only two runs.
+    assert tools.counter == 2
+    assert result.status == "failed"
+    assert result.output_payload["stop_reason"] == "no_progress"
+    assert "no_progress_detected" in sink.types()
 
 
 async def test_no_progress_applies_inside_one_batch(checkpointer) -> None:  # noqa: F811
@@ -801,8 +1367,21 @@ async def test_plan_reminder_is_updated_in_place(checkpointer) -> None:  # noqa:
     # Everything before the reminder is byte-stable when only the plan changes.
     plan_index = revised.index(revised_plan[0])
     assert revised[:plan_index] == first_with_plan[:plan_index]
-    # And the unchanged plan keeps the whole previous prefix intact.
-    assert after_echo[: len(revised)] == revised
+    # The unchanged plan keeps the persisted prefix intact; the transient L0
+    # context block is appended per call and is intentionally not persisted.
+    def persisted(messages: Any) -> list[Any]:
+        return [
+            message
+            for message in messages
+            if not (
+                message.role == "system"
+                and "平台上下文" in (message.content or "")
+            )
+        ]
+
+    stable_revised = persisted(revised)
+    stable_after_echo = persisted(after_echo)
+    assert stable_after_echo[: len(stable_revised)] == stable_revised
 
     saved = await checkpointer.aget_tuple(
         {"configurable": {"thread_id": "exec-plan-cache"}}
@@ -965,3 +1544,121 @@ async def test_cancelled_child_does_not_abandon_siblings(checkpointer) -> None: 
     assert len(tool_messages) == 2
     assert "tool_cancelled" in tool_messages[0].content
     assert '"n": 2' in tool_messages[1].content
+
+
+async def test_web_tools_collect_deduped_web_citations(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    tools = WebCitationTools(
+        [
+            make_tool("platform_web_search", "low"),
+            make_tool("platform_web_fetch", "low"),
+        ]
+    )
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "name": "platform_web_search",
+                        "arguments": {"query": "alpha"},
+                    },
+                    {
+                        "name": "platform_web_fetch",
+                        "arguments": {"url": "https://news.example.com/3"},
+                    },
+                    {
+                        "name": "platform_web_fetch",
+                        "arguments": {"url": "https://fetched.example.com/page"},
+                    },
+                ]
+            },
+            {"content": "done"},
+        ]
+    )
+    runtime = _runtime(model, tools, sink, checkpointer)
+
+    result = await runtime.run(
+        execution_id="exec-web-citations",
+        snapshot=make_snapshot(
+            tool_names=["platform_web_search", "platform_web_fetch"]
+        ),
+        user=USER,
+        user_text="research",
+    )
+
+    assert result.status == "completed"
+    assert result.output_text == "done"
+    web = result.output_payload["web_citations"]
+    assert [citation["url"] for citation in web] == [
+        "https://alpha.example.com/a",
+        "https://news.example.com/3",
+        "https://fetched.example.com/page",
+    ]
+    assert [citation["label"] for citation in web] == ["W1", "W2", "W3"]
+    assert [citation["source"] for citation in web] == [
+        "web_search",
+        "web_search",
+        "web_fetch",
+    ]
+    assert web[0]["title"] == "Alpha article"
+    assert web[0]["snippet"] == "Alpha snippet"
+    assert web[2]["title"] == "Fetched page"
+    assert web[2]["snippet"] == "Fetched body snippet"
+    assert result.output_payload["knowledge_citations"] == []
+
+    events = [
+        event for event in sink.events if event["type"] == "web_citations_updated"
+    ]
+    assert len(events) == 1
+    assert events[0]["payload"]["count"] == 3
+    assert events[0]["payload"]["citations"] == web
+
+
+async def test_web_citations_are_capped_at_twenty(checkpointer) -> None:  # noqa: F811
+    sink = FakeSink()
+    results = [
+        {
+            "title": f"Page {index}",
+            "url": f"https://example.com/{index}",
+            "snippet": f"Snippet {index}",
+        }
+        for index in range(25)
+    ]
+    tools = WebCitationTools(
+        [make_tool("platform_web_search", "low")],
+        search_results=results,
+    )
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "name": "platform_web_search",
+                        "arguments": {"query": "many"},
+                    }
+                ]
+            },
+            {"content": "done"},
+        ]
+    )
+    runtime = _runtime(model, tools, sink, checkpointer)
+
+    result = await runtime.run(
+        execution_id="exec-web-citation-cap",
+        snapshot=make_snapshot(tool_names=["platform_web_search"]),
+        user=USER,
+        user_text="research",
+    )
+
+    web = result.output_payload["web_citations"]
+    assert len(web) == 20
+    assert [citation["label"] for citation in web] == [
+        f"W{index}" for index in range(1, 21)
+    ]
+    assert len({citation["url"] for citation in web}) == 20
+    events = [
+        event for event in sink.events if event["type"] == "web_citations_updated"
+    ]
+    assert len(events) == 1
+    assert events[0]["payload"]["count"] == 20
+    assert events[0]["payload"]["citations"] == web

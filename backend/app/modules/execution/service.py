@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_settings
@@ -35,7 +36,12 @@ from app.core.logging import get_logger, request_id_var
 from app.infrastructure.database.session import get_session_factory
 from app.modules.execution.environments import ArtifactWorkspace
 from app.modules.execution.events import ExecutionEventBroker, ExecutionEventSink, get_broker
-from app.modules.execution.models import AgentExecution, ApprovalRequest
+from app.modules.execution.models import (
+    AgentExecution,
+    ApprovalRequest,
+    Conversation,
+    Message,
+)
 from app.modules.execution.repository import ExecutionRepository
 from app.modules.execution.schemas import (
     ApprovalOut,
@@ -51,6 +57,7 @@ from app.modules.execution.schemas import (
 from app.modules.execution.tasks import TaskService
 from app.modules.execution.tool_gateway import SessionToolGateway
 from app.modules.execution.verification import TaskVerifier
+from app.modules.memory.service import MemoryService
 from app.modules.permission.service import PermissionService
 from app.modules.runtime.context import render_user_text
 from app.modules.runtime.service import RuntimeResult, RuntimeService
@@ -58,15 +65,127 @@ from app.modules.runtime.service import RuntimeResult, RuntimeService
 logger = get_logger(__name__)
 
 _TASKS: dict[str, asyncio.Task[Any]] = {}
+_SHUTTING_DOWN = False
 _EXECUTION_LOCKS: dict[str, asyncio.Lock] = {}
+_RESUME_LOCKS: dict[str, asyncio.Lock] = {}
+_RESUME_DRAINS: set[asyncio.Task[Any]] = {}
+_TITLE_TASKS: set[asyncio.Task[Any]] = set()
+_MEMORY_TASKS: set[asyncio.Task[Any]] = set()
+
+_TITLE_SYSTEM_PROMPT = (
+    "请用中文概括这段对话的主题，只输出一个不超过20个字符的标题；"
+    "不要引号、标点、解释或“标题：”前缀。"
+)
+_TITLE_MAX_CHARS = 20
+_TITLE_MAX_TOKENS = 512
+_TITLE_TIMEOUT_SECONDS = 15.0
+
+
+def _first_input_line(text: str) -> str:
+    stripped = (text or "").strip()
+    if not stripped:
+        return ""
+    return stripped.splitlines()[0][:120]
+
+
+def _title_placeholders(agent_name: str, current_input: str) -> set[str]:
+    return {"", "新对话", agent_name, _first_input_line(current_input)}
+
+
+def _clean_title(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    line = next((item.strip() for item in text.splitlines() if item.strip()), "")
+    line = line.strip("\"'“”‘’「」『』。．.!！?？,，;；:：")
+    return line.strip()[:_TITLE_MAX_CHARS]
+
+
+def _title_transcript(messages: Sequence[Message]) -> str:
+    lines: list[str] = []
+    for message in messages:
+        if message.role not in {"user", "assistant"}:
+            continue
+        content = (message.content or "").strip()
+        if not content:
+            continue
+        label = "用户" if message.role == "user" else "助手"
+        lines.append(f"{label}: {content[:500]}")
+    return "\n".join(lines)[-4000:]
+
+
+@dataclass(slots=True)
+class _DeferredResume:
+    """A resume that arrived while the execution's worker was still finishing."""
+
+    actor: UserContext
+    decision: dict[str, Any] | None
+    interrupt_id: str | None
+    extra_iterations: int | None = None
+    extra_tokens: int | None = None
+
+
+# One pending auto-resume per execution; later resolutions overwrite earlier ones.
+_DEFERRED_RESUMES: dict[str, _DeferredResume] = {}
+
+# Re-applying an already committed result (shutdown cancellation) must not
+# duplicate the assistant message or terminal event.
+_RESULT_TO_EXECUTION_STATUS: dict[str, str] = {
+    "completed": ExecutionStatus.COMPLETED.value,
+    "incomplete": ExecutionStatus.INCOMPLETE.value,
+    "failed": ExecutionStatus.FAILED.value,
+    "waiting_approval": ExecutionStatus.WAITING_APPROVAL.value,
+}
 
 
 def _execution_lock(execution_id: str) -> asyncio.Lock:
     return _EXECUTION_LOCKS.setdefault(execution_id, asyncio.Lock())
 
 
+def _resume_lock(execution_id: str) -> asyncio.Lock:
+    return _RESUME_LOCKS.setdefault(execution_id, asyncio.Lock())
+
+
+async def _load_owner_context(
+    db: AsyncSession, user_id: str, *, fallback: UserContext
+) -> UserContext:
+    """Load the execution owner for a deferred resume without the request session."""
+
+    try:
+        return await PermissionService(db).load_context(user_id)
+    except Exception:  # noqa: BLE001 - the owner may have been deleted
+        return fallback
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _resume_drain_done(task: asyncio.Task[Any]) -> None:
+    _RESUME_DRAINS.discard(task)
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.error("deferred resume failed", exc_info=error)
+
+
+def _title_task_done(task: asyncio.Task[Any]) -> None:
+    _TITLE_TASKS.discard(task)
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.error("conversation title task failed", exc_info=error)
+
+
+def _memory_task_done(task: asyncio.Task[Any]) -> None:
+    _MEMORY_TASKS.discard(task)
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.error("conversation memory task failed", exc_info=error)
 
 
 def _agent_service(db: AsyncSession) -> AgentLoader:
@@ -713,35 +832,42 @@ class ExecutionService:
         approval.resolved_by = actor.user_id
         approval.comment = comment or None
 
-        remaining = await self.repo.list_pending_approvals(execution.id)
         sink = ExecutionEventSink(self.session_factory, execution.id, broker=self.broker)
         interrupt_id = (approval.payload or {}).get("interrupt_id")
-        if not remaining and execution.status == ExecutionStatus.WAITING_APPROVAL.value:
-            self._schedule(
-                execution.id,
-                owner,
-                mode="resume",
-                decision={"approved": approved, "comment": comment},
-                interrupt_id=interrupt_id,
-            )
-        else:
-            await sink.emit(
-                "approval_resolved",
-                {
-                    "approval_id": approval.id,
-                    "tool_name": approval.tool_name,
-                    "approved": approved,
-                    "comment": comment,
-                    "by": actor.user_id,
-                },
-            )
+        # Serialize the "last approval resolved" decision so two approvals
+        # resolved at once cannot both schedule a resume.
+        async with _resume_lock(execution.id):
+            await self.db.refresh(execution)
+            remaining = await self.repo.list_pending_approvals(execution.id)
+            # The pause commit may not have landed yet (status still RUNNING),
+            # or the worker task may still be finishing; _schedule defers the
+            # resume until that task stops instead of dropping it.
+            if not remaining and execution.status in {
+                ExecutionStatus.RUNNING.value,
+                ExecutionStatus.WAITING_APPROVAL.value,
+            }:
+                self._schedule(
+                    execution.id,
+                    owner,
+                    mode="resume",
+                    decision={"approved": approved, "comment": comment},
+                    interrupt_id=interrupt_id,
+                )
+            else:
+                await sink.emit(
+                    "approval_resolved",
+                    {
+                        "approval_id": approval.id,
+                        "tool_name": approval.tool_name,
+                        "approved": approved,
+                        "comment": comment,
+                        "by": actor.user_id,
+                    },
+                )
         return ApprovalOut.model_validate(approval)
 
     async def _owner_context(self, user_id: str, *, fallback: UserContext) -> UserContext:
-        try:
-            return await PermissionService(self.db).load_context(user_id)
-        except Exception:  # noqa: BLE001 - the owner may have been deleted
-            return fallback
+        return await _load_owner_context(self.db, user_id, fallback=fallback)
 
     # ------------------------------------------------------------------ recovery
 
@@ -778,8 +904,29 @@ class ExecutionService:
     ) -> None:
         if not get_settings().worker_inline:
             return
+        if _SHUTTING_DOWN:
+            logger.warning(
+                "execution scheduling rejected during shutdown",
+                extra={"execution_id": execution_id},
+            )
+            return
         running = _TASKS.get(execution_id)
         if running is not None and not running.done():
+            if mode == "resume":
+                # Never drop a resume just because the worker has not stopped
+                # yet (pause commit or task teardown in flight). The task's
+                # done callback re-checks the paused state and schedules it.
+                _DEFERRED_RESUMES[execution_id] = _DeferredResume(
+                    actor=actor,
+                    decision=dict(decision) if decision is not None else None,
+                    interrupt_id=interrupt_id,
+                    extra_iterations=extra_iterations,
+                    extra_tokens=extra_tokens,
+                )
+                logger.info(
+                    "execution resume deferred until worker stops",
+                    extra={"execution_id": execution_id},
+                )
             return
         task = asyncio.create_task(
             self._execute_task(
@@ -795,10 +942,50 @@ class ExecutionService:
         _TASKS[execution_id] = task
 
         def _cleanup(done: asyncio.Task[Any]) -> None:
-            if _TASKS.get(execution_id) is done:
-                _TASKS.pop(execution_id, None)
+            if _TASKS.get(execution_id) is not done:
+                return
+            _TASKS.pop(execution_id, None)
+            deferred = _DEFERRED_RESUMES.pop(execution_id, None)
+            if deferred is None or _SHUTTING_DOWN:
+                return
+            drain = asyncio.create_task(self._resume_deferred(execution_id, deferred))
+            _RESUME_DRAINS.add(drain)
+            drain.add_done_callback(_resume_drain_done)
 
         task.add_done_callback(_cleanup)
+
+    async def _resume_deferred(
+        self, execution_id: str, deferred: _DeferredResume
+    ) -> None:
+        """Resume once the worker has stopped if the execution is still paused."""
+
+        if _SHUTTING_DOWN:
+            return
+        async with _resume_lock(execution_id):
+            async with self.session_factory() as db:
+                repo = ExecutionRepository(db)
+                execution = await repo.get_execution(execution_id)
+                if execution is None or execution.status not in {
+                    ExecutionStatus.RUNNING.value,
+                    ExecutionStatus.WAITING_APPROVAL.value,
+                }:
+                    return
+                if await repo.list_pending_approvals(execution_id):
+                    return
+                if _SHUTTING_DOWN:
+                    return
+                owner = await _load_owner_context(
+                    db, execution.user_id, fallback=deferred.actor
+                )
+                self._schedule(
+                    execution_id,
+                    owner,
+                    mode="resume",
+                    decision=deferred.decision,
+                    interrupt_id=deferred.interrupt_id,
+                    extra_iterations=deferred.extra_iterations,
+                    extra_tokens=deferred.extra_tokens,
+                )
 
     async def _execute_task(
         self,
@@ -865,6 +1052,7 @@ class ExecutionService:
         await self.db.commit()
 
         sink = ExecutionEventSink(self.session_factory, execution_id, broker=self.broker)
+        result: RuntimeResult | None = None
         try:
             if mode == "start":
                 await sink.emit(
@@ -887,7 +1075,9 @@ class ExecutionService:
                 ) = await self._gateways(stack)
                 history = await self._history(execution)
                 workflow_snapshot = await self._workflow_snapshot_for(execution)
+                snapshot: AgentSnapshot | None = None
                 if workflow_snapshot is not None:
+                    conversation_name = workflow_snapshot.workflow_name
                     from app.modules.workflow.executor import WorkflowRuntime
 
                     runtime = WorkflowRuntime(
@@ -919,6 +1109,7 @@ class ExecutionService:
                     snapshot = await self._pinned_agent_snapshot(
                         loader, execution.agent_id, execution.agent_version_id
                     )
+                    conversation_name = snapshot.agent_name
                     runtime = RuntimeService(
                         model_gateway=model_gateway,
                         tool_gateway=tool_gateway,
@@ -931,6 +1122,7 @@ class ExecutionService:
                         environment_gateway=(
                             self._environment_gateway or ArtifactWorkspace(self.db)
                         ),
+                        memory_gateway=MemoryService(self.session_factory),
                     )
                     if mode == "start":
                         result = await runtime.run(
@@ -952,16 +1144,70 @@ class ExecutionService:
                             extra_tokens=extra_tokens,
                         )
             await self._apply_result(execution_id, result, sink)
+            if result.status == "completed" and execution.conversation_id:
+                self._schedule_conversation_title(
+                    execution_id=execution_id,
+                    conversation_id=execution.conversation_id,
+                    model_gateway=self._model_gateway,
+                    model_config_id=(
+                        snapshot.model.config_id if snapshot is not None else None
+                    ),
+                    agent_name=conversation_name,
+                    current_input=str(
+                        (execution.input_payload or {}).get("input") or ""
+                    ),
+                )
+                self._schedule_memory_extraction(
+                    execution_id=execution_id,
+                    conversation_id=execution.conversation_id,
+                    user_id=execution.user_id,
+                    user_text=execution.input_text,
+                    assistant_text=result.output_text or "",
+                    model_gateway=self._model_gateway,
+                    model_config_id=(
+                        snapshot.model.config_id if snapshot is not None else None
+                    ),
+                )
         except asyncio.CancelledError:
             # Release this worker's transaction before another session writes
             # the terminal status; otherwise SQLite cancels wait on the lock.
             await self.db.rollback()
-            await self._ensure_cancelled(execution_id)
+            if result is not None and _SHUTTING_DOWN:
+                # Shutdown cancelled us after the answer was produced. Finish
+                # committing it instead of discarding it as a cancel; a user
+                # cancellation still wins because it marks the row CANCELLED.
+                await self._persist_result_after_shutdown_cancel(
+                    execution_id, result, sink
+                )
+            else:
+                await self._ensure_cancelled(execution_id)
             raise
         except Exception as exc:  # noqa: BLE001 - any crash marks the execution failed
             logger.exception("execution crashed", extra={"execution_id": execution_id})
             await self.db.rollback()
             await self._ensure_failed(execution_id, str(exc), sink)
+
+    async def _persist_result_after_shutdown_cancel(
+        self, execution_id: str, result: RuntimeResult, sink: ExecutionEventSink
+    ) -> None:
+        """Commit an already-produced result after shutdown cancellation."""
+
+        try:
+            execution = await self.repo.get_execution(execution_id)
+            if execution is None:
+                return
+            await self.db.refresh(execution)
+            if execution.status == ExecutionStatus.CANCELLED.value:
+                return
+            await self._apply_result(execution_id, result, sink)
+        except Exception:  # noqa: BLE001 - never mask the cancellation
+            logger.exception(
+                "failed to persist result during shutdown",
+                extra={"execution_id": execution_id},
+            )
+            await self._ensure_failed(
+                execution_id, "failed to persist result during shutdown", sink
+            )
 
     async def _gateways(
         self, stack: contextlib.AsyncExitStack
@@ -1067,6 +1313,182 @@ class ExecutionService:
             )
         return history
 
+    def _schedule_memory_extraction(
+        self,
+        *,
+        execution_id: str,
+        conversation_id: str,
+        user_id: str,
+        user_text: str,
+        assistant_text: str,
+        model_gateway: ModelGateway | None,
+        model_config_id: str | None,
+    ) -> None:
+        if _SHUTTING_DOWN or not assistant_text.strip():
+            return
+        task = asyncio.create_task(
+            self._extract_conversation_memory(
+                conversation_id=conversation_id,
+                user_id=user_id,
+                user_text=user_text,
+                assistant_text=assistant_text,
+                model_gateway=model_gateway,
+                model_config_id=model_config_id,
+            )
+        )
+        _MEMORY_TASKS.add(task)
+        task.add_done_callback(_memory_task_done)
+
+    async def _extract_conversation_memory(
+        self,
+        *,
+        conversation_id: str,
+        user_id: str,
+        user_text: str,
+        assistant_text: str,
+        model_gateway: ModelGateway | None,
+        model_config_id: str | None,
+    ) -> None:
+        try:
+            async with self.session_factory() as db:
+                gateway = model_gateway or _model_service(db)
+                await MemoryService(self.session_factory).extract_and_store(
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    user_text=user_text,
+                    assistant_text=assistant_text,
+                    model_gateway=gateway,
+                    model_config_id=model_config_id,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - background memory must not leak errors
+            logger.exception(
+                "conversation memory extraction failed",
+                extra={"conversation_id": conversation_id},
+            )
+
+    def _schedule_conversation_title(
+        self,
+        *,
+        execution_id: str,
+        conversation_id: str,
+        model_gateway: ModelGateway | None,
+        model_config_id: str | None,
+        agent_name: str,
+        current_input: str,
+    ) -> None:
+        """Generate a summary title off the completion path."""
+
+        if _SHUTTING_DOWN:
+            return
+        task = asyncio.create_task(
+            self._generate_conversation_title(
+                execution_id=execution_id,
+                conversation_id=conversation_id,
+                model_gateway=model_gateway,
+                model_config_id=model_config_id,
+                agent_name=agent_name,
+                current_input=current_input,
+            )
+        )
+        _TITLE_TASKS.add(task)
+        task.add_done_callback(_title_task_done)
+
+    async def _generate_conversation_title(
+        self,
+        *,
+        execution_id: str,
+        conversation_id: str,
+        model_gateway: ModelGateway | None,
+        model_config_id: str | None,
+        agent_name: str,
+        current_input: str,
+    ) -> None:
+        try:
+            async with self.session_factory() as db:
+                repo = ExecutionRepository(db)
+                conversation = await repo.get_conversation(conversation_id)
+                if conversation is None:
+                    return
+                placeholders = _title_placeholders(agent_name, current_input)
+                if conversation.title not in placeholders:
+                    return
+                # Only the first successful assistant answer owns the title.
+                first_execution_id = await db.scalar(
+                    select(Message.execution_id)
+                    .where(
+                        Message.conversation_id == conversation_id,
+                        Message.role == "assistant",
+                    )
+                    .order_by(Message.created_at.asc(), Message.id.asc())
+                    .limit(1)
+                )
+                if first_execution_id != execution_id:
+                    return
+                rows = await repo.list_messages(conversation_id, limit=20)
+                transcript = _title_transcript(rows)
+                if not transcript:
+                    return
+                gateway = model_gateway or _model_service(db)
+                try:
+                    response = await asyncio.wait_for(
+                        gateway.chat(
+                            model_config_id=model_config_id,
+                            messages=[
+                                ChatMessage(
+                                    role="system", content=_TITLE_SYSTEM_PROMPT
+                                ),
+                                ChatMessage(role="user", content=transcript),
+                            ],
+                            tools=[],
+                            temperature=0.0,
+                            max_tokens=_TITLE_MAX_TOKENS,
+                            execution_id=execution_id,
+                        ),
+                        timeout=_TITLE_TIMEOUT_SECONDS,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - keep the fallback title
+                    logger.warning(
+                        "conversation title generation failed",
+                        extra={
+                            "execution_id": execution_id,
+                            "conversation_id": conversation_id,
+                        },
+                    )
+                    return
+                title = _clean_title(response.message.content)
+                if not title:
+                    return
+                # Re-check the placeholder in the UPDATE so a concurrent user
+                # rename is never overwritten.
+                await db.execute(
+                    update(Conversation)
+                    .where(
+                        Conversation.id == conversation_id,
+                        or_(
+                            *(
+                                Conversation.title == value
+                                for value in placeholders
+                            )
+                        ),
+                    )
+                    .values(title=title)
+                )
+                await db.commit()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - background task must not leak errors
+            logger.exception(
+                "conversation title task failed",
+                extra={
+                    "execution_id": execution_id,
+                    "conversation_id": conversation_id,
+                },
+            )
+
     async def _apply_result(
         self, execution_id: str, result: RuntimeResult, sink: ExecutionEventSink
     ) -> None:
@@ -1081,6 +1503,10 @@ class ExecutionService:
             return
         await self.db.refresh(execution)
         if execution.status == ExecutionStatus.CANCELLED.value:
+            return
+        if execution.status == _RESULT_TO_EXECUTION_STATUS.get(result.status):
+            # A shutdown cancellation re-applies a result whose commit already
+            # landed; do not duplicate the assistant message or terminal event.
             return
 
         execution.token_usage = dict(result.usage or {})
@@ -1232,19 +1658,50 @@ class ExecutionService:
         raise ExecutionError(f"execution {execution_id} did not finish within {timeout}s")
 
 
-async def shutdown_executions() -> None:
+def start_executions() -> None:
+    """Re-open scheduling on process startup (also used by tests)."""
+
+    global _SHUTTING_DOWN
+    _SHUTTING_DOWN = False
+    _DEFERRED_RESUMES.clear()
+
+
+async def shutdown_executions(timeout: float = 5.0) -> None:
     """Cancel in-flight executions and wait for their cleanup before shutdown.
 
     Without this, closing the checkpointer under a running worker can leave a
     database transaction open; the next startup then stalls on the write lock.
+    The wait is bounded: a handler that swallows cancellation must not block
+    process exit forever.
     """
 
+    global _SHUTTING_DOWN
+    _SHUTTING_DOWN = True
+    best_effort = [
+        task
+        for task in (*_TITLE_TASKS, *_MEMORY_TASKS)
+        if not task.done()
+    ]
+    for task in best_effort:
+        task.cancel()
+    if best_effort:
+        await asyncio.wait(best_effort, timeout=1.0)
     tasks = [task for task in _TASKS.values() if not task.done()]
+    tasks.extend(task for task in _RESUME_DRAINS if not task.done())
     for task in tasks:
         task.cancel()
     if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
+        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        for task in pending:
+            logger.error(
+                "execution task ignored cancellation during shutdown",
+                extra={"task": task.get_name()},
+            )
     _TASKS.clear()
+    _RESUME_DRAINS.clear()
+    _TITLE_TASKS.clear()
+    _MEMORY_TASKS.clear()
+    _DEFERRED_RESUMES.clear()
 
 
-__all__ = ["ExecutionService", "shutdown_executions"]
+__all__ = ["ExecutionService", "shutdown_executions", "start_executions"]

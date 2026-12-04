@@ -18,6 +18,7 @@ from app.modules.knowledge.models import (
     EmbeddingRecord,
     KnowledgeBase,
 )
+from app.modules.memory.models import UserMemory
 from app.modules.model.models import ModelConfig, ModelProvider
 from app.modules.permission.models import (
     Permission,
@@ -84,6 +85,7 @@ __all__ = [
     "ToolPermission",
     "ToolVersion",
     "User",
+    "UserMemory",
     "UserRole",
     "Workflow",
     "WorkflowExecution",

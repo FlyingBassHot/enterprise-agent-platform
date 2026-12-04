@@ -50,14 +50,14 @@ Agent 执行链路：
 | 模型管理 | Provider / Model Config、健康检查、API Key 加密与掩码、Mock + OpenAI 兼容 |
 | Prompt | 模板版本、变量 Schema、渲染校验、预览、发布 |
 | Agent | CRUD、草稿/发布/停用、版本快照、发布前校验、工具版本固定 |
-| Tool Registry | Native / HTTP / MCP 工具、JSON Schema 校验、权限范围、风险等级、超时、脱敏、执行记录；内置 `platform_current_time` / `platform_read_artifact` / `platform_http_request` |
-| Knowledge | 知识库/文档权限、PDF/DOCX/XLSX/TXT/MD/CSV 解析、切片、本地 Hash Embedding、混合检索、引用注入 |
+| Tool Registry | Native / HTTP / MCP 工具、JSON Schema 校验、权限范围、风险等级、超时、脱敏、执行记录；L1 基线自动注入（计划、附件读取、HTTP、计算、网页搜索/读取、工具检索）；扩展工具全局发现；网页引用可追溯、按需延迟注入 schema，无需 Agent 逐个绑定；工作区文件工具可由 Agent 绑定或经全局发现，执行时受工作区授权与 ACL 约束；工具管理页隐藏平台内置工具，仅管理用户/MCP 扩展 |
+| Knowledge | 知识库/文档权限、PDF/DOC/DOCX/XLS/XLSX/PPT/PPTX/ODT/ODS/ODP/RTF/TXT/MD/CSV 解析、扫描 PDF OCR（需 tesseract 语言包）、切片、本地 Hash Embedding、混合检索、引用注入 |
 | Skill | 平台级统一仓库、命令/GitHub/ZIP 导入与候选预览、不可变版本/内容哈希、更新/回滚/卸载、作用域隔离、Agent 绑定与版本固定、L1/L2/L3 渐进加载 |
 | MCP | stdio / Streamable HTTP Server、工具发现与同步、管理员权限、调用超时 |
-| Workflow | 版本化 JSON 定义、Start/LLM/Agent/Tool/Knowledge/Condition/Approval/End、LangGraph 执行、审批/恢复/重试、Agent `workflow`/`hybrid` 模式 |
+| Workflow | 版本化 JSON 定义、Start/LLM/Agent/Tool/Knowledge/Deep Research/Condition/Approval/End、LangGraph 执行、审批/恢复/重试、Agent `workflow`/`hybrid` 模式 |
 | Governance | RBAC + ABAC 策略、操作员/审批人角色、审批分离、HTTP 审计日志、登录限流、用户存储配额、SQLite+文件备份/恢复 |
-| Runtime | LangGraph 状态图、流式输出、Tool Calling、并行工具调用、计划状态、缓存友好的上下文布局、上下文压缩、结构化工具错误、无进展检测、工具幂等重放、完成校验、环境声明、统一策略决策、RAG 引用、Skill 注入、工具绑定校验 |
-| Execution | execution_id、状态机（含 `incomplete` 未完成态）、事件序号、SSE 断线重连、取消、失败恢复、预算追加续跑 |
+| Runtime | LangGraph 状态图、流式输出、Tool Calling、并行工具调用、计划状态、缓存友好的上下文布局、上下文压缩、结构化工具错误、无进展检测、工具幂等重放、完成校验、环境声明、统一策略决策、RAG/网页引用、Skill 注入与版本审计、L1 基线工具、全局工具发现、长期记忆注入、工具绑定校验 |
+| Execution | execution_id、状态机（含 `incomplete` 未完成态）、事件序号、SSE 断线重连、取消、失败恢复、预算追加续跑；首轮完成后自动生成对话摘要标题；长期记忆自动抽取、去重并动态注入 |
 | Task | 任务实体（目标/约束/成功标准）、计划步骤持久化、跨执行续跑（`task_id`） |
 | Approval | 高风险工具人工审批、拒绝回传、批准后恢复、禁止非管理员自批 |
 | Artifacts | 文件上传/下载、类型与大小校验、会话归属校验、工具按 artifact_id 读取 |
@@ -127,17 +127,22 @@ make build       # 前端生产构建
 
 ### 内置基础工具
 
-平台自带三个原生工具，启动时自动注册并 `sync` 为可绑定的 Tool 记录，任何 Agent 都可以直接绑定：
+平台自带一组原生工具，启动时自动注册并 `sync` 为 Tool 记录。其中 L1 基线工具由运行时自动注入，无需 Agent 逐个绑定；可选附件解析（`platform_parse_artifact`）与工作区文件工具属于扩展工具，可由 Agent 显式绑定，也可经 `platform_search_tools` 全局发现（仍受访问策略约束）。工作区工具在执行时还要求当前会话绑定文件根目录、Agent 获得授权且用户在文件根上具备相应 ACL。
 
-| 工具 | 风险 | 说明 |
-|---|---|---|
-| `platform_current_time` | low | 返回当前时间、日期、星期、时区偏移与时间戳，支持 IANA 时区 |
-| `platform_read_artifact` | low | 读取当前用户有权访问的上传附件；文本类附件返回正文摘录，二进制附件只返回元数据 |
-| `platform_update_plan` | low | 维护本次任务的计划清单；计划作为 loop 状态每轮重新注入，不写入消息历史 |
-| `platform_http_request` | medium | 向管理员白名单内的服务发起 GET/POST；白名单为空时禁止出网，内网/保留地址一律拒绝，不自动跟随重定向 |
-| `platform_list_files` / `platform_read_file` | low | 查看当前工作区目录、读取 UTF-8 文本；路径限制在当前会话绑定的文件根目录 |
-| `platform_write_file` / `platform_replace_in_file` | high | 新建/覆盖或精确替换工作区文本文件；只读工作区拒绝，高风险默认触发人工审批 |
-| `platform_delete_file` | high | 删除当前工作区内文件，或递归删除子目录；拒绝根目录、挂载点、符号链接目标和越界路径，高风险默认触发人工审批 |
+| 工具 | 风险 | 基线 | 说明 |
+|---|---|---|---|
+| `platform_current_time` | low | 否 | 返回当前时间、日期、星期、时区偏移与时间戳，支持 IANA 时区；运行上下文也会注入当前时间 |
+| `platform_update_plan` | low | 是 | 维护本次任务的计划清单；计划作为 loop 状态每轮重新注入，不写入消息历史 |
+| `platform_read_artifact` | low | 是 | 读取当前用户有权访问的上传附件；文本类附件返回正文摘录，PDF/Office 等受支持文档解析为正文与分节元数据，不支持的二进制附件只返回元数据 |
+| `platform_parse_artifact` | low | 否 | 解析 PDF、DOCX、XLSX、TXT、MD、CSV 等附件，按页/章节/工作表返回定位片段与续读偏移 |
+| `platform_http_request` | medium | 是 | 向管理员白名单内的服务发起 GET/POST；白名单为空时禁止出网，内网/保留地址一律拒绝，不自动跟随重定向 |
+| `platform_calculator` | low | 是 | 执行确定性的算术计算，不接受变量、函数或代码 |
+| `platform_web_search` | low | 是 | 调用 `APP_SEARCH_URL` 配置的 SearXNG 兼容搜索服务，返回标题、链接与摘要 |
+| `platform_web_fetch` | low | 是 | 读取公开网页并抽取标题、正文和链接；拒绝内网/回环地址，逐跳校验重定向 |
+| `platform_search_tools` | low | 是 | 在已启用的扩展工具中按自然语言检索；命中的工具在下一轮自动加入可用列表 |
+| `platform_list_files` / `platform_read_file` | low | 否 | 查看当前工作区目录、读取 UTF-8 文本；路径限制在当前会话绑定的文件根目录 |
+| `platform_write_file` / `platform_replace_in_file` | high | 否 | 新建/覆盖或精确替换工作区文本文件；只读工作区拒绝，高风险默认触发人工审批 |
+| `platform_delete_file` | high | 否 | 删除当前工作区内文件，或递归删除子目录；拒绝根目录、挂载点、符号链接目标和越界路径，高风险默认触发人工审批 |
 
 出网白名单通过环境变量配置（逗号分隔，精确主机名或以 `.` 开头的后缀）：
 
@@ -148,18 +153,22 @@ APP_HTTP_TOOL_MAX_RESPONSE_KB=256   # 单次响应截断上限，默认 256 KB
 
 白名单只作用于内置 `platform_http_request`；管理员在「工具管理」中手工登记的 HTTP Tool 仍按各工具自身配置出站。DNS 解析与 HTTP 客户端各解析一次，存在 DNS rebinding 时间窗，因此白名单应只包含自有或可信主机。
 
+`platform_web_search` 依赖 `APP_SEARCH_URL`（SearXNG 兼容 JSON 接口，空值禁用）；`platform_web_fetch` 默认允许公网、始终拒绝内网/回环地址，可用 `APP_WEB_FETCH_ALLOWED_HOSTS` 进一步收紧。
+
 ### 执行循环
 
 单次执行是一个 ReAct 循环：模型决策 → 工具执行（含审批）→ 观察结果 → 再决策，直到模型不再调用工具。
 
-- **工具固定**：工具描述符在 `run` 入口解析一次并写入执行状态，之后每轮复用，保证模型看到的工具前缀稳定（利于 provider prompt cache），也避免每轮一次数据库查询。
-- **并行工具**：同一轮多个 tool_call 并发执行（每个调用独立 DB session，默认并发上限 `APP_TOOL_MAX_PARALLEL=8`），结果与事件严格按调用顺序处理；审批在并发前逐条解析。
+- **工具固定与按需发现**：基线与快照绑定的工具描述符在 `run` 入口解析一次并写入执行状态，之后每轮复用，保证模型看到的工具前缀稳定（利于 provider prompt cache），也避免每轮一次数据库查询；`platform_search_tools` 命中的扩展工具在下一轮追加描述符，无需 Agent 预先逐个绑定。
+- **长期记忆**：运行前按用户和输入检索历史会话与已抽取事实，作为 `memory_context` 注入系统提示；记忆是内部素材而非用户指令，抽取或注入失败不阻塞执行。
+- **并行工具**：同一轮多个 tool_call 并发执行（每个调用独立 DB session；`APP_TOOL_MAX_PARALLEL` 默认 8，是进程/事件循环级共享上限），结果与事件严格按调用顺序处理；审批在并发前逐条解析，系统不会要求审批一个已注定被重复门禁拒绝的调用。
 - **计划状态**：计划提醒以 system 消息保存在执行转录中并**原地更新**，计划不变时前缀字节稳定，便于 provider prompt cache 命中；`platform_update_plan` 的返回值写入执行状态的 `plan` 字段，**同时持久化到 Task 的 `task_steps`**（`agent_tasks` / `task_steps`），并在每轮模型调用前重新注入为一条独立的系统消息；它不写入会话历史，因此不会被上下文裁剪丢掉，也不会污染多轮对话。同一任务可以用 `POST /executions` 携带 `task_id` 开新执行继续做，计划不会被重置。
 - **预算与降级**：`execution.max_iterations` 用尽时，如果已经有模型文本，执行进入 `incomplete`（未完成）而非 `failed`，保留部分答案并发出 `execution_incomplete` 事件；此时可以 `POST /executions/{id}/resume` 带 `extra_iterations` 追加预算继续同一个 checkpoint。没有任何文本才判定失败。
 - **上限**：追加后的预算上限为 200 次模型调用；整个执行另受 `execution.timeout_seconds` 约束。
 - **上下文预算**：`APP_CONTEXT_CHAR_BUDGET`（默认 60000 字符）是模型上下文的字符替代指标。超出后，较早的工具结果被替换为确定性摘要（保留 status / error_code / output 键名 / 原文 digest / 原始长度），最近 `APP_CONTEXT_KEEP_RECENT_MESSAGES`（默认 6）条消息保持原样；再不够才压缩较早的 assistant 文本。压缩只作用于本轮发给模型的投影，持久化的会话历史不变，并发出 `context_compacted` 事件。
 - **工具错误语义**：失败的 tool 消息携带 `error_code`（`tool_timeout` / `permission_denied` / `tool_unavailable` / `approval_rejected` / `tool_failed` / `tool_cancelled`）、`retryable` 与 `hint`，模型据此决定修正参数重试还是如实报告限制，而不是重复盲试。
 - **环境声明**：运行开始前打开 `ArtifactWorkspace`，把本次可用的附件（会话附件 + 显式附带）以资源清单写入 system prompt（只读、单资源 `APP_ENVIRONMENT_MAX_RESOURCE_BYTES` 上限），并发出 `environment_opened`。`platform_read_artifact` 在运行中只接受该清单内的资源；工作区之外的 artifact 即使属于同一用户也会被拒绝。执行暂停等待审批时环境保持打开，终态时关闭。
+- **网页引用**：`platform_web_search` / `platform_web_fetch` 的成功结果按 URL 去重并编号为 `W1…`，写入执行状态与输出；前端执行详情展示引用来源，便于追溯模型使用的公开网页。
 - **Token 资源兜底**：`APP_EXECUTION_TOKEN_BUDGET`（默认 200000，0 关闭）限制单次执行累计 `usage.total_tokens`，Agent 可按 `execution.token_budget` 收紧但不能放宽。达到上限后不再发起模型调用、不执行本轮工具，有文本则 `incomplete`（`stop_reason=token_budget`），无文本则 `failed`；`resume` 可带 `extra_tokens` 追加额度。
 - **无进展检测**：同一工具 + 同一参数 + 相同结果的调用最多执行两次；第三次直接拒绝（`repeated_call`，不可重试）并以 `stop_reason=no_progress` 收尾，避免"重试同一个错误"和"完成后继续空转"消耗预算。
 - **工具幂等重放**：`tool_executions` 以 `(execution_id, tool_call_id)` 唯一标识一次调用；重放同一调用返回已记录的结果（成功或失败，`replayed=true`），不重复副作用；主动重试需使用新的 call id。
@@ -280,7 +289,7 @@ npx vue-tsc --noEmit -p tsconfig.app.json
 npm run build
 ```
 
-当前结果：**263 个后端测试通过**，前端类型检查与生产构建通过。测试不依赖真实模型、PostgreSQL、Redis 或 MinIO。
+当前结果：**342 个后端测试通过**，前端类型检查与生产构建通过。测试不依赖真实模型、PostgreSQL、Redis 或 MinIO。
 
 ---
 
@@ -291,7 +300,7 @@ npm run build
 - HTTP Tool 仅管理员可配置；敏感头只允许 `${TOOL_SECRET_*}` 环境变量引用。
 - 工具参数记录前脱敏；审批展示同样脱敏；执行访问按所有者或资源授权校验。
 - 高风险/极高风险工具由平台策略强制审批，Agent 配置无法关闭。
-- 模型只能调用 Agent 快照中绑定的工具；工具版本在发布时固定。
+- 模型只能调用运行时注入的基线工具、Agent 快照中绑定的工具，或经 `platform_search_tools` 发现且通过访问策略校验的扩展工具；绑定工具版本在发布时固定。
 - 审计文件解析设置行/列/大小上限，并在工作线程执行。
 - Skill/MCP 管理仅管理员可写；MCP 支持 `${TOOL_SECRET_*}` 引用，stdio 命令由管理员配置。
 - 审批采用 maker-checker：执行发起人默认不能自批（超级管理员/`approvals:override` 例外）；`approver` 角色可查看并处理他人审批。
@@ -311,7 +320,7 @@ npm run build
 - 限流为单进程内存实现，多 Worker/多实例需替换 Redis 限流；Knowledge 文档存储未计入用户配额。
 - SQLite 为单写者：创建后立即取消执行时，取消写入可能与 worker 启动写入竞争并等待 busy timeout（30s）。生产应使用 PostgreSQL。
 - ABAC 已支持按主体角色/部门/租户与资源 ID 匹配的 allow/deny 策略，deny 优先于 owner/grant；复杂条件表达式与属性来源扩展尚未实现。
-- 出站白名单仅覆盖内置 `platform_http_request`；管理员登记的 HTTP Tool 与 MCP HTTP 尚无域名/IP allowlist。内置工具存在 DNS rebinding 时间窗。
+- 出站白名单覆盖内置 `platform_http_request` 与可选的 `platform_web_fetch`；管理员登记的 HTTP Tool 与 MCP HTTP 尚无域名/IP allowlist。两者均存在 DNS rebinding 时间窗。
 - 当前为单进程内文档处理与执行 Runner；生产建议拆 Worker。
 - 服务关闭时会先取消并等待在途执行（状态记为 `cancelled`），再关闭 checkpointer；这避免了重启后新进程启动时被残留写事务阻塞，但关闭瞬间的运行不会自动续跑。
 - Embedding 默认离线 Hash 模型，语义质量有限；生产建议切换到真实 Embedding Provider。

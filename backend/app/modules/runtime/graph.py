@@ -11,7 +11,10 @@ import asyncio
 import hashlib
 import json
 import time
+import weakref
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
@@ -19,6 +22,7 @@ from langgraph.types import interrupt
 from app.core.config import get_settings
 from app.core.contracts import (
     AgentSnapshot,
+    ChatMessage,
     ModelGateway,
     SkillContext,
     ToolCall,
@@ -37,14 +41,120 @@ from app.modules.runtime.context import (
     compact_messages,
     completion_feedback,
     mask_arguments,
+    render_platform_context,
     sync_plan_message,
     to_chat_messages,
     tool_error_content,
     truncate_tool_output,
 )
+from app.modules.tool.builtin import BASELINE_TOOL_NAMES, SEARCH_TOOL_NAME
 
 if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
+
+
+_TOOL_SEMAPHORES: weakref.WeakKeyDictionary[Any, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+
+_WEB_CITATION_TOOLS = frozenset({"platform_web_search", "platform_web_fetch"})
+_MAX_WEB_CITATIONS = 20
+
+
+def _web_citation_url(value: Any) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+        return None
+    return text
+
+
+def _web_citation_title(value: Any, url: str) -> str:
+    title = " ".join(str(value or "").split())
+    if title:
+        return title[:200]
+    try:
+        return urlsplit(url).hostname or url
+    except ValueError:
+        return url
+
+
+def _web_citations_from_tool(name: str, output: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize successful web search/fetch outputs into citation records."""
+
+    citations: list[dict[str, Any]] = []
+    if name == "platform_web_search":
+        results = output.get("results")
+        if not isinstance(results, list):
+            return []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            url = _web_citation_url(item.get("url"))
+            if url is None:
+                continue
+            snippet = " ".join(str(item.get("snippet") or "").split())
+            citations.append(
+                {
+                    "title": _web_citation_title(item.get("title"), url),
+                    "url": url,
+                    "snippet": snippet[:300],
+                    "source": "web_search",
+                }
+            )
+        return citations
+    if name == "platform_web_fetch":
+        url = _web_citation_url(output.get("final_url") or output.get("url"))
+        if url is None:
+            return []
+        snippet = " ".join(str(output.get("text") or "").split())
+        return [
+            {
+                "title": _web_citation_title(output.get("title"), url),
+                "url": url,
+                "snippet": snippet[:300],
+                "source": "web_fetch",
+            }
+        ]
+    return citations
+
+
+def _tool_semaphore(limit: int) -> asyncio.Semaphore:
+    """One semaphore per event loop, shared by every execution on it.
+
+    A per-batch semaphore would multiply the DB pool demand by the number of
+    concurrent executions, so the ceiling must be process/loop wide.
+    """
+
+    loop = asyncio.get_running_loop()
+    semaphore = _TOOL_SEMAPHORES.get(loop)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(max(1, limit))
+        _TOOL_SEMAPHORES[loop] = semaphore
+    return semaphore
+
+
+def _transcript_call_ids(messages: Sequence[dict[str, Any]]) -> set[str]:
+    """Every tool-call id already present in the transcript."""
+
+    used: set[str] = set()
+    for message in messages:
+        if message.get("role") == "assistant":
+            for raw in message.get("tool_calls") or []:
+                if isinstance(raw, dict):
+                    call_id = raw.get("id")
+                else:
+                    call_id = getattr(raw, "id", None)
+                if call_id:
+                    used.add(str(call_id))
+        elif message.get("role") == "tool" and message.get("tool_call_id"):
+            used.add(str(message["tool_call_id"]))
+    return used
 
 
 def _tool_signature(name: str, arguments: Any) -> str:
@@ -159,6 +269,17 @@ def build_agent_graph(
                 },
             )
         chat_messages = to_chat_messages(compacted)
+        chat_messages.append(
+            ChatMessage(
+                role="system",
+                content=render_platform_context(
+                    user=user,
+                    execution_id=execution_id,
+                    snapshot=snapshot,
+                    memory=state.get("memory_context", ""),
+                ),
+            )
+        )
 
         stored = state.get("tool_descriptors")
         if stored is None:
@@ -245,10 +366,51 @@ def build_agent_graph(
         )
 
         text = "".join(text_parts)
+        if tool_calls:
+            # Provider ids are untrusted and must be unique/pairable in the
+            # whole transcript, not just this batch: tool execution replay is
+            # keyed by (execution_id, tool_call_id), so a provider that reuses
+            # an id in a later turn must not alias two distinct calls.
+            used_ids = _transcript_call_ids(messages)
+            normalized_calls: list[ToolCall] = []
+            for index, call in enumerate(tool_calls):
+                call_id = call.id
+                if not call_id or call_id in used_ids:
+                    call_id = f"call_{steps}_{index}"
+                    while call_id in used_ids:
+                        call_id = f"{call_id}_"
+                used_ids.add(call_id)
+                normalized_calls.append(call.model_copy(update={"id": call_id}))
+            tool_calls = normalized_calls
         assistant_message: dict[str, Any] = {"role": "assistant", "content": text}
         if tool_calls:
             assistant_message["tool_calls"] = [call.model_dump() for call in tool_calls]
         messages.append(assistant_message)
+
+        def _abandon_tool_calls(reason: str, *, hint: str, retryable: bool) -> None:
+            """Pair calls we will not execute, so the saved transcript stays valid."""
+
+            for call in tool_calls:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "name": call.name,
+                        "content": truncate_tool_output(
+                            json.dumps(
+                                tool_error_content(
+                                    "cancelled",
+                                    error=reason,
+                                    tool=call.name,
+                                    hint=hint,
+                                    retryable=retryable,
+                                ),
+                                ensure_ascii=False,
+                                default=str,
+                            )
+                        ),
+                    }
+                )
 
         await sink.emit(
             "message_completed",
@@ -270,6 +432,11 @@ def build_agent_graph(
                     "limit": int(token_budget),
                 },
             )
+            _abandon_tool_calls(
+                "tool call not executed: token budget exhausted",
+                hint="额度已用尽，本次调用未执行；补充额度后可重新发起。",
+                retryable=False,
+            )
             return {
                 "messages": messages,
                 "steps": next_steps,
@@ -280,6 +447,11 @@ def build_agent_graph(
                 "usage": usage,
             }
         if error:
+            _abandon_tool_calls(
+                f"tool call not executed: {error}",
+                hint="模型调用失败，本次调用未执行；恢复后重新发起。",
+                retryable=True,
+            )
             return {
                 "messages": messages,
                 "steps": next_steps,
@@ -313,25 +485,34 @@ def build_agent_graph(
         execution_id = state.get("execution_id", "")
         pending: list[dict[str, Any]] = list(state.get("pending_tool_calls") or [])
         messages = list(state.get("messages", []))
-        bound_tools = set(snapshot.tool_names)
+        discovered = list(state.get("discovered_tool_names") or [])
+        bound_tools = set(snapshot.tool_names) | set(discovered)
 
         pinned_versions = dict(snapshot.tool_versions or {})
+        stored_descriptors = [
+            ToolDescriptor.model_validate(raw)
+            for raw in state.get("tool_descriptors") or []
+        ]
         descriptor_map: dict[str, Any] = {}
         plan = list(state.get("plan") or [])
         plan_changed = False
-        last_signature = state.get("last_tool_signature")
-        last_digest = state.get("last_tool_digest")
-        repeat_streak = int(state.get("repeat_streak") or 0)
+        tool_counts = dict(state.get("tool_call_counts") or {})
+        web_citations = list(state.get("web_citations") or [])
+        web_urls = {str(citation.get("url") or "") for citation in web_citations}
+        web_changed = False
+        pending_counts: dict[str, int] = {}
         no_progress = False
         if pending:
             pending_names = {str(call.get("name")) for call in pending}
-            stored = state.get("tool_descriptors") or []
-            for raw in stored:
-                descriptor = ToolDescriptor.model_validate(raw)
+            for descriptor in stored_descriptors:
                 if descriptor.name not in pending_names:
                     continue
-                if pinned_versions and pinned_versions.get(descriptor.name) != descriptor.version:
-                    continue
+                if (
+                    descriptor.name not in BASELINE_TOOL_NAMES
+                    and descriptor.name not in discovered
+                ):
+                    if pinned_versions and pinned_versions.get(descriptor.name) != descriptor.version:
+                        continue
                 descriptor_map[descriptor.name] = descriptor
 
         # Phase 1: resolve every approval before executing anything, so a
@@ -374,7 +555,12 @@ def build_agent_graph(
                 }
                 continue
             signature = _tool_signature(name, call.get("arguments") or {})
-            if signature == last_signature and repeat_streak >= 2:
+            allowed_so_far = (
+                tool_counts.get(signature, 0) + pending_counts.get(signature, 0) + 1
+            )
+            if allowed_so_far > 2:
+                # Mirror the execution gate before prompting: never ask a human
+                # to approve a call the loop is going to refuse.
                 decisions[call_index] = {
                     "approved": False,
                     "comment": "identical tool call repeated without new information",
@@ -382,6 +568,7 @@ def build_agent_graph(
                 }
                 continue
             if policy.effect is not PolicyEffect.REQUIRE_APPROVAL:
+                pending_counts[signature] = pending_counts.get(signature, 0) + 1
                 decisions[call_index] = {"approved": True, "comment": "", "policy": policy}
                 continue
             raw_arguments = dict(call.get("arguments") or {})
@@ -405,7 +592,7 @@ def build_agent_graph(
                         "arguments": safe_arguments,
                         "risk_level": descriptor.risk_level,
                         "approval_key": approval_key,
-                        "policy": policy.model_dump(),
+                        "policy": policy.model_dump(mode="json"),
                     },
                 )
             raw_decision = interrupt(
@@ -416,10 +603,12 @@ def build_agent_graph(
                     "arguments": safe_arguments,
                     "risk_level": descriptor.risk_level,
                     "approval_key": approval_key,
-                    "policy": policy.model_dump(),
+                    "policy": policy.model_dump(mode="json"),
                 }
             )
             decision = _normalize_decision(raw_decision)
+            if decision.get("approved"):
+                pending_counts[signature] = pending_counts.get(signature, 0) + 1
             decisions[call_index] = decision
             await sink.emit(
                 "approval_resolved",
@@ -467,9 +656,10 @@ def build_agent_graph(
                 }
                 continue
             signature = _tool_signature(name, arguments)
-            prior = repeat_streak if signature == last_signature else 0
-            tentative = batch_counts.get(signature, 0) + 1
-            if decision.get("repeated") or prior + tentative > 2:
+            executed_times = tool_counts.get(signature, 0) + batch_counts.get(
+                signature, 0
+            )
+            if decision.get("repeated") or executed_times >= 2:
                 no_progress = True
                 outcomes_by_index[call_index] = {
                     "kind": "denied",
@@ -480,7 +670,7 @@ def build_agent_graph(
                     "hint": "不要再次提交相同调用；更换参数、换工具，或说明无法继续。",
                     "no_progress": True,
                     "signature": signature,
-                    "streak": repeat_streak,
+                    "streak": executed_times,
                 }
                 continue
             if not decision.get("approved"):
@@ -511,7 +701,7 @@ def build_agent_graph(
                 }
                 continue
             # Only calls that will actually execute consume the repeat budget.
-            batch_counts[signature] = tentative
+            batch_counts[signature] = batch_counts.get(signature, 0) + 1
             spec = {
                 "call_index": call_index,
                 "call_id": call_id,
@@ -571,7 +761,7 @@ def build_agent_graph(
                 },
             )
 
-        semaphore = asyncio.Semaphore(max(1, int(settings.tool_max_parallel)))
+        semaphore = _tool_semaphore(int(settings.tool_max_parallel))
 
         async def _invoke_limited(spec: dict[str, Any]) -> tuple[Any, ...]:
             async with semaphore:
@@ -616,7 +806,7 @@ def build_agent_graph(
                         "tool_call_id": outcome["call_id"],
                         "tool_name": outcome["name"],
                         "signature": outcome.get("signature"),
-                        "streak": outcome.get("streak", repeat_streak),
+                        "streak": outcome.get("streak", 0),
                     },
                 )
             content = json.dumps(
@@ -680,12 +870,7 @@ def build_agent_graph(
                 content_obj = tool_error_content(
                     status, error=result_error, output=output, tool=name
                 )
-            digest = _result_digest(content_obj)
-            if signature == last_signature and digest == last_digest:
-                repeat_streak += 1
-            else:
-                repeat_streak = 1
-            last_signature, last_digest = signature, digest
+            tool_counts[signature] = tool_counts.get(signature, 0) + 1
             tool_messages.append(
                 {
                     "role": "tool",
@@ -707,6 +892,44 @@ def build_agent_graph(
                     "error": result_error,
                 },
             )
+            if ok and name in _WEB_CITATION_TOOLS and isinstance(output, dict):
+                for candidate in _web_citations_from_tool(name, output):
+                    if len(web_citations) >= _MAX_WEB_CITATIONS:
+                        break
+                    url = candidate["url"]
+                    if url in web_urls:
+                        continue
+                    web_urls.add(url)
+                    web_citations.append(
+                        {
+                            "label": f"W{len(web_citations) + 1}",
+                            **candidate,
+                        }
+                    )
+                    web_changed = True
+            if ok and name == SEARCH_TOOL_NAME and isinstance(output, dict):
+                wanted = [
+                    str(item.get("name"))
+                    for item in output.get("tools") or []
+                    if isinstance(item, dict) and item.get("name")
+                ]
+                known = {descriptor.name for descriptor in stored_descriptors}
+                new_names = [
+                    candidate
+                    for candidate in dict.fromkeys(wanted)
+                    if candidate not in known
+                ]
+                if new_names:
+                    try:
+                        found = await tool_gateway.describe(new_names, user)
+                    except Exception:  # noqa: BLE001 - stale results are not fatal
+                        found = []
+                    for descriptor in found:
+                        if descriptor.enabled and descriptor.name not in known:
+                            stored_descriptors.append(descriptor)
+                            descriptor_map[descriptor.name] = descriptor
+                            discovered.append(descriptor.name)
+                            known.add(descriptor.name)
             if ok and name == PLAN_TOOL_NAME and isinstance(output, dict):
                 normalized = normalize_plan(output.get("plan"))
                 if normalized is not None and normalized != plan:
@@ -718,13 +941,21 @@ def build_agent_graph(
                         await task_gateway.apply_plan(execution_id, plan)
                     await sink.emit("plan_updated", {"plan": plan})
 
+        if web_changed:
+            await sink.emit(
+                "web_citations_updated",
+                {"citations": web_citations, "count": len(web_citations)},
+            )
         update: dict[str, Any] = {
             "messages": messages + tool_messages,
             "pending_tool_calls": [],
             "error": None,
-            "last_tool_signature": last_signature,
-            "last_tool_digest": last_digest,
-            "repeat_streak": repeat_streak,
+            "tool_call_counts": tool_counts,
+            "web_citations": web_citations,
+            "tool_descriptors": [
+                descriptor.model_dump() for descriptor in stored_descriptors
+            ],
+            "discovered_tool_names": discovered,
         }
         if plan_changed:
             update["plan"] = plan

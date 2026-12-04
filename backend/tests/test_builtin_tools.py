@@ -9,21 +9,32 @@ from typing import Any
 
 import httpx
 import pytest
+from httpx import AsyncClient
+
 from app.core.config import get_settings
 from app.core.contracts import ToolContext, ToolDescriptor, UserContext
 from app.core.exceptions import PermissionDeniedError, ToolError
 from app.core.plan import PLAN_TOOL_NAME
 from app.modules.execution.service import _TASKS
 from app.modules.runtime.checkpoint import close_checkpointer
-from app.modules.tool.builtin import TOOL_NAMES, register_builtin_tools
+from app.modules.tool.builtin import (
+    BASELINE_TOOL_NAMES,
+    SEARCH_TOOL_NAME,
+    TOOL_NAMES,
+    effective_tool_names,
+    register_builtin_tools,
+)
 from app.modules.tool.builtin import http as builtin_http
+from app.modules.tool.builtin import web_fetch as builtin_web_fetch
 from app.modules.tool.builtin.artifacts import parse_artifact_tool, read_artifact_tool
+from app.modules.tool.builtin.calculator import calculator_tool
 from app.modules.tool.builtin.plan import update_plan_tool
+from app.modules.tool.builtin.search import web_search_tool
 from app.modules.tool.builtin.time import current_time_tool
+from app.modules.tool.builtin.web_fetch import web_fetch_tool
 from app.modules.tool.models import Tool
 from app.modules.tool.registry import NativeToolRegistry
 from app.modules.tool.service import ToolService
-from httpx import AsyncClient
 
 API = "/api/v1"
 
@@ -141,6 +152,7 @@ async def test_parse_artifact_returns_located_sections_and_continuation(
     client: AsyncClient, admin: dict[str, str], db
 ) -> None:
     import docx
+
     from app.modules.permission.service import PermissionService
 
     document = docx.Document()
@@ -200,6 +212,98 @@ async def test_parse_artifact_returns_located_sections_and_continuation(
     assert "第二章 极限" in by_locator
     assert by_locator["第一章 函数"].endswith("函数定义。")
     assert "极限定义" in by_locator["第二章 极限"]
+
+
+async def test_read_artifact_parses_docx(
+    client: AsyncClient, admin: dict[str, str], db
+) -> None:
+    import docx
+
+    from app.modules.permission.service import PermissionService
+
+    document = docx.Document()
+    document.add_heading("Finance Policy", level=1)
+    document.add_paragraph("Expense reimbursement requires receipts.")
+    buffer = io.BytesIO()
+    document.save(buffer)
+    upload = await client.post(
+        f"{API}/artifacts",
+        headers=admin,
+        files={
+            "file": (
+                "policy.docx",
+                buffer.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert upload.status_code == 201, upload.text
+    artifact = upload.json()
+
+    permissions = PermissionService(db)
+    user = await permissions.repo.get_user_by_username("admin")
+    assert user is not None
+    actor = await permissions.load_context(user.id)
+
+    output = await read_artifact_tool(
+        {"artifact_id": artifact["id"]},
+        _ctx(actor, tool_name="platform_read_artifact"),
+    )
+
+    assert output["metadata"]["parser"] == "docx"
+    assert "Expense reimbursement requires receipts." in output["content"]
+    assert output["sections"]
+    assert output["sections"][0]["metadata"]["section"] == "Finance Policy"
+    assert output["total_chars"] == len(output["content"])
+
+
+async def test_read_artifact_parses_pdf(
+    client: AsyncClient, admin: dict[str, str], db
+) -> None:
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    from app.modules.permission.service import PermissionService
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=300, height=200)
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    page[NameObject("/Resources")] = DictionaryObject(
+        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})}
+    )
+    stream = DecodedStreamObject()
+    stream.set_data(b"BT /F1 12 Tf 20 100 Td (Hello PDF report) Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    upload = await client.post(
+        f"{API}/artifacts",
+        headers=admin,
+        files={"file": ("report.pdf", buffer.getvalue(), "application/pdf")},
+    )
+    assert upload.status_code == 201, upload.text
+    artifact = upload.json()
+
+    permissions = PermissionService(db)
+    user = await permissions.repo.get_user_by_username("admin")
+    assert user is not None
+    actor = await permissions.load_context(user.id)
+
+    output = await read_artifact_tool(
+        {"artifact_id": artifact["id"]},
+        _ctx(actor, tool_name="platform_read_artifact"),
+    )
+
+    assert output["metadata"]["parser"] == "pdf"
+    assert output["metadata"]["pages"] == 1
+    assert "Hello PDF report" in output["content"]
+    assert output["sections"][0]["metadata"] == {"page": 1}
 
 
 async def test_read_artifact_denies_other_user(
@@ -519,3 +623,141 @@ async def test_builtin_time_tool_runs_end_to_end(
     ]
     assert completed, events.json()
     assert completed[0]["payload"]["status"] in {"success", "completed"}
+
+
+def test_baseline_names_exclude_time_and_preserve_order() -> None:
+    assert "platform_current_time" not in BASELINE_TOOL_NAMES
+    assert list(BASELINE_TOOL_NAMES) == [
+        PLAN_TOOL_NAME,
+        "platform_read_artifact",
+        "platform_http_request",
+        "platform_web_search",
+        "platform_web_fetch",
+        "platform_calculator",
+        SEARCH_TOOL_NAME,
+    ]
+    assert effective_tool_names(["echo", PLAN_TOOL_NAME]) == [
+        *BASELINE_TOOL_NAMES,
+        "echo",
+    ]
+
+
+async def test_calculator_evaluates_and_rejects_unsafe_input() -> None:
+    output = await calculator_tool({"expression": "(1200 * 3) / 7"}, _ctx())
+    assert output["result"] == pytest.approx(514.2857142857143)
+
+    output = await calculator_tool({"expression": "2 ** 3 ** 2"}, _ctx())
+    assert output["result"] == 512
+
+    for expression in ("1 / 0", "2 ** 101", "100000 ** 100", "__import__('os')", "1 +"):
+        with pytest.raises(ToolError):
+            await calculator_tool({"expression": expression}, _ctx())
+
+
+async def test_web_search_requires_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(get_settings(), "search_url", "", raising=False)
+
+    with pytest.raises(ToolError, match="not configured"):
+        await web_search_tool({"query": "hello"}, _ctx())
+
+
+async def test_web_search_normalizes_provider_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SearchResponse:
+        status_code = 200
+        text = ""
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "results": [
+                    {"title": "A", "url": "https://a.test", "content": "alpha"},
+                    {"title": "B", "url": "https://b.test", "snippet": "beta"},
+                    {"title": "no url"},
+                ]
+            }
+
+    class SearchClient:
+        async def __aenter__(self) -> SearchClient:
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            return False
+
+        async def get(self, *args: Any, **kwargs: Any) -> SearchResponse:
+            return SearchResponse()
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "search_url", "http://search.test/search", raising=False)
+    monkeypatch.setattr(settings, "search_api_key", "", raising=False)
+    monkeypatch.setattr(
+        "app.modules.tool.builtin.search.httpx.AsyncClient",
+        lambda *args, **kwargs: SearchClient(),
+    )
+
+    output = await web_search_tool({"query": "hello", "max_results": 5}, _ctx())
+
+    assert output["count"] == 2
+    assert output["results"][0] == {
+        "title": "A",
+        "url": "https://a.test",
+        "snippet": "alpha",
+    }
+    assert output["results"][1]["snippet"] == "beta"
+
+
+async def test_web_fetch_extracts_html(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ipaddress
+
+    class FetchResponse:
+        status_code = 200
+        headers = {"content-type": "text/html; charset=utf-8"}
+        url = "https://example.test/article"
+
+        async def aiter_bytes(self):
+            yield b"<html><head><title>Readable title</title></head><body><main><h1>Hello</h1><p>Useful body text.</p><script>bad()</script><a href='/next'>next</a></main></body></html>"
+
+    class FetchContext:
+        async def __aenter__(self):
+            return FetchResponse()
+
+        async def __aexit__(self, *exc: object) -> bool:
+            return False
+
+    class FetchClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            return False
+
+        def stream(self, *args: Any, **kwargs: Any) -> FetchContext:
+            return FetchContext()
+
+    async def public_addresses(host: str, port: int):
+        return [ipaddress.ip_address("93.184.216.34")]
+
+    monkeypatch.setattr(builtin_web_fetch, "_resolve_addresses", public_addresses)
+    monkeypatch.setattr(builtin_web_fetch, "build_client", lambda timeout: FetchClient())
+
+    output = await web_fetch_tool({"url": "https://example.test/article"}, _ctx())
+    assert output["title"] == "Readable title"
+    assert "Useful body text" in output["text"]
+    assert "bad()" not in output["text"]
+    assert output["links"] == ["https://example.test/next"]
+
+
+async def test_web_fetch_blocks_private_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ipaddress
+
+    async def private_addresses(host: str, port: int):
+        return [ipaddress.ip_address("127.0.0.1")]
+
+    monkeypatch.setattr(builtin_web_fetch, "_resolve_addresses", private_addresses)
+
+    with pytest.raises(ToolError, match="non-public"):
+        await web_fetch_tool({"url": "https://example.test"}, _ctx())

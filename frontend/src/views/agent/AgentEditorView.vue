@@ -5,7 +5,6 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, View } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
-import client from '@/api/client'
 import { agentsApi, knowledgeApi, modelsApi, promptsApi, skillsApi, usersApi, workflowApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
 import type {
@@ -23,17 +22,6 @@ import type {
   WorkflowInfo,
 } from '@/types/api'
 import { formatDate, shortId } from '@/utils/format'
-
-interface ToolOption {
-  id: string
-  name: string
-  display_name: string
-  description: string
-  enabled: boolean
-  risk_level: string
-  source_type: string
-  requires_approval: boolean
-}
 
 const route = useRoute()
 const router = useRouter()
@@ -58,8 +46,6 @@ const promptsLoading = ref(false)
 const promptVersions = ref<PromptVersion[]>([])
 const promptVersionsLoading = ref(false)
 const promptVersionsPromptId = ref('')
-const tools = ref<ToolOption[]>([])
-const toolsLoading = ref(false)
 const knowledgeBases = ref<KnowledgeBaseInfo[]>([])
 const knowledgeLoading = ref(false)
 const skills = ref<SkillInfo[]>([])
@@ -105,17 +91,6 @@ const selectedPromptVersion = computed(() => {
 })
 
 const promptVariables = computed(() => selectedPromptVersion.value?.variables || [])
-
-const selectableTools = computed(() => {
-  const selected = new Set(config.value.tools)
-  return tools.value.filter((tool) => tool.enabled || selected.has(tool.name))
-})
-
-const selectedToolList = computed(() =>
-  config.value.tools
-    .map((toolName) => tools.value.find((tool) => tool.name === toolName))
-    .filter((tool): tool is ToolOption => Boolean(tool)),
-)
 
 const selectableKnowledgeBases = computed(() => {
   const selected = new Set(config.value.knowledge_base_ids)
@@ -190,16 +165,14 @@ function describeError(value: unknown): string {
 async function loadOptions() {
   modelsLoading.value = true
   promptsLoading.value = true
-  toolsLoading.value = true
   knowledgeLoading.value = true
   skillsLoading.value = true
   workflowsLoading.value = true
 
-  const [modelResult, promptResult, toolResult, knowledgeResult, skillResult, workflowResult] =
+  const [modelResult, promptResult, knowledgeResult, skillResult, workflowResult] =
     await Promise.allSettled([
       modelsApi.configs(),
       promptsApi.list(),
-      client.get<ToolOption[]>('/tools').then((response) => response.data),
       knowledgeApi.listBases(),
       skillsApi.list(),
       workflowApi.list(),
@@ -218,9 +191,6 @@ async function loadOptions() {
 
   if (promptResult.status === 'fulfilled') prompts.value = promptResult.value
   promptsLoading.value = false
-
-  if (toolResult.status === 'fulfilled') tools.value = toolResult.value
-  toolsLoading.value = false
 
   if (knowledgeResult.status === 'fulfilled') knowledgeBases.value = knowledgeResult.value
   knowledgeLoading.value = false
@@ -672,47 +642,11 @@ onMounted(async () => {
       <div class="card">
         <div class="section-head">
           <h3>工具</h3>
-          <span class="muted">仅可调用已启用且当前用户有权访问的工具</span>
+          <span class="muted">扩展工具由模型按需发现，无需逐个绑定</span>
         </div>
-        <el-select
-          v-model="config.tools"
-          multiple
-          filterable
-          :loading="toolsLoading"
-          placeholder="选择允许调用的工具"
-          class="full"
-        >
-          <el-option
-            v-for="tool in selectableTools"
-            :key="tool.id"
-            :label="tool.display_name || tool.name"
-            :value="tool.name"
-          >
-            <div class="option-row">
-              <span>{{ tool.display_name || tool.name }}</span>
-              <span class="mono muted">{{ tool.name }}</span>
-              <StatusTag :status="tool.risk_level" />
-              <el-tag v-if="tool.requires_approval" size="small" type="warning" effect="plain">
-                需审批
-              </el-tag>
-              <el-tag v-if="!tool.enabled" size="small" type="info" effect="plain">已停用</el-tag>
-            </div>
-          </el-option>
-        </el-select>
-        <div v-if="selectedToolList.length" class="tool-chips">
-          <div v-for="tool in selectedToolList" :key="tool.name" class="tool-chip">
-            <span class="tool-name">{{ tool.display_name || tool.name }}</span>
-            <span class="mono muted">{{ tool.name }}</span>
-            <StatusTag :status="tool.risk_level" />
-            <el-tag v-if="tool.requires_approval" size="small" type="warning" effect="plain">
-              审批
-            </el-tag>
-            <el-tag v-if="!tool.enabled" size="small" type="info" effect="plain">已停用</el-tag>
-          </div>
-        </div>
-        <div v-if="!toolsLoading && !tools.length" class="inline-hint muted">
-          暂无可用工具。
-        </div>
+        <p class="inline-hint muted">
+          发布时会校验并绑定所选 Skill 依赖的工具。其他扩展工具可在对话中按需发现。
+        </p>
       </div>
 
       <div class="card">
@@ -806,7 +740,10 @@ onMounted(async () => {
             </el-option>
           </el-select>
           <div v-if="!skillsLoading && !skills.length" class="inline-hint muted">
-            暂无 Skill，可先在「Skill 管理」中同步。
+            暂无可用 Skill，可在「Skill 管理」中导入并启用。
+          </div>
+          <div v-else-if="skills.some(skill => !skill.enabled)" class="inline-hint muted">
+            找不到已有的 Skill？请到 <router-link to="/skills">Skill 管理</router-link> 确认它已启用。
           </div>
         </el-form-item>
 

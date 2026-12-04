@@ -256,7 +256,9 @@ async def test_agent_completes_without_tools(checkpointer) -> None:
     assert sink.llm_calls[0].provider == "fake-provider"
     assert sink.llm_calls[0].status == "success"
     assert model.calls[0]["messages"][0].role == "system"
-    assert model.calls[0]["messages"][-1].content == "hi there"
+    assert model.calls[0]["messages"][-2].content == "hi there"
+    assert model.calls[0]["messages"][-1].role == "system"
+    assert "平台上下文" in model.calls[0]["messages"][-1].content
 
 
 async def test_low_risk_tool_call_executes_and_answers(checkpointer) -> None:
@@ -711,6 +713,14 @@ async def test_reused_model_tool_call_id_requires_fresh_approval(checkpointer) -
     )
     assert done.status == "completed"
     assert len(tools.invocations) == 2
+    assert tools.invocations[0].tool_call_id != tools.invocations[1].tool_call_id
+    transcript_ids = [
+        call.id
+        for message in model.calls[-1]["messages"]
+        if message.role == "assistant"
+        for call in message.tool_calls
+    ]
+    assert len(transcript_ids) == len(set(transcript_ids)) == 2
 
 
 async def test_literal_braces_in_prompt_do_not_crash(checkpointer) -> None:

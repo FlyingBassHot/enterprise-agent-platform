@@ -13,7 +13,11 @@ from app.core.logging import RequestContextMiddleware, configure_logging, get_lo
 from app.core.rate_limit import RateLimitMiddleware
 from app.domain_plugins.audit import register as register_audit_plugin
 from app.infrastructure.database.session import check_database, get_session_factory, init_db
-from app.modules.execution.service import ExecutionService, shutdown_executions
+from app.modules.execution.service import (
+    ExecutionService,
+    shutdown_executions,
+    start_executions,
+)
 from app.modules.permission.service import PermissionService
 from app.modules.runtime.checkpoint import close_checkpointer
 from app.modules.skill.import_service import SkillImportService
@@ -32,6 +36,7 @@ async def lifespan(app: FastAPI):
         raise RuntimeError(
             "APP_WORKER_INLINE=false requires an external worker; none is bundled in this build"
         )
+    start_executions()
     await init_db()
     async with get_session_factory()() as db:
         service = PermissionService(db)
@@ -54,7 +59,7 @@ async def lifespan(app: FastAPI):
             logger.info("recovered stale executions", extra={"event": "recovery"})
     logger.info("application started", extra={"event": "startup"})
     yield
-    await shutdown_executions()
+    await shutdown_executions(timeout=3.0)
     await close_checkpointer()
     logger.info("application stopped", extra={"event": "shutdown"})
 

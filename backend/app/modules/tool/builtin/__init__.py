@@ -7,12 +7,13 @@ allowlisted service). Handlers are code; the API can never install one.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 
-from app.core.contracts import ToolDescriptor
+from app.core.contracts import AgentSnapshot, ToolDescriptor
 from app.core.plan import PLAN_STATUSES, PLAN_TOOL_NAME
 from app.modules.tool.builtin.artifacts import parse_artifact_tool, read_artifact_tool
+from app.modules.tool.builtin.calculator import calculator_tool
 from app.modules.tool.builtin.files import (
     delete_file_tool,
     list_files_tool,
@@ -22,7 +23,10 @@ from app.modules.tool.builtin.files import (
 )
 from app.modules.tool.builtin.http import http_request_tool
 from app.modules.tool.builtin.plan import update_plan_tool
+from app.modules.tool.builtin.search import web_search_tool
 from app.modules.tool.builtin.time import current_time_tool
+from app.modules.tool.builtin.tool_search import search_tools_tool
+from app.modules.tool.builtin.web_fetch import web_fetch_tool
 
 TOOL_NAMES = (
     "platform_current_time",
@@ -35,6 +39,24 @@ TOOL_NAMES = (
     "platform_write_file",
     "platform_replace_in_file",
     "platform_delete_file",
+    "platform_calculator",
+    "platform_web_search",
+    "platform_web_fetch",
+    "platform_search_tools",
+)
+
+SEARCH_TOOL_NAME = "platform_search_tools"
+
+# L1 baseline: code-owned capabilities every Agent gets unless the platform
+# disables the descriptor. Time is deliberately absent: it is L0 context.
+BASELINE_TOOL_NAMES = (
+    PLAN_TOOL_NAME,
+    "platform_read_artifact",
+    "platform_http_request",
+    "platform_web_search",
+    "platform_web_fetch",
+    "platform_calculator",
+    SEARCH_TOOL_NAME,
 )
 
 _CALLABLE = Callable[[dict[str, Any], Any], Awaitable[Any]]
@@ -62,9 +84,32 @@ _READ_ARTIFACT_OUTPUT: dict[str, Any] = {
         "content": {"type": ["string", "null"]},
         "truncated": {"type": "boolean"},
         "total_chars": {"type": "integer"},
+        "sections": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer"},
+                    "text": {"type": "string"},
+                    "truncated": {"type": "boolean"},
+                    "metadata": {"type": "object"},
+                },
+                "required": ["index", "text", "truncated", "metadata"],
+            },
+        },
+        "metadata": {"type": "object"},
         "note": {"type": "string"},
     },
-    "required": ["artifact_id", "filename", "size", "content", "truncated", "total_chars"],
+    "required": [
+        "artifact_id",
+        "filename",
+        "size",
+        "content",
+        "truncated",
+        "total_chars",
+        "sections",
+        "metadata",
+    ],
 }
 
 _PARSE_ARTIFACT_OUTPUT: dict[str, Any] = {
@@ -124,6 +169,87 @@ _HTTP_OUTPUT: dict[str, Any] = {
         "truncated": {"type": "boolean"},
     },
     "required": ["status", "url", "content_type", "location", "text", "truncated"],
+}
+
+_CALCULATOR_OUTPUT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "expression": {"type": "string"},
+        "result": {"type": ["number", "integer"]},
+    },
+    "required": ["expression", "result"],
+}
+
+_SEARCH_OUTPUT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "query": {"type": "string"},
+        "count": {"type": "integer"},
+        "results": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "url": {"type": "string"},
+                    "snippet": {"type": "string"},
+                },
+                "required": ["title", "url", "snippet"],
+            },
+        },
+    },
+    "required": ["query", "count", "results"],
+}
+
+_WEB_FETCH_OUTPUT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "url": {"type": "string"},
+        "final_url": {"type": "string"},
+        "title": {"type": "string"},
+        "content_type": {"type": "string"},
+        "text": {"type": "string"},
+        "links": {"type": "array", "items": {"type": "string"}},
+        "truncated": {"type": "boolean"},
+    },
+    "required": [
+        "url",
+        "final_url",
+        "title",
+        "content_type",
+        "text",
+        "links",
+        "truncated",
+    ],
+}
+
+_SEARCH_TOOLS_OUTPUT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "query": {"type": "string"},
+        "count": {"type": "integer"},
+        "tools": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "display_name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "risk_level": {"type": "string"},
+                    "source_type": {"type": "string"},
+                },
+                "required": [
+                    "name",
+                    "display_name",
+                    "description",
+                    "risk_level",
+                    "source_type",
+                ],
+            },
+        },
+    },
+    "required": ["query", "count", "tools"],
 }
 
 
@@ -222,8 +348,11 @@ def build_descriptors() -> list[ToolDescriptor]:
         ToolDescriptor(
             name="platform_read_artifact",
             description=(
-                "读取用户上传的附件内容。文本类附件（txt/md/csv 等）返回正文摘录，"
-                "二进制附件只返回元数据。只能读取当前用户有权访问的附件。"
+                "读取用户上传的附件内容。文本类附件（txt/md/csv 等）返回正文摘录；"
+                "PDF 与 Office 文档（doc/docx/xls/xlsx/ppt/pptx/odt/ods/odp/rtf 等）"
+                "解析为正文，并返回按页/表/幻灯片/章节划分的 sections 与 metadata，"
+                "正文受 max_chars 限制；不支持的二进制附件只返回元数据。"
+                "只能读取当前用户有权访问的附件。"
             ),
             input_schema={
                 "type": "object",
@@ -239,7 +368,7 @@ def build_descriptors() -> list[ToolDescriptor]:
                         "minimum": 500,
                         "maximum": 20000,
                         "default": 8000,
-                        "description": "返回正文的最大字符数",
+                        "description": "返回正文的最大字符数；sections 内文本合计同样受限",
                     },
                 },
                 "required": ["artifact_id"],
@@ -258,8 +387,8 @@ def build_descriptors() -> list[ToolDescriptor]:
             name="platform_parse_artifact",
             description=(
                 "解析当前执行环境中的用户上传附件，支持 PDF、DOCX、XLSX、TXT、MD、CSV，"
-                "返回带页码、章节或工作表定位的文本片段。结果有长度上限；用 section_start "
-                "和 char_offset 继续读取。扫描件没有文本层时需要 OCR，当前不支持。"
+                "返回带页码、章节、工作表或幻灯片定位的文本片段。用 section_start "
+                "和 char_offset 继续读取。配置 OCR 后可尝试识别扫描 PDF。"
                 "只能解析当前用户有权访问的附件。"
             ),
             input_schema={
@@ -477,6 +606,137 @@ def build_descriptors() -> list[ToolDescriptor]:
             requires_approval=False,
             enabled=True,
         ),
+        ToolDescriptor(
+            name="platform_calculator",
+            description=(
+                "执行确定性的算术计算。支持数字、括号以及 + - * / // % ** 运算符；"
+                "不接受变量、函数或代码。需要精确计算时使用本工具。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "expression": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "description": "算术表达式，例如 (1200 * 3) / 7",
+                    }
+                },
+                "required": ["expression"],
+                "additionalProperties": False,
+            },
+            output_schema=_CALCULATOR_OUTPUT,
+            version="1.0.0",
+            source_type="native",
+            risk_level="low",
+            timeout_seconds=5,
+            permission_scope=[],
+            requires_approval=False,
+            enabled=True,
+        ),
+        ToolDescriptor(
+            name="platform_web_search",
+            description=(
+                "通过平台配置的搜索服务检索网页，返回标题、链接和摘要。"
+                "需要最新信息或外部资料时使用；没有搜索结果或服务未配置时如实说明。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "description": "搜索关键词或问题",
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10,
+                        "description": "返回条数，默认由平台配置决定",
+                    },
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+            output_schema=_SEARCH_OUTPUT,
+            version="1.0.0",
+            source_type="native",
+            risk_level="low",
+            timeout_seconds=20,
+            permission_scope=[],
+            requires_approval=False,
+            enabled=True,
+        ),
+        ToolDescriptor(
+            name="platform_web_fetch",
+            description=(
+                "读取公开网页并抽取标题、正文和链接，用于搜索结果的后续阅读与引用。"
+                "只允许公网地址；遇到登录墙、二进制内容或私有地址会失败。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "minLength": 8,
+                        "maxLength": 2048,
+                        "description": "要读取的 http/https 网页地址",
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "minimum": 500,
+                        "maximum": 30000,
+                        "description": "返回正文最大字符数",
+                    },
+                },
+                "required": ["url"],
+                "additionalProperties": False,
+            },
+            output_schema=_WEB_FETCH_OUTPUT,
+            version="1.0.0",
+            source_type="native",
+            risk_level="low",
+            timeout_seconds=25,
+            permission_scope=[],
+            requires_approval=False,
+            enabled=True,
+        ),
+        ToolDescriptor(
+            name=SEARCH_TOOL_NAME,
+            description=(
+                "在平台已启用的扩展工具中检索。需要某项外部能力但工具列表里没有时，"
+                "先用本工具查找；命中工具会在下一轮自动加入可用工具列表。"
+                "查询用自然语言描述任务，不要用它调用业务工具。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "description": "描述需要的能力或任务，例如：查询订单数据库",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10,
+                        "description": "最多返回多少个候选工具",
+                    },
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+            output_schema=_SEARCH_TOOLS_OUTPUT,
+            version="1.0.0",
+            source_type="native",
+            risk_level="low",
+            timeout_seconds=5,
+            permission_scope=[],
+            requires_approval=False,
+            enabled=True,
+        ),
     ]
 
 
@@ -492,7 +752,24 @@ def tool_handlers() -> dict[str, _CALLABLE]:
         "platform_write_file": write_file_tool,
         "platform_replace_in_file": replace_in_file_tool,
         "platform_delete_file": delete_file_tool,
+        "platform_calculator": calculator_tool,
+        "platform_web_search": web_search_tool,
+        "platform_web_fetch": web_fetch_tool,
+        SEARCH_TOOL_NAME: search_tools_tool,
     }
+
+
+def effective_tool_names(bound: Sequence[str]) -> list[str]:
+    """Baseline first, then Agent-bound tools, without duplicates."""
+
+    return list(dict.fromkeys([*BASELINE_TOOL_NAMES, *bound]))
+
+
+def with_baseline_tools(snapshot: AgentSnapshot) -> AgentSnapshot:
+    names = effective_tool_names(snapshot.tool_names)
+    if names == list(snapshot.tool_names):
+        return snapshot
+    return snapshot.model_copy(update={"tool_names": names})
 
 
 def register_builtin_tools(registry: _ToolRegistry) -> list[ToolDescriptor]:
@@ -518,9 +795,12 @@ def register(registry: Any = None) -> list[ToolDescriptor]:
 
 
 __all__ = [
+    "BASELINE_TOOL_NAMES",
     "TOOL_NAMES",
     "build_descriptors",
+    "effective_tool_names",
     "register",
     "register_builtin_tools",
     "tool_handlers",
+    "with_baseline_tools",
 ]

@@ -31,6 +31,7 @@ from app.core.contracts import (
     VerifierGateway,
 )
 from app.core.logging import get_logger
+from app.modules.memory.service import MemoryService
 from app.modules.runtime.checkpoint import get_checkpointer
 from app.modules.runtime.context import (
     AgentState,
@@ -38,6 +39,7 @@ from app.modules.runtime.context import (
     build_initial_messages,
 )
 from app.modules.runtime.graph import build_agent_graph
+from app.modules.tool.builtin import with_baseline_tools
 
 logger = get_logger(__name__)
 
@@ -71,6 +73,7 @@ class RuntimeService:
         task_gateway: TaskGateway | None = None,
         verifier_gateway: VerifierGateway | None = None,
         environment_gateway: EnvironmentGateway | None = None,
+        memory_gateway: MemoryService | None = None,
     ) -> None:
         self.model_gateway = model_gateway
         self.tool_gateway = tool_gateway
@@ -80,6 +83,7 @@ class RuntimeService:
         self.task_gateway = task_gateway
         self.verifier_gateway = verifier_gateway
         self.environment_gateway = environment_gateway
+        self.memory_gateway = memory_gateway
         self._checkpointer = checkpointer
 
     async def _resolve_checkpointer(self) -> Any:
@@ -154,6 +158,15 @@ class RuntimeService:
         user_text: str = "",
         variables: dict[str, Any] | None = None,
     ) -> RuntimeResult:
+        snapshot = with_baseline_tools(snapshot)
+        memory_context = ""
+        if self.memory_gateway is not None:
+            try:
+                memory_context = await self.memory_gateway.context_for(
+                    user.user_id, user_text
+                )
+            except Exception:  # noqa: BLE001 - memory must not block a run
+                logger.exception("failed to load long-term memory")
         skills = await self._resolve_skills(snapshot, user, user_text)
         if skills:
             # L2 accounting: record exactly which immutable versions entered
@@ -252,6 +265,8 @@ class RuntimeService:
             "final_output": None,
             "error": None,
             "tool_descriptors": [descriptor.model_dump() for descriptor in descriptors],
+            "discovered_tool_names": [],
+            "memory_context": memory_context,
             "max_iterations": int(
                 snapshot.max_iterations or settings.execution_max_iterations
             ),
@@ -261,9 +276,7 @@ class RuntimeService:
             "verification_issues": [],
             "verification_attempts": 0,
             "environment": environment.model_dump() if environment else None,
-            "last_tool_signature": None,
-            "last_tool_digest": None,
-            "repeat_streak": 0,
+            "tool_call_counts": {},
             "token_budget": snapshot.token_budget,
             "usage": {},
             "knowledge_citations": [
@@ -277,6 +290,7 @@ class RuntimeService:
                 }
                 for index, chunk in enumerate(chunks, start=1)
             ],
+            "web_citations": [],
         }
         checkpointer = await self._resolve_checkpointer()
         graph = self._graph(snapshot, user, checkpointer, skills)
@@ -321,7 +335,14 @@ class RuntimeService:
             # Raising the budget before resuming is what turns an exhausted run
             # into progress instead of an immediate second stop. The graph ended
             # on the agent node, so re-enter through "tools" to schedule it again.
-            updates: dict[str, Any] = {"stop_reason": None, "final_output": None}
+            # `error` must be cleared too: a max_iterations stop without partial
+            # text stores one, and both routing functions end the graph on it.
+            updates: dict[str, Any] = {
+                "stop_reason": None,
+                "final_output": None,
+                "error": None,
+                "pending_tool_calls": [],
+            }
             if self.task_gateway is not None:
                 try:
                     fresh_plan = await self.task_gateway.steps_for_execution(execution_id)
@@ -450,6 +471,7 @@ class RuntimeService:
             "steps": state.get("steps", 0),
             "tool_calls": last_assistant.get("tool_calls") or [],
             "knowledge_citations": state.get("knowledge_citations") or [],
+            "web_citations": state.get("web_citations") or [],
             "plan": state.get("plan") or [],
             "verification": {
                 "status": verification_status or "skipped",

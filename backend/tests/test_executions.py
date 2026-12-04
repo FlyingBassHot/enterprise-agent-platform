@@ -8,10 +8,16 @@ from fastapi import Depends
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.contracts import ChatMessage, ChatResult, Usage
 from app.infrastructure.database.session import get_db
 from app.main import app
 from app.modules.execution.router import get_execution_service
-from app.modules.execution.service import _TASKS, ExecutionService
+from app.modules.execution.service import (
+    _MEMORY_TASKS,
+    _TASKS,
+    _TITLE_TASKS,
+    ExecutionService,
+)
 from app.modules.runtime.checkpoint import close_checkpointer
 from tests.test_agents import create_agent, create_model_config, create_prompt
 from tests.test_runtime import (
@@ -44,6 +50,16 @@ async def _cleanup_runtime_state():
         task.cancel()
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
+    title_tasks = [task for task in _TITLE_TASKS if not task.done()]
+    for task in title_tasks:
+        task.cancel()
+    if title_tasks:
+        await asyncio.gather(*title_tasks, return_exceptions=True)
+    memory_tasks = [task for task in _MEMORY_TASKS if not task.done()]
+    for task in memory_tasks:
+        task.cancel()
+    if memory_tasks:
+        await asyncio.gather(*memory_tasks, return_exceptions=True)
     app.dependency_overrides.pop(get_execution_service, None)
     await close_checkpointer()
 
@@ -64,6 +80,90 @@ def install_runtime():
         return model, tools, loader
 
     return _install
+
+
+class TitleFakeModel(FakeModel):
+    """Execution model that also answers title-summary chat calls."""
+
+    def __init__(
+        self,
+        script,
+        *,
+        title: str = "",
+        error: bool = False,
+    ) -> None:
+        super().__init__(script)
+        self.title = title
+        self.error = error
+        self.title_calls: list[dict] = []
+        self.title_attempted = asyncio.Event()
+
+    async def chat(
+        self,
+        *,
+        model_config_id,
+        messages,
+        tools=(),
+        temperature=None,
+        max_tokens=None,
+        execution_id=None,
+    ) -> ChatResult:
+        self.title_attempted.set()
+        self.title_calls.append(
+            {
+                "model_config_id": model_config_id,
+                "messages": list(messages),
+                "tools": list(tools),
+                "max_tokens": max_tokens,
+                "execution_id": execution_id,
+            }
+        )
+        if self.error:
+            raise RuntimeError("title model failed")
+        return ChatResult(
+            message=ChatMessage(role="assistant", content=self.title),
+            usage=Usage(),
+        )
+
+
+async def _wait_for_conversation_title(
+    client: AsyncClient,
+    headers: dict[str, str],
+    conversation_id: str,
+    expected: str,
+    *,
+    timeout: float = 5.0,
+) -> str:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    seen = ""
+    while loop.time() < deadline:
+        response = await client.get(
+            f"{API}/conversations/{conversation_id}", headers=headers
+        )
+        assert response.status_code == 200, response.text
+        seen = response.json()["title"]
+        if seen == expected:
+            return seen
+        await asyncio.sleep(0.02)
+    raise AssertionError(
+        f"conversation title never became {expected!r}; last={seen!r}"
+    )
+
+
+async def _wait_for_title_tasks(execution_id: str) -> None:
+    """Wait until the execution worker has scheduled and finished its title task."""
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5.0
+    while loop.time() < deadline:
+        worker = _TASKS.get(execution_id)
+        if worker is None or worker.done():
+            break
+        await asyncio.sleep(0)
+    tasks = [task for task in _TITLE_TASKS if not task.done()]
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _wait_for_status(
@@ -437,3 +537,299 @@ async def test_token_budget_is_resumable(
 
     finished = await _wait_for_status(client, admin, execution["id"], {"completed"})
     assert finished["output_text"] == "partial answer"
+
+
+async def test_shutdown_is_bounded_for_stubborn_tasks(client: AsyncClient) -> None:
+    from app.modules.execution.service import (
+        _TASKS,
+        shutdown_executions,
+        start_executions,
+    )
+
+    async def stubborn() -> None:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.3)
+
+    task = asyncio.create_task(stubborn())
+    _TASKS["stubborn-test"] = task
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await shutdown_executions(timeout=0.1)
+    elapsed = loop.time() - started
+
+    assert elapsed < 1.0
+    start_executions()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    _TASKS.pop("stubborn-test", None)
+
+
+async def test_resolve_before_pause_commit_resumes(
+    client: AsyncClient,
+    admin: dict[str, str],
+    install_runtime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_apply_locked = ExecutionService._apply_result_locked
+    pause_blocked = asyncio.Event()
+    release_pause = asyncio.Event()
+    blocked = False
+
+    async def blocking_apply_locked(self, execution_id, result, sink):
+        nonlocal blocked
+        if result.status == "waiting_approval" and not blocked:
+            blocked = True
+            pause_blocked.set()
+            await release_pause.wait()
+        return await real_apply_locked(self, execution_id, result, sink)
+
+    monkeypatch.setattr(
+        ExecutionService, "_apply_result_locked", blocking_apply_locked
+    )
+
+    model = FakeModel(
+        [
+            {"tool_calls": [{"name": "wire", "arguments": {"amount": 1}}]},
+            {"content": "resumed after approval"},
+        ]
+    )
+    install_runtime(
+        model=model,
+        tools=FakeTools([make_tool("wire", "high", requires_approval=True)]),
+        loader=FakeLoader(make_snapshot(tool_names=["wire"])),
+    )
+
+    execution = await _create_execution(client, admin, input="needs approval")
+    await asyncio.wait_for(pause_blocked.wait(), 5)
+
+    # The worker has created the approval but has not committed the pause yet.
+    detail = (
+        await client.get(f"{API}/executions/{execution['id']}", headers=admin)
+    ).json()
+    assert detail["status"] == "running"
+    approval = next(
+        item for item in detail["approvals"] if item["status"] == "pending"
+    )
+    approved = await client.post(
+        f"{API}/approvals/{approval['id']}/approve",
+        headers=admin,
+        json={"comment": "ok"},
+    )
+    assert approved.status_code == 200, approved.text
+
+    release_pause.set()
+    finished = await _wait_for_status(
+        client, admin, execution["id"], {"completed"}, timeout=10
+    )
+    assert finished["output_text"] == "resumed after approval"
+    assert len(model.calls) == 2
+
+
+async def test_resolve_while_task_running_resumes(
+    client: AsyncClient,
+    admin: dict[str, str],
+    install_runtime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_apply = ExecutionService._apply_result
+    pause_committed = asyncio.Event()
+    release_task = asyncio.Event()
+    held = False
+
+    async def blocking_apply(self, execution_id, result, sink):
+        nonlocal held
+        await real_apply(self, execution_id, result, sink)
+        if result.status == "waiting_approval" and not held:
+            held = True
+            pause_committed.set()
+            await release_task.wait()
+
+    monkeypatch.setattr(ExecutionService, "_apply_result", blocking_apply)
+
+    model = FakeModel(
+        [
+            {"tool_calls": [{"name": "wire", "arguments": {"amount": 1}}]},
+            {"content": "resumed after approval"},
+        ]
+    )
+    install_runtime(
+        model=model,
+        tools=FakeTools([make_tool("wire", "high", requires_approval=True)]),
+        loader=FakeLoader(make_snapshot(tool_names=["wire"])),
+    )
+
+    execution = await _create_execution(client, admin, input="needs approval")
+    await asyncio.wait_for(pause_committed.wait(), 5)
+
+    # The pause is committed but the worker task is still running.
+    detail = (
+        await client.get(f"{API}/executions/{execution['id']}", headers=admin)
+    ).json()
+    assert detail["status"] == "waiting_approval"
+    approval = next(
+        item for item in detail["approvals"] if item["status"] == "pending"
+    )
+    approved = await client.post(
+        f"{API}/approvals/{approval['id']}/approve",
+        headers=admin,
+        json={"comment": "ok"},
+    )
+    assert approved.status_code == 200, approved.text
+
+    release_task.set()
+    finished = await _wait_for_status(
+        client, admin, execution["id"], {"completed"}, timeout=10
+    )
+    assert finished["output_text"] == "resumed after approval"
+    assert len(model.calls) == 2
+
+
+async def test_shutdown_cancel_during_result_apply_preserves_output(
+    client: AsyncClient,
+    admin: dict[str, str],
+    install_runtime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.execution.service import shutdown_executions, start_executions
+
+    real_apply = ExecutionService._apply_result
+    applying = asyncio.Event()
+    calls = 0
+
+    async def blocking_apply(self, execution_id, result, sink):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            applying.set()
+            # Shutdown cancels this await; the result already exists.
+            await asyncio.Event().wait()
+        return await real_apply(self, execution_id, result, sink)
+
+    monkeypatch.setattr(ExecutionService, "_apply_result", blocking_apply)
+
+    install_runtime(
+        model=FakeModel([{"content": "preserve me"}]), tools=FakeTools()
+    )
+    execution = await _create_execution(client, admin, input="finish")
+    await asyncio.wait_for(applying.wait(), 5)
+
+    try:
+        await shutdown_executions(timeout=2)
+    finally:
+        start_executions()
+
+    assert calls == 2
+    finished = await _wait_for_status(
+        client, admin, execution["id"], {"completed"}, timeout=5
+    )
+    assert finished["output_text"] == "preserve me"
+    events = (
+        await client.get(f"{API}/executions/{execution['id']}/events", headers=admin)
+    ).json()
+    types = [event["type"] for event in events]
+    assert "execution_completed" in types
+    assert "execution_cancelled" not in types
+
+
+async def test_completed_exchange_generates_summary_title(
+    client: AsyncClient,
+    admin: dict[str, str],
+    install_runtime,
+) -> None:
+    model = TitleFakeModel(
+        [{"content": "这是回答"}],
+        title="“预算讨论”。",
+    )
+    install_runtime(model=model, loader=FakeLoader(make_snapshot()))
+
+    execution = await _create_execution(
+        client, admin, input="帮我分析预算\n详细一点"
+    )
+    finished = await _wait_for_status(
+        client, admin, execution["id"], {"completed"}
+    )
+    assert finished["output_text"] == "这是回答"
+
+    title = await _wait_for_conversation_title(
+        client, admin, execution["conversation_id"], "预算讨论"
+    )
+    assert title == "预算讨论"
+    assert len(title) <= 20
+    title_calls = [
+        item
+        for item in model.title_calls
+        if "标题" in item["messages"][0].content
+    ]
+    assert title_calls
+    call = title_calls[0]
+    assert call["tools"] == []
+    assert call["max_tokens"] is not None and call["max_tokens"] <= 512
+    assert call["messages"][0].role == "system"
+    assert "标题" in call["messages"][0].content
+    assert call["messages"][1].role == "user"
+
+
+@pytest.mark.parametrize("error,title", [(True, ""), (False, "")])
+async def test_title_failure_keeps_first_line_fallback(
+    client: AsyncClient,
+    admin: dict[str, str],
+    install_runtime,
+    error: bool,
+    title: str,
+) -> None:
+    model = TitleFakeModel(
+        [{"content": "answer"}],
+        title=title,
+        error=error,
+    )
+    install_runtime(model=model, loader=FakeLoader(make_snapshot()))
+
+    execution = await _create_execution(client, admin, input="失败标题\n细节")
+    await _wait_for_status(client, admin, execution["id"], {"completed"})
+    await asyncio.wait_for(model.title_attempted.wait(), 5)
+    await _wait_for_title_tasks(execution["id"])
+
+    conversation = await client.get(
+        f"{API}/conversations/{execution['conversation_id']}", headers=admin
+    )
+    assert conversation.status_code == 200, conversation.text
+    assert conversation.json()["title"] == "失败标题"
+
+
+async def test_custom_conversation_title_is_not_overwritten(
+    client: AsyncClient,
+    admin: dict[str, str],
+    install_runtime,
+    db: AsyncSession,
+) -> None:
+    from app.modules.execution.repository import ExecutionRepository
+
+    snapshot = make_snapshot()
+    conversation = await ExecutionRepository(db).create_conversation(
+        agent_id=snapshot.agent_id,
+        user_id="someone",
+        title="自定义标题",
+    )
+    await db.commit()
+
+    model = TitleFakeModel([{"content": "answer"}], title="不应出现")
+    install_runtime(model=model, loader=FakeLoader(snapshot))
+
+    execution = await _create_execution(
+        client,
+        admin,
+        conversation_id=conversation.id,
+        input="新问题",
+    )
+    await _wait_for_status(client, admin, execution["id"], {"completed"})
+    await _wait_for_title_tasks(execution["id"])
+
+    fetched = await client.get(
+        f"{API}/conversations/{conversation.id}", headers=admin
+    )
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["title"] == "自定义标题"
+    assert model.title_calls == []

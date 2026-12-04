@@ -3,8 +3,12 @@ from __future__ import annotations
 import csv
 import io
 import re
+import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from glob import glob
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -16,6 +20,16 @@ _MIME_TO_KIND = {
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
     "application/vnd.ms-excel.sheet.macroenabled.12": "xlsx",
+    "application/msword": "doc",
+    "application/vnd.ms-excel": "xls",
+    "application/vnd.ms-powerpoint": "ppt",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+    "application/vnd.oasis.opendocument.text": "odt",
+    "application/vnd.oasis.opendocument.spreadsheet": "ods",
+    "application/vnd.oasis.opendocument.presentation": "odp",
+    "application/rtf": "rtf",
+    "application/x-rtf": "rtf",
+    "text/rtf": "rtf",
     "text/plain": "txt",
     "text/markdown": "md",
     "text/x-markdown": "md",
@@ -25,9 +39,17 @@ _MIME_TO_KIND = {
 
 _EXT_TO_KIND = {
     ".pdf": "pdf",
+    ".doc": "doc",
     ".docx": "docx",
+    ".xls": "xls",
     ".xlsx": "xlsx",
     ".xlsm": "xlsx",
+    ".ppt": "ppt",
+    ".pptx": "pptx",
+    ".odt": "odt",
+    ".ods": "ods",
+    ".odp": "odp",
+    ".rtf": "rtf",
     ".txt": "txt",
     ".md": "md",
     ".markdown": "md",
@@ -36,6 +58,36 @@ _EXT_TO_KIND = {
 
 _MAX_SHEET_ROWS = 5000
 _MAX_CELL_CHARS = 2000
+
+# LibreOffice filter targets. Presentations go through PDF so slide boundaries
+# come from the PDF page count; everything else lands on a parser we already own.
+_CONVERSION_TARGETS = {
+    "doc": "docx",
+    "odt": "docx",
+    "rtf": "docx",
+    "xls": "xlsx",
+    "ods": "xlsx",
+    "ppt": "pdf",
+    "pptx": "pdf",
+    "odp": "pdf",
+}
+_PRESENTATION_KINDS = frozenset({"ppt", "pptx", "odp"})
+_SOFFICE_TIMEOUT_SECONDS = 120
+
+# Reject corrupt uploads before handing them to LibreOffice: it happily imports
+# arbitrary bytes as plain text, which would otherwise pass as a document.
+_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_ZIP_MAGIC = b"PK\x03\x04"
+_VALID_SIGNATURES: dict[str, tuple[str, ...]] = {
+    "doc": ("ole2", "zip", "rtf"),
+    "odt": ("zip",),
+    "rtf": ("rtf",),
+    "xls": ("ole2", "zip"),
+    "ods": ("zip",),
+    "ppt": ("ole2", "zip"),
+    "pptx": ("zip",),
+    "odp": ("zip",),
+}
 
 
 @dataclass(frozen=True)
@@ -78,6 +130,182 @@ def _section_text(sections: list[ParsedSection]) -> str:
     return "\n\n".join(section.text for section in sections if section.text.strip())
 
 
+def _soffice_binary() -> str:
+    binary = shutil.which("soffice") or shutil.which("libreoffice")
+    if not binary:
+        raise DocumentParseError(
+            "LibreOffice (soffice) is required to read this format; install it "
+            "or convert the file to PDF, DOCX or XLSX first"
+        )
+    return binary
+
+
+def _looks_like_signature(data: bytes, signature: str) -> bool:
+    if signature == "ole2":
+        return data.startswith(_OLE2_MAGIC)
+    if signature == "zip":
+        return data.startswith(_ZIP_MAGIC)
+    if signature == "rtf":
+        head = data[:8]
+        if head.startswith(b"\xef\xbb\xbf"):
+            head = head[3:]
+        return head.lstrip(b" \t\r\n").startswith(b"{\\rtf")
+    return False
+
+
+def _validate_source_signature(kind: str, data: bytes) -> None:
+    accepted = _VALID_SIGNATURES.get(kind)
+    if accepted and not any(_looks_like_signature(data, item) for item in accepted):
+        raise DocumentParseError(
+            f"File does not look like a valid {kind.upper()} document; "
+            "export it to PDF, DOCX, XLSX or PPTX and retry"
+        )
+
+
+def _convert_with_soffice(data: bytes, source_suffix: str, target: str) -> bytes:
+    binary = _soffice_binary()
+    with tempfile.TemporaryDirectory(prefix="agent-doc-") as tmp:
+        root = Path(tmp)
+        source = root / f"source{source_suffix}"
+        source.write_bytes(data)
+        output_dir = root / "out"
+        output_dir.mkdir()
+        profile = root / "profile"
+        profile.mkdir()
+        command = [
+            binary,
+            "--headless",
+            "--norestore",
+            "--invisible",
+            "--nodefault",
+            "--nolockcheck",
+            f"-env:UserInstallation={profile.resolve().as_uri()}",
+            "--convert-to",
+            target,
+            "--outdir",
+            str(output_dir),
+            str(source),
+        ]
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                timeout=_SOFFICE_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise DocumentParseError(
+                f"LibreOffice timed out after {_SOFFICE_TIMEOUT_SECONDS}s converting "
+                f"{source_suffix} to {target}; reduce the file size or convert it manually"
+            ) from exc
+        except OSError as exc:
+            raise DocumentParseError(f"Failed to run LibreOffice: {exc}") from exc
+        converted = output_dir / f"source.{target}"
+        if completed.returncode != 0 or not converted.is_file():
+            raw_detail = completed.stderr or completed.stdout or b""
+            detail = raw_detail.decode("utf-8", "replace").strip()[-300:]
+            raise DocumentParseError(
+                f"LibreOffice could not convert {source_suffix} to {target}; "
+                "the file may be corrupt or password-protected"
+                + (f" ({detail})" if detail else "")
+            )
+        return converted.read_bytes()
+
+
+def _parse_converted(kind: str, data: bytes) -> ParsedDocument:
+    target = _CONVERSION_TARGETS[kind]
+    converted = _convert_with_soffice(data, f".{kind}", target)
+    if target == "docx":
+        parsed = _parse_docx(converted)
+    elif target == "xlsx":
+        parsed = _parse_xlsx(converted)
+    else:
+        parsed = _parse_pdf(converted)
+    if not parsed.text.strip():
+        raise DocumentParseError(
+            f"No extractable text from {kind.upper()}; the file may be corrupt, "
+            "encrypted or contain only images"
+        )
+    if kind in _PRESENTATION_KINDS:
+        sections = [
+            ParsedSection(
+                text=section.text,
+                metadata={"slide": number},
+            )
+            for number, section in enumerate(parsed.sections, start=1)
+        ]
+        return ParsedDocument(
+            text=_section_text(sections),
+            sections=sections,
+            metadata={"parser": kind, "slides": len(sections), "converted_to": target},
+        )
+    return ParsedDocument(
+        text=parsed.text,
+        sections=parsed.sections,
+        metadata={**parsed.metadata, "parser": kind, "converted_to": target},
+    )
+
+
+def _ocr_pdf(data: bytes, page_count: int) -> list[ParsedSection]:
+    """Best-effort OCR for scanned PDFs; returns one section per rendered page."""
+
+    settings = get_settings()
+    if not settings.ocr_enabled:
+        return []
+    pdftoppm = shutil.which("pdftoppm")
+    tesseract = shutil.which("tesseract")
+    if not pdftoppm or not tesseract:
+        return []
+    pages = min(page_count, max(1, int(settings.ocr_max_pages)))
+    with tempfile.TemporaryDirectory(prefix="agent-ocr-") as tmp:
+        root = Path(tmp)
+        source = root / "source.pdf"
+        source.write_bytes(data)
+        prefix = root / "page"
+        try:
+            rendered = subprocess.run(
+                [
+                    pdftoppm,
+                    "-png",
+                    "-r",
+                    str(max(72, int(settings.ocr_dpi))),
+                    "-f",
+                    "1",
+                    "-l",
+                    str(pages),
+                    str(source),
+                    str(prefix),
+                ],
+                capture_output=True,
+                timeout=120,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        if rendered.returncode != 0:
+            return []
+        sections: list[ParsedSection] = []
+        for image in sorted(glob(str(prefix) + "*.png")):
+            try:
+                ocr = subprocess.run(
+                    [tesseract, image, "stdout", "-l", settings.ocr_languages, "--psm", "6"],
+                    capture_output=True,
+                    timeout=60,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if ocr.returncode != 0:
+                continue
+            text = ocr.stdout.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            match = re.search(r"-(\d+)\.png$", image)
+            page = int(match.group(1)) if match else len(sections) + 1
+            sections.append(ParsedSection(text=text, metadata={"page": page, "ocr": True}))
+        return sections
+
+
 def _parse_pdf(data: bytes) -> ParsedDocument:
     from pypdf import PdfReader
 
@@ -99,10 +327,16 @@ def _parse_pdf(data: bytes) -> ParsedDocument:
         raise
     except Exception as exc:  # noqa: BLE001 - third-party parsers raise many types
         raise DocumentParseError(f"Failed to parse PDF: {exc}") from exc
+    metadata: dict[str, Any] = {"parser": "pdf", "pages": page_count}
+    if not any(section.text.strip() for section in sections):
+        ocr_sections = _ocr_pdf(data, page_count)
+        if ocr_sections:
+            sections = ocr_sections
+            metadata["ocr"] = True
     return ParsedDocument(
         text=_section_text(sections),
         sections=sections,
-        metadata={"parser": "pdf", "pages": page_count},
+        metadata=metadata,
     )
 
 
@@ -266,6 +500,9 @@ def parse_document(
         return _parse_docx(data)
     if kind == "xlsx":
         return _parse_xlsx(data)
+    if kind in _CONVERSION_TARGETS:
+        _validate_source_signature(kind, data)
+        return _parse_converted(kind, data)
     text = _decode_text(data)
     if kind == "md":
         return _parse_markdown(text)

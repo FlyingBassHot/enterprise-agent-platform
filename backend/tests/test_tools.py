@@ -777,3 +777,60 @@ async def test_developer_cannot_create_http_tools(
         },
     )
     assert response.status_code == 403
+
+
+async def test_tool_search_is_global_and_respects_access(clean_db) -> None:
+    service = ToolService(clean_db)
+
+    def make_tool(name: str, source: str, server_id: str | None, description: str) -> Tool:
+        return Tool(
+            name=name,
+            display_name=name,
+            description=description,
+            source_type=source,
+            enabled=True,
+            config={"server_id": server_id} if server_id else {},
+            input_schema={},
+            output_schema={},
+            risk_level="low",
+            timeout_seconds=5,
+            permission_scope=[],
+            requires_approval=False,
+            sensitive_fields=[],
+        )
+
+    clean_db.add_all(
+        [
+            make_tool("mcp__s1__bound", "mcp", "s1", "bound order tool"),
+            make_tool("mcp__s1__sibling", "mcp", "s1", "order lookup sibling"),
+            make_tool("mcp__s2__other", "mcp", "s2", "order other server"),
+            make_tool("native_bound", "native", None, "order native tool"),
+            Tool(
+                name="scoped_tool",
+                display_name="scoped_tool",
+                description="order scoped tool",
+                source_type="native",
+                enabled=True,
+                config={},
+                input_schema={},
+                output_schema={},
+                risk_level="low",
+                timeout_seconds=5,
+                permission_scope=["audit:read"],
+                requires_approval=False,
+                sensitive_fields=[],
+            ),
+        ]
+    )
+    await clean_db.flush()
+
+    result = await service._search_tools({"query": "order"}, _actor())
+
+    names = {item["name"] for item in result["tools"]}
+    assert names == {
+        "mcp__s1__bound",
+        "mcp__s1__sibling",
+        "mcp__s2__other",
+        "native_bound",
+    }
+    assert "scoped_tool" not in names

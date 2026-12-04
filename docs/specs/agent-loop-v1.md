@@ -101,6 +101,24 @@ START → agent(decide) ──有 tool_calls──→ tools(act) → agent …
 - Schema 非法 → `ToolService` 校验失败 → `error_code=tool_failed`，带 `hint`
 - 两种情况都**不**中断循环，模型有机会自纠。
 
+**L0 平台上下文**：每次模型调用在转录末尾追加一个 system 块，包含本地时间/日期/星期/时区、用户身份与角色、执行 ID、Agent 名称与版本。该块只用于本次调用，不写入 checkpoint；计划提醒仍按原位更新，因此持久化前缀保持稳定。时间类事实不再要求模型调用工具。
+
+**Provider 响应守卫**：非 JSON 的 chat 响应、非 `text/event-stream` 的流式响应、完全没有 `data:` 事件或不含 choices 的流，一律以 `ModelError` 失败，禁止把错误中间层解释为“空答案成功”。
+
+**L1 基线工具**：每次执行的有效工具集 = `BASELINE_TOOL_NAMES` ∪ `discovered_tool_names`。基线为 `update_plan` / `read_artifact` / `http_request` / `web_search` / `web_fetch` / `calculator`，所有 Agent 默认可用，不需要逐条绑定；旧快照中的 `tool_names` 仅作为兼容预加载，不再构成授权边界。基线 descriptor 不参与 `snapshot.tool_versions` 的版本过滤（版本随平台代码）。基线调用同样经过权限、审批、超时与审计。
+
+基线不提供 per-Agent 开关：它是平台标准库，而不是可选插件。工具管理页只展示扩展工具（MCP、HTTP、领域插件）；Agent 编辑器不提供基线勾选。
+
+**网页读取**：`platform_web_fetch` 读取公开网页并抽取标题、正文、链接；仅允许公网地址，重定向逐跳重新校验，限制响应大小与正文字符数。`platform_web_search` 依赖 `APP_SEARCH_URL` 指向的 SearXNG 兼容 JSON 服务。
+
+**网页引用**：成功的 `platform_web_search` / `platform_web_fetch` 输出会规范化成 `web_citations`，按 URL 去重、最多 20 条，随 `web_citations_updated` 事件和最终 `output_payload` 返回；前端分组展示可点击来源。知识引用保持不变。
+
+**扫描 PDF OCR**：文本提取为空时，使用 `pdftoppm` + `tesseract` 对前 N 页 OCR（`APP_OCR_*` 配置）。默认语言 `eng`；中文扫描件需安装 `chi_sim` 语言包并设置 `APP_OCR_LANGUAGES=chi_sim+eng`。
+
+**工具发现（`platform_search_tools`）**：这是控制面工具，不是业务工具。候选范围是平台所有启用扩展工具，按用户权限过滤；基线工具不参与检索，也不再要求 Agent 逐个绑定。检索在进程内用轻量词法打分（名称/描述，中英文 token），返回 top-k 精简结果；命中的工具写入本次执行的 `discovered_tool_names`，下一轮模型调用才注入完整 schema。整个过程不额外调用 LLM，也不遍历全量工具目录。
+
+**长期记忆 v2**：每次执行开始时读取两类记忆并注入 L0：① `user_memories` 中自动抽取的稳定事实/偏好/目标（按用户隔离、指纹去重）；② 最近的会话记忆（标题、首条用户消息、最近助手回答），按当前问题轻量排序。用户询问“我的画像/我是谁/关于我”等时扩大召回并附带常见主题。抽取在每轮完成后异步进行，不阻塞执行；无用户 CRUD，也不提供记忆管理接口。
+
 ---
 
 ## 6. 终止判定（顺序固定）
@@ -187,12 +205,16 @@ Environment 回答"这次运行在什么环境里工作"，Tool 回答"能做什
 
 **不变量 I11**：Agent 配置只能增加审批要求，不能降低平台风险下限。
 **不变量 I12**：策略拒绝不执行工具、不产生副作用，并以结构化 `error_code` 回给模型。
-**不变量 I16**：同一轮内的 `tool_call_id` 必须唯一；重复 id 一律以 `invalid_call` 拒绝，不得覆盖已有裁决。
+**不变量 I16**：写入 transcript 的 `tool_call_id` 必须唯一（空/重复在摄取时改写）；裁决按调用索引存储，任何 id 都不能覆盖其它调用的裁决。
 **不变量 I13**：同一工具 + 同参数（签名）只允许执行两次；第三次不执行，以 `no_progress` 收尾。门禁在执行前按签名计数，因此比"结果也相同"更严格；被拒绝/策略拒绝的调用不消耗该预算。同一批与跨轮均生效。
 **不变量 I14**：同一 `(execution_id, tool_call_id)` 只产生一条执行记录；重放返回记录的结果（成功或失败），不重复副作用；主动重试必须使用新的 call id。
 **不变量 I15**：达到 token 上限后不再发起模型调用；Agent 配置只能收紧平台上限，不能放宽。
-**不变量 I17**：同一批 tool_call 并发执行（受 `tool_max_parallel` 限流）；tool 消息、`tool_call_completed`、计划更新严格按调用顺序处理；审批在任何执行之前逐条解析；任一子调用异常不会遗弃仍在运行的兄弟调用。
+**不变量 I17**：同一批 tool_call 并发执行（`tool_max_parallel` 为进程/事件循环级共享上限，而非每批）；tool 消息、`tool_call_completed`、计划更新严格按调用顺序处理；审批在任何执行之前逐条解析；任一子调用异常不会遗弃仍在运行的兄弟调用。
 **不变量 I18**：计划提醒在转录中唯一，且位置固定；计划不变时投影前缀逐字节稳定。
+**不变量 I20**：L0 平台上下文每次模型调用实时注入且不进入 checkpoint；provider 的非 JSON/非 SSE/空流响应必须显式失败，不得记为成功。
+**不变量 I21**：基线工具自动进入每次执行的有效工具集，无需 Agent 绑定；其 descriptor 不受快照版本过滤，但仍执行权限、审批、超时与审计策略。基线没有 per-Agent 开关，工具管理面不展示基线。
+**不变量 I22**：工具发现面向所有启用扩展工具，但必须按用户权限过滤；发现结果不直接执行，完整 schema 仅在下一轮注入，且仍受权限、审批、超时与审计约束。
+**不变量 I23**：长期记忆按用户隔离，自动抽取并按指纹去重；记忆注入只作为上下文素材，不得覆盖系统规则，也不暴露用户管理接口。
 
 ## 8. 观察与错误契约
 
@@ -215,7 +237,7 @@ Environment 回答"这次运行在什么环境里工作"，Tool 回答"能做什
 `tool_not_bound` `invalid_call` `approval_rejected` `tool_cancelled` `tool_failed`
 （映射见 `runtime/context.py: ERROR_GUIDANCE`）。
 
-已知残余：一轮内出现重复 `tool_call_id` 时，我们以 `invalid_call` fail-closed，但会向 provider 回两条共享同一 id 的 tool 消息，OpenAI 兼容端点可能拒绝下一轮。该输入本身违反协议；拒绝执行优先于兼容性。
+`tool_call_id` 由 provider 提供，不可信：空 id 或同轮重复 id 会在写入 assistant 消息前被改写为唯一 id（`call_{step}_{index}`），保证 transcript 可配对；阶段一的 `invalid_call` 校验保留为防御，正常情况下不再触发。
 
 **不变量 I4**：每个 `tool_call` 必有配对的 tool 消息，包括被拒绝、未绑定、超时、异常分支。
 
@@ -322,7 +344,7 @@ Verifier 通过 `VerifierGateway` 注入，runtime 不 import 领域模块；实
 进程关闭时：取消所有在途执行任务 → 等待其清理（终态落库、事件写完）→ 关闭 checkpointer。
 顺序不可交换：先关 checkpointer 会让仍在写事务的 worker 留下锁，下一次启动的 `sync_native` 会阻塞。
 
-**不变量 I19**：关闭完成后不存在仍在运行的执行任务；在途执行以 `cancelled` 落库。
+**不变量 I19**：关闭完成后不存在仍在运行的执行任务；在途执行以 `cancelled` 落库。等待有上限（默认 5s），吞掉取消的 handler 会被记录为错误而不是阻塞退出；关闭开始后新的调度请求被拒绝。
 
 ## 13. 故障分支矩阵（Benchmark，已由 `tests/test_fault_scenarios.py` 覆盖）
 
@@ -364,3 +386,14 @@ Verifier 通过 `VerifierGateway` 注入，runtime 不 import 领域模块；实
 | 2026-12-02 | 并行工具执行（按调用顺序处理结果、并发上限）；计划提醒改为转录内原地更新，稳定 prompt cache 前缀 |
 | 2026-12-02 | 并发审查修复：拒绝结果按调用顺序回填、签名门禁计入入口 streak、拒绝不消耗重复预算、gather 等待全部兄弟调用、计划提醒使用显式标记 |
 | 2026-12-02 | 关闭顺序修复：先取消并等待在途执行再关闭 checkpointer，消除下一次启动的写锁阻塞（不变量 I19） |
+| 2026-12-02 | 二次并发审查修复：tool_call_id 摄取时去重、签名计数门禁、审批前镜像重复检查、策略枚举 JSON 化、关闭等待有上限、并发信号量全局共享 |
+| 2026-12-02 | L0 平台上下文实时注入；provider 非 JSON/非 SSE/空流改为显式失败（不变量 I20） |
+| 2026-12-02 | L1 基线工具集（plan/read_artifact/http/web_search/calculator）自动注入；新增 calculator 与可配置 SearXNG web_search（不变量 I21） |
+| 2026-12-03 | 工具管理面只展示扩展工具；Agent 编辑器隐藏并清理基线选择；明确不做 per-Agent 基线开关 |
+| 2026-12-03 | 新增 `platform_search_tools` 控制面工具：授权范围内本地检索、延迟注入 schema（不变量 I22） |
+| 2026-12-03 | L1 文档解析扩展至 PDF/DOC/DOCX/XLS/XLSX/PPT/PPTX/ODT/ODS/ODP/RTF/TXT/MD/CSV；首轮完成后自动生成对话摘要标题 |
+| 2026-12-03 | 扩展工具改为全局发现，不再要求 per-Agent 绑定；Agent 编辑器移除工具选择 |
+| 2026-12-03 | 长期记忆 v1：用户会话记忆按相关性注入 L0，画像请求扩大召回；无用户 CRUD |
+| 2026-12-03 | 长期记忆 v2：异步抽取事实/偏好/目标存入 `user_memories`，指纹去重，与情景记忆一起注入 L0（不变量 I23） |
+| 2026-12-03 | 新增 L1 网页读取 `platform_web_fetch`；扫描 PDF OCR 回退（pdftoppm + tesseract）；后台任务关闭等待有界 |
+| 2026-12-03 | 网页引用聚合与前端可点击引用；新增 `deep_research` 工作流节点（规划→搜索→读取→带引用报告） |

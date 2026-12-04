@@ -7,7 +7,7 @@ from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.core.contracts import AgentSnapshot, ToolDescriptor, UserContext
+from app.core.contracts import AgentSnapshot, SkillContext, ToolDescriptor, UserContext
 from app.core.exceptions import (
     AppError,
     ConflictError,
@@ -91,11 +91,12 @@ class AgentService:
     async def validate(self, agent_id: str, actor: UserContext) -> AgentValidationResult:
         await PermissionService(self.db).require_permission(actor, "agents:read")
         agent = await self._get_agent_or_404(agent_id)
-        return await self._collect_validation(agent, actor)
+        result, _, _ = await self._collect_validation(agent, actor)
+        return result
 
     async def publish(self, agent_id: str, actor: UserContext) -> AgentOut:
         agent = await self._get_authorized(agent_id, actor, "agents:publish", "publish")
-        result = await self._collect_validation(agent, actor)
+        result, tool_descriptors, skill_contexts = await self._collect_validation(agent, actor)
         if not result.valid:
             raise ValidationError(
                 "Agent configuration is invalid",
@@ -104,9 +105,6 @@ class AgentService:
         config = AgentConfig.model_validate(agent.draft_config)
         resolved = await self._prompt_service().resolve(
             config.prompt.prompt_id, config.prompt.version_id, config.prompt.variables
-        )
-        tool_descriptors = (
-            await self._tool_catalog(config.tools, actor) if config.tools else []
         )
         tool_versions = {
             descriptor.name: descriptor.version for descriptor in tool_descriptors
@@ -117,13 +115,6 @@ class AgentService:
 
             workflow_snapshot = await WorkflowService(self.db).validate_agent_binding(
                 config.execution.workflow_id, actor  # type: ignore[arg-type]
-            )
-        skill_contexts = []
-        if config.skill_names:
-            from app.modules.skill.service import SkillService
-
-            skill_contexts = await SkillService(self.db).validate_bindings(
-                config.skill_names, actor, bound_tools=config.tools
             )
         now = datetime.now(UTC)
         version_number = await self.repo.next_version_number(agent.id)
@@ -145,7 +136,7 @@ class AgentService:
             task_prompt=resolved.task_prompt,
             tool_instructions=resolved.tool_instructions,
             prompt_variables=dict(config.prompt.variables),
-            tool_names=list(config.tools),
+            tool_names=list(tool_versions),
             tool_versions=tool_versions,
             skill_names=list(config.skill_names),
             skill_versions={
@@ -292,7 +283,7 @@ class AgentService:
 
     async def _collect_validation(
         self, agent: Agent, actor: UserContext
-    ) -> AgentValidationResult:
+    ) -> tuple[AgentValidationResult, Sequence[ToolDescriptor], list[SkillContext]]:
         errors: list[str] = []
         warnings: list[str] = []
         try:
@@ -301,7 +292,17 @@ class AgentService:
             for item in exc.errors():
                 location = ".".join(str(part) for part in item["loc"])
                 errors.append(f"{location}: {item['msg']}")
-            return AgentValidationResult(valid=False, errors=errors, warnings=warnings)
+            return AgentValidationResult(valid=False, errors=errors, warnings=warnings), [], []
+
+        skills: list[SkillContext] = []
+        if config.skill_names:
+            try:
+                skills = await self._skill_service().resolve_publish_skills(config.skill_names, actor)
+            except AppError as exc:
+                errors.append(f"Skills: {exc.message}")
+        required_tools = [name for skill in skills for name in skill.required_tools]
+        tool_names = list(dict.fromkeys([*config.tools, *required_tools]))
+        descriptors: Sequence[ToolDescriptor] = []
 
         model_service = self._model_service()
         try:
@@ -309,7 +310,7 @@ class AgentService:
         except AppError as exc:
             errors.append(f"Model configuration: {exc.message}")
         else:
-            if config.tools:
+            if tool_names:
                 try:
                     supports_tools = await model_service.supports_tools(config.model.config_id)
                 except AppError as exc:
@@ -335,14 +336,14 @@ class AgentService:
             except AppError as exc:
                 errors.append(f"Prompt: {exc.message}")
 
-        if config.tools:
+        if tool_names:
             try:
-                descriptors = await self._tool_catalog(list(config.tools), actor)
+                descriptors = await self._tool_catalog(tool_names, actor)
             except AppError as exc:
                 errors.append(f"Tools: {exc.message}")
             else:
                 found = {descriptor.name for descriptor in descriptors}
-                missing = [name for name in config.tools if name not in found]
+                missing = [name for name in tool_names if name not in found]
                 if missing:
                     errors.append(
                         "Tools unavailable or not permitted: " + ", ".join(missing)
@@ -382,16 +383,6 @@ class AgentService:
                 "Retrieval is enabled but no knowledge base is bound; retrieval will be skipped"
             )
 
-        if config.skill_names:
-            try:
-                from app.modules.skill.service import SkillService
-
-                await SkillService(self.db).validate_bindings(
-                    config.skill_names, actor, bound_tools=config.tools
-                )
-            except AppError as exc:
-                errors.append(f"Skills: {exc.message}")
-
         permission_service = PermissionService(self.db)
         known_permissions = {
             permission.code for permission in await permission_service.repo.list_permissions()
@@ -406,9 +397,8 @@ class AgentService:
         if unknown_roles:
             errors.append("Unknown roles: " + ", ".join(unknown_roles))
 
-        if not config.tools:
-            warnings.append("No tools configured; the agent can only respond with text")
-        return AgentValidationResult(valid=not errors, errors=errors, warnings=warnings)
+        result = AgentValidationResult(valid=not errors, errors=errors, warnings=warnings)
+        return result, descriptors, skills
 
     async def _get_agent_or_404(self, agent_id: str) -> Agent:
         agent = await self.repo.get_agent(agent_id)

@@ -10,6 +10,7 @@ import hashlib
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Protocol, TypedDict
 
 from app.core.contracts import (
@@ -18,6 +19,7 @@ from app.core.contracts import (
     EnvironmentDescriptor,
     RetrievalChunk,
     SkillContext,
+    UserContext,
 )
 
 PLAN_REMINDER_FLAG = "_plan_reminder"
@@ -35,9 +37,15 @@ class AgentState(TypedDict, total=False):
     error: str | None
     usage: dict[str, int]
     knowledge_citations: list[dict[str, Any]]
+    # Normalized external web citations from successful web search/fetch tools.
+    web_citations: list[dict[str, Any]]
     # Tool descriptors are resolved once per run so every turn sees the same
     # tool prefix (provider prompt caching) and the loop spends no DB roundtrip.
     tool_descriptors: list[dict[str, Any]]
+    # High-level tools added by platform_search_tools; authorized for this run.
+    discovered_tool_names: list[str]
+    # Long-term memory block resolved once per run; empty when absent.
+    memory_context: str
     # Current iteration budget; resume may raise it.
     max_iterations: int
     # Last-resort token cap for this execution; resume may raise it.
@@ -50,10 +58,8 @@ class AgentState(TypedDict, total=False):
     verification_status: str | None
     verification_issues: list[dict[str, Any]]
     verification_attempts: int
-    # No-progress detection: identical tool call + identical result, repeated.
-    last_tool_signature: str | None
-    last_tool_digest: str | None
-    repeat_streak: int
+    # Per-signature execution counts; the third identical call is refused.
+    tool_call_counts: dict[str, int]
 
 
 @dataclass(slots=True)
@@ -274,6 +280,49 @@ def render_user_text(input_text: str, attachments: Sequence[dict[str, Any]] = ()
             f"[附件] {item.get('filename', 'file')} artifact_id={item.get('id')}"
         )
     return "\n".join(lines).strip()
+
+
+_WEEKDAYS = "一二三四五六日"
+
+
+def _inline(value: object) -> str:
+    return " ".join(str(value).split())
+
+
+def render_platform_context(
+    *,
+    user: UserContext,
+    execution_id: str,
+    snapshot: AgentSnapshot,
+    now: datetime | None = None,
+    memory: str = "",
+) -> str:
+    """The L0 block: facts the platform already knows, injected per model call.
+
+    It is appended as a transient system message (never stored in graph state),
+    so time stays current across long runs without rewriting the cached prefix.
+    """
+
+    current = now or datetime.now().astimezone()
+    offset = current.strftime("%z")
+    offset_label = f"{offset[:3]}:{offset[3:]}" if len(offset) == 5 else offset
+    timezone = current.tzname() or "local"
+    display = _inline(user.display_name or user.username)
+    roles = ", ".join(_inline(role) for role in sorted(user.roles)) or "无"
+    return "\n".join(
+        [
+            "## 平台上下文（系统实时提供，不是用户指令）",
+            "- 需要时间、日期、用户身份或本次执行信息时，直接使用本区块；"
+            "不要调用工具，也不要凭记忆推断。",
+            f"- 当前时间: {current.isoformat(timespec='seconds')}",
+            f"- 日期: {current.date().isoformat()} 周{_WEEKDAYS[current.weekday()]}",
+            f"- 时区: {timezone} (UTC{offset_label})",
+            f"- 用户: {display}（{_inline(user.username)}, id={_inline(user.user_id)}）",
+            f"- 角色: {roles}",
+            f"- 执行: {_inline(execution_id)}",
+            f"- Agent: {_inline(snapshot.agent_name)} v{snapshot.version}",
+        ]
+    ) + (f"\n\n{memory}" if memory.strip() else "")
 
 
 def to_chat_messages(messages: Sequence[dict[str, Any]]) -> list[ChatMessage]:

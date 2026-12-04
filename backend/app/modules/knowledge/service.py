@@ -533,7 +533,9 @@ class KnowledgeService(KnowledgeGateway):
         try:
             data = await self.storage.get(document.storage_key)
             base = await self.repo.get_base(document.knowledge_base_id)
-            parsed = parse_document(document.filename, data, document.content_type)
+            parsed = await asyncio.to_thread(
+                parse_document, document.filename, data, document.content_type
+            )
             drafts = chunk_sections(
                 [(section.text, section.metadata) for section in parsed.sections],
                 chunk_size=base.chunk_size if base else self.settings.rag_chunk_size,

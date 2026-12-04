@@ -4,8 +4,11 @@ import asyncio
 import io
 import json
 import math
+import shutil
+import subprocess
 import time
 from collections.abc import Iterable
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -18,7 +21,10 @@ from app.core.exceptions import NotFoundError
 from app.core.exceptions import ValidationError as AppValidationError
 from app.modules.knowledge.chunking import chunk_sections, chunk_text
 from app.modules.knowledge.embeddings import HashEmbeddingProvider
-from app.modules.knowledge.exceptions import UnsupportedDocumentTypeError
+from app.modules.knowledge.exceptions import (
+    DocumentParseError,
+    UnsupportedDocumentTypeError,
+)
 from app.modules.knowledge.models import (
     Document,
     DocumentChunk,
@@ -36,10 +42,47 @@ DOCUMENTS = "/api/v1/documents"
 USERS = "/api/v1/users"
 GRANTS = "/api/v1/permissions/grant"
 PASSWORD = "test-pass-123"
+SOFFICE = shutil.which("soffice") or shutil.which("libreoffice")
+requires_soffice = pytest.mark.skipif(
+    SOFFICE is None, reason="LibreOffice (soffice) is not installed"
+)
 
 
 def unique(prefix: str) -> str:
     return f"{prefix}-{uuid4().hex[:10]}"
+
+
+def convert_office(source: Path, target: str, outdir: Path) -> Path:
+    """Convert a fixture with LibreOffice, mirroring the parser's isolation."""
+
+    assert SOFFICE is not None
+    outdir.mkdir(parents=True, exist_ok=True)
+    profile = outdir / f"profile-{target}"
+    profile.mkdir(exist_ok=True)
+    result = subprocess.run(
+        [
+            SOFFICE,
+            "--headless",
+            "--norestore",
+            "--invisible",
+            "--nodefault",
+            "--nolockcheck",
+            f"-env:UserInstallation={profile.as_uri()}",
+            "--convert-to",
+            target,
+            "--outdir",
+            str(outdir),
+            str(source),
+        ],
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    converted = outdir / f"{source.stem}.{target}"
+    assert result.returncode == 0 and converted.is_file(), result.stderr.decode(
+        "utf-8", "replace"
+    )
+    return converted
 
 
 async def create_base(
@@ -277,7 +320,7 @@ def test_parse_docx_and_xlsx() -> None:
     assert parsed_xlsx.sections[0].metadata == {"sheet": "Ledger"}
 
 
-def test_parse_pdf_blank_page_and_unsupported_type() -> None:
+def test_parse_pdf_blank_page_and_invalid_documents() -> None:
     from pypdf import PdfWriter
 
     writer = PdfWriter()
@@ -290,7 +333,95 @@ def test_parse_pdf_blank_page_and_unsupported_type() -> None:
     assert parsed.sections[0].metadata == {"page": 1}
 
     with pytest.raises(UnsupportedDocumentTypeError):
+        parse_document("payload.xyz", b"binary")
+
+    # Legacy formats are supported now, but arbitrary bytes are not.
+    with pytest.raises(DocumentParseError):
         parse_document("legacy.doc", b"binary")
+    with pytest.raises(DocumentParseError):
+        parse_document("legacy.xls", b"binary")
+    with pytest.raises(DocumentParseError):
+        parse_document("legacy.rtf", b"binary")
+
+
+_FODP_DECK = """<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+ xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+ xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+ xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+ xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"
+ xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+ xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+ office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.presentation">
+ <office:automatic-styles>
+  <style:page-layout style:name="pm1"><style:page-layout-properties fo:page-width="28cm" fo:page-height="15.75cm"/></style:page-layout>
+  <style:style style:name="dp1" style:family="drawing-page"><style:drawing-page-properties presentation:background-visible="true"/></style:style>
+ </office:automatic-styles>
+ <office:master-styles><style:master-page style:name="Default" style:page-layout-name="pm1" draw:style-name="dp1"/></office:master-styles>
+ <office:body><office:presentation>
+  <draw:page draw:name="page1" draw:master-page-name="Default">
+   <draw:frame draw:name="box1" svg:width="20cm" svg:height="3cm" svg:x="2cm" svg:y="2cm"><draw:text-box><text:p>Quarterly revenue review</text:p></draw:text-box></draw:frame>
+  </draw:page>
+  <draw:page draw:name="page2" draw:master-page-name="Default">
+   <draw:frame draw:name="box2" svg:width="20cm" svg:height="3cm" svg:x="2cm" svg:y="2cm"><draw:text-box><text:p>Risks and mitigations</text:p></draw:text-box></draw:frame>
+  </draw:page>
+ </office:presentation></office:body>
+</office:document>
+"""
+
+
+@requires_soffice
+def test_parse_legacy_doc_and_xls_roundtrip(tmp_path: Path) -> None:
+    import docx
+    from openpyxl import Workbook
+
+    document = docx.Document()
+    document.add_heading("Finance Policy", level=1)
+    document.add_paragraph("Expense reimbursement requires receipts.")
+    docx_path = tmp_path / "policy.docx"
+    document.save(docx_path)
+    doc_path = convert_office(docx_path, "doc", tmp_path / "doc-out")
+
+    parsed_doc = parse_document("policy.doc", doc_path.read_bytes())
+    assert parsed_doc.metadata["parser"] == "doc"
+    assert parsed_doc.metadata["converted_to"] == "docx"
+    assert "Expense reimbursement requires receipts." in parsed_doc.text
+    assert any(
+        section.metadata.get("section") == "Finance Policy"
+        for section in parsed_doc.sections
+    )
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Ledger"
+    sheet.append(["account", "amount"])
+    sheet.append(["cash", 100])
+    xlsx_path = tmp_path / "ledger.xlsx"
+    workbook.save(xlsx_path)
+    xls_path = convert_office(xlsx_path, "xls", tmp_path / "xls-out")
+
+    parsed_xls = parse_document("ledger.xls", xls_path.read_bytes())
+    assert parsed_xls.metadata["parser"] == "xls"
+    assert parsed_xls.metadata["sheets"] == ["Ledger"]
+    assert parsed_xls.metadata["converted_to"] == "xlsx"
+    assert "cash | 100" in parsed_xls.text
+    assert parsed_xls.sections[0].metadata == {"sheet": "Ledger"}
+
+
+@requires_soffice
+def test_parse_pptx_converts_to_slide_sections(tmp_path: Path) -> None:
+    source = tmp_path / "deck.fodp"
+    source.write_text(_FODP_DECK, encoding="utf-8")
+    pptx_path = convert_office(source, "pptx", tmp_path / "pptx-out")
+
+    parsed = parse_document("deck.pptx", pptx_path.read_bytes())
+
+    assert parsed.metadata["parser"] == "pptx"
+    assert parsed.metadata["slides"] == 2
+    assert parsed.metadata["converted_to"] == "pdf"
+    assert "revenue review" in parsed.text.lower()
+    assert "Risks and mitigations" in parsed.text
+    assert [section.metadata.get("slide") for section in parsed.sections] == [1, 2]
 
 
 # --------------------------------------------------------------- unit: vector store
@@ -532,7 +663,7 @@ async def test_upload_rejects_unsupported_and_empty(
     unsupported = await client.post(
         f"{KNOWLEDGE}/{base['id']}/documents",
         headers=admin,
-        files={"file": ("legacy.doc", b"binary", "application/msword")},
+        files={"file": ("payload.xyz", b"binary", "application/octet-stream")},
     )
     assert unsupported.status_code == 415
 
@@ -542,6 +673,24 @@ async def test_upload_rejects_unsupported_and_empty(
         files={"file": ("empty.txt", b"", "text/plain")},
     )
     assert empty.status_code == 422
+
+
+async def test_upload_legacy_doc_with_invalid_bytes_fails_processing(
+    client: AsyncClient, admin: dict[str, str]
+) -> None:
+    base = await create_base(client, admin)
+    document = await upload(
+        client,
+        admin,
+        base["id"],
+        "legacy.doc",
+        b"binary",
+        content_type="application/msword",
+    )
+    failed = await wait_for_status(
+        client, admin, document["id"], expected=("failed",)
+    )
+    assert "DOC" in failed["error"]
 
 
 # ------------------------------------------------------------- API: access control
@@ -791,3 +940,24 @@ async def test_stale_processing_version_is_ignored(client, admin, db) -> None:
     await service.wait_for_document(document_id)
     status = await service.process_document(document_id, expected_version=0)
     assert status == "stale"
+
+
+def test_blank_pdf_falls_back_to_ocr(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pypdf import PdfWriter
+
+    from app.modules.knowledge import parsers
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+
+    monkeypatch.setattr(
+        parsers,
+        "_ocr_pdf",
+        lambda data, pages: [parsers.ParsedSection(text="OCR fallback text", metadata={"page": 1, "ocr": True})],
+    )
+    parsed = parse_document("scanned.pdf", buffer.getvalue(), "application/pdf")
+    assert parsed.text == "OCR fallback text"
+    assert parsed.metadata.get("ocr") is True
+    assert parsed.sections[0].metadata["page"] == 1
