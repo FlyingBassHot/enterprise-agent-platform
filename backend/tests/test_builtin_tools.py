@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import io
 import ipaddress
+import os
+import shutil
 import uuid
 from datetime import datetime
 from typing import Any
@@ -25,10 +27,12 @@ from app.modules.tool.builtin import (
     register_builtin_tools,
 )
 from app.modules.tool.builtin import http as builtin_http
+from app.modules.tool.builtin import sandbox as builtin_sandbox
 from app.modules.tool.builtin import web_fetch as builtin_web_fetch
 from app.modules.tool.builtin.artifacts import read_artifact_tool
 from app.modules.tool.builtin.calculator import calculator_tool
 from app.modules.tool.builtin.plan import update_plan_tool
+from app.modules.tool.builtin.sandbox import run_code_tool
 from app.modules.tool.builtin.search import web_search_tool
 from app.modules.tool.builtin.time import current_time_tool
 from app.modules.tool.builtin.web_fetch import web_fetch_tool
@@ -73,6 +77,21 @@ async def test_builtin_descriptors_register() -> None:
     plan_schema = by_name[PLAN_TOOL_NAME].input_schema
     assert plan_schema["required"] == ["plan"]
     assert by_name[PLAN_TOOL_NAME].risk_level == "low"
+    run_code = by_name["platform_run_code"]
+    assert run_code.risk_level == "high"
+    assert run_code.input_schema["required"] == ["code"]
+    assert run_code.input_schema["properties"]["language"]["enum"] == [
+        "python",
+        "javascript",
+    ]
+    assert set(run_code.output_schema["required"]) == {
+        "stdout",
+        "stderr",
+        "exit_code",
+        "duration_ms",
+        "timed_out",
+        "truncated",
+    }
 
 
 async def test_current_time_defaults_to_utc() -> None:
@@ -564,6 +583,7 @@ def test_baseline_names_exclude_time_and_preserve_order() -> None:
         "platform_web_search",
         "platform_web_fetch",
         "platform_calculator",
+        "platform_run_code",
         SEARCH_TOOL_NAME,
     ]
     assert effective_tool_names(["echo", PLAN_TOOL_NAME]) == [
@@ -691,3 +711,196 @@ async def test_web_fetch_blocks_private_addresses(
 
     with pytest.raises(ToolError, match="non-public"):
         await web_fetch_tool({"url": "https://example.test"}, _ctx())
+
+
+def _sandbox_ctx() -> ToolContext:
+    return _ctx(tool_name="platform_run_code")
+
+
+def _fake_docker(calls: list[list[str]], *, stdout: bytes = b"", stderr: bytes = b"", code: int = 0, timed_out: bool = False):
+    async def fake(args, *, timeout):
+        calls.append(list(args))
+        if list(args[:2]) == ["image", "inspect"]:
+            return builtin_sandbox._DockerResult(0, b"", b"", False)
+        if args and args[0] == "rm":
+            return builtin_sandbox._DockerResult(0, b"", b"", False)
+        return builtin_sandbox._DockerResult(code, stdout, stderr, timed_out)
+
+    return fake
+
+
+async def test_run_code_uses_locked_down_docker_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        builtin_sandbox,
+        "_docker",
+        _fake_docker(calls, stdout=b"hello\n"),
+    )
+
+    output = await run_code_tool(
+        {"code": "print('hi')", "timeout_seconds": 5}, _sandbox_ctx()
+    )
+
+    assert output["stdout"] == "hello\n"
+    assert output["stderr"] == ""
+    assert output["exit_code"] == 0
+    assert output["timed_out"] is False
+    assert output["truncated"] is False
+    assert output["duration_ms"] >= 0
+
+    run_args = next(args for args in calls if args and args[0] == "run")
+    assert "--rm" in run_args
+    assert run_args[run_args.index("--network") + 1] == "none"
+    assert "--read-only" in run_args
+    assert run_args[run_args.index("--tmpfs") + 1].startswith("/tmp")
+    assert run_args[run_args.index("--cap-drop") + 1] == "ALL"
+    assert run_args[run_args.index("--security-opt") + 1] == "no-new-privileges"
+    assert run_args[run_args.index("--pids-limit") + 1] == str(
+        builtin_sandbox.PIDS_LIMIT
+    )
+    assert run_args[run_args.index("--memory") + 1].endswith("m")
+    assert run_args[run_args.index("--cpus") + 1]
+    assert run_args[run_args.index("--user") + 1] not in {"0", "0:0", "root"}
+    assert "--pull=never" in run_args
+    mount = run_args[run_args.index("-v") + 1]
+    assert mount.endswith(":/workspace:rw")
+    workspace = mount.split(":", 1)[0]
+    assert not os.path.exists(workspace)
+    image_index = run_args.index(get_settings().sandbox_image)
+    assert run_args[image_index + 1 :] == ["python", "/workspace/main.py"]
+
+
+async def test_run_code_timeout_removes_named_container(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        builtin_sandbox,
+        "_docker",
+        _fake_docker(calls, timed_out=True),
+    )
+
+    output = await run_code_tool(
+        {"code": "while True: pass", "timeout_seconds": 1}, _sandbox_ctx()
+    )
+
+    assert output["timed_out"] is True
+    assert output["exit_code"] == -1
+    run_args = next(args for args in calls if args and args[0] == "run")
+    name = run_args[run_args.index("--name") + 1]
+    assert [args for args in calls if args and args[0] == "rm"] == [
+        ["rm", "-f", name]
+    ]
+    workspace = run_args[run_args.index("-v") + 1].split(":", 1)[0]
+    assert not os.path.exists(workspace)
+
+
+async def test_run_code_caps_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sandbox_max_output_chars", 10)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        builtin_sandbox,
+        "_docker",
+        _fake_docker(calls, stdout=b"a" * 50, stderr=b"b" * 50),
+    )
+
+    output = await run_code_tool({"code": "print('x')"}, _sandbox_ctx())
+
+    assert output["stdout"] == "a" * 10
+    assert output["stderr"] == "b" * 10
+    assert output["truncated"] is True
+
+
+async def test_run_code_fails_when_docker_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def missing(args, *, timeout):
+        raise FileNotFoundError("docker")
+
+    monkeypatch.setattr(builtin_sandbox, "_docker", missing)
+
+    with pytest.raises(ToolError, match="Docker is not installed"):
+        await run_code_tool({"code": "print(1)"}, _sandbox_ctx())
+
+
+async def test_run_code_fails_when_image_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def missing(args, *, timeout):
+        return builtin_sandbox._DockerResult(
+            1, b"", b"No such image: python:3.12-slim", False
+        )
+
+    monkeypatch.setattr(builtin_sandbox, "_docker", missing)
+
+    with pytest.raises(ToolError, match="not available"):
+        await run_code_tool({"code": "print(1)"}, _sandbox_ctx())
+
+
+async def test_run_code_javascript_requires_node_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(get_settings(), "sandbox_node_image", "")
+
+    with pytest.raises(ToolError, match="JavaScript sandbox is not configured"):
+        await run_code_tool(
+            {"code": "console.log(1)", "language": "javascript"}, _sandbox_ctx()
+        )
+
+
+async def test_run_code_javascript_uses_node_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sandbox_node_image", "node:20-slim")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        builtin_sandbox,
+        "_docker",
+        _fake_docker(calls, stdout=b"node ok\n"),
+    )
+
+    output = await run_code_tool(
+        {"code": "console.log('ok')", "language": "javascript"}, _sandbox_ctx()
+    )
+
+    assert output["stdout"] == "node ok\n"
+    run_args = next(args for args in calls if args and args[0] == "run")
+    image_index = run_args.index("node:20-slim")
+    assert run_args[image_index + 1 :] == ["node", "/workspace/main.js"]
+
+
+async def test_run_code_disabled_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(get_settings(), "sandbox_enabled", False)
+
+    with pytest.raises(ToolError, match="disabled"):
+        await run_code_tool({"code": "print(1)"}, _sandbox_ctx())
+
+
+async def test_run_code_real_docker_smoke() -> None:
+    if not get_settings().sandbox_enabled:
+        pytest.skip("sandbox is disabled")
+    if shutil.which("docker") is None:
+        pytest.skip("docker is not installed")
+    image = get_settings().sandbox_image
+    try:
+        probe = await builtin_sandbox._docker(
+            ["image", "inspect", image], timeout=5
+        )
+    except (FileNotFoundError, OSError):
+        pytest.skip("docker is not reachable")
+    if probe.timed_out or probe.exit_code != 0:
+        pytest.skip(f"sandbox image {image!r} is not available")
+
+    output = await run_code_tool(
+        {"code": "print(6 * 7)", "timeout_seconds": 10}, _sandbox_ctx()
+    )
+
+    assert output["exit_code"] == 0
+    assert output["stdout"].strip() == "42"
+    assert output["timed_out"] is False

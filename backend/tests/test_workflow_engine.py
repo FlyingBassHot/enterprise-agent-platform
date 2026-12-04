@@ -25,7 +25,11 @@ from app.core.contracts import (
 )
 from app.modules.runtime.checkpoint import close_checkpointer, create_checkpointer
 from app.modules.runtime.context import ApprovalHandle, LLMCallRecord
-from app.modules.workflow.deep_research import parse_query_plan
+from app.modules.workflow.deep_research import (
+    parse_gap_plan,
+    parse_query_plan,
+    select_quality_sources,
+)
 from app.modules.workflow.engine import evaluate_condition, render_text
 from app.modules.workflow.executor import WorkflowRuntime
 from app.modules.workflow.schemas import (
@@ -1078,7 +1082,7 @@ async def test_deep_research_plans_searches_fetches_and_cites(checkpointer) -> N
 
     result = await runtime.run(
         execution_id="exec-deep-research",
-        snapshot=make_snapshot(_deep_research_definition()),
+        snapshot=make_snapshot(_deep_research_definition({"max_rounds": 1})),
         user=USER,
         input_text="What changed in the market?",
     )
@@ -1189,11 +1193,346 @@ def test_parse_query_plan_handles_json_and_plain_lists() -> None:
 
 def test_deep_research_definition_validation() -> None:
     definition = _deep_research_definition(
-        {"max_queries": 1, "max_sources": 99, "output_key": "bad key"}
+        {
+            "max_queries": 1,
+            "max_rounds": 4,
+            "followup_queries": 3,
+            "max_sources": 99,
+            "output_key": "bad key",
+        }
     )
     result = validate_definition(definition)
     assert not result.valid
     errors = " ".join(result.errors)
     assert "max_queries" in errors
+    assert "max_rounds" in errors
+    assert "followup_queries" in errors
     assert "max_sources" in errors
     assert "output_key" in errors
+
+
+# ---------------------------------------------------------------------------
+# Deep research v2: rounds, gaps, quality ranking, citation verification
+# ---------------------------------------------------------------------------
+
+
+async def test_deep_research_two_rounds_gap_queries_and_dedupe(checkpointer) -> None:
+    search_results = {
+        "q1": [
+            {"title": "Alpha", "url": "https://a.test/alpha", "snippet": "alpha snippet"},
+            {"title": "Beta", "url": "https://b.test/beta", "snippet": "beta snippet"},
+        ],
+        "q2": [
+            {"title": "Beta", "url": "https://b.test/beta", "snippet": "beta snippet"},
+            {"title": "Gamma", "url": "https://c.test/gamma", "snippet": "gamma snippet"},
+        ],
+        "q3": [
+            {"title": "Delta", "url": "https://d.test/delta", "snippet": "delta snippet"}
+        ],
+        "q4": [
+            {"title": "Echo", "url": "https://e.test/echo", "snippet": "echo snippet"},
+            {"title": "Beta", "url": "https://b.test/beta", "snippet": "beta snippet"},
+        ],
+        "q5": [
+            {"title": "Echo", "url": "https://e.test/echo", "snippet": "echo snippet"},
+            {
+                "title": "Foxtrot",
+                "url": "https://f.test/foxtrot",
+                "snippet": "foxtrot snippet",
+            },
+        ],
+    }
+    pages = {
+        "https://a.test/alpha": {
+            "url": "https://a.test/alpha",
+            "final_url": "https://a.test/alpha",
+            "title": "Alpha page",
+            "text": "Alpha evidence.",
+        },
+        "https://b.test/beta": {
+            "url": "https://b.test/beta",
+            "final_url": "https://b.test/beta?ref=research",
+            "title": "Beta page",
+            "text": "Beta evidence used by both rounds.",
+        },
+        "https://c.test/gamma": {
+            "url": "https://c.test/gamma",
+            "final_url": "https://c.test/gamma",
+            "title": "Gamma page",
+            "text": "Gamma evidence is weaker.",
+        },
+        "https://d.test/delta": {
+            "url": "https://d.test/delta",
+            "final_url": "https://d.test/delta",
+            "title": "Delta page",
+            "text": "Delta evidence.",
+        },
+        "https://e.test/echo": {
+            "url": "https://e.test/echo",
+            "final_url": "https://e.test/echo",
+            "title": "Echo page",
+            "text": "Echo evidence fills the missing funding gap.",
+        },
+        "https://f.test/foxtrot": {
+            "url": "https://f.test/foxtrot",
+            "final_url": "https://b.test/beta?ref=research",
+            "title": "Beta mirror",
+            "text": "A duplicate of the beta page.",
+        },
+    }
+    model = SequentialModel(
+        [
+            json.dumps({"queries": ["q1", "q2", "q3"]}),
+            json.dumps(
+                {"missing": ["recent funding"], "queries": ["q4", "q5"]}
+            ),
+            "# Report\n\nBeta [1], Echo [2], Alpha [3] and Delta [4].",
+        ]
+    )
+    sink = FakeSink()
+    tools = DeepResearchTools(search_results, pages)
+    runtime = make_runtime(model=model, tools=tools, sink=sink, checkpointer=checkpointer)
+
+    result = await runtime.run(
+        execution_id="exec-deep-research-v2",
+        snapshot=make_snapshot(_deep_research_definition()),
+        user=USER,
+        input_text="What changed in the market?",
+    )
+
+    assert result.status == "completed", result.error
+    assert tools.searches == ["q1", "q2", "q3", "q4", "q5"]
+    assert tools.fetches == [
+        "https://b.test/beta",
+        "https://a.test/alpha",
+        "https://d.test/delta",
+        "https://c.test/gamma",
+        "https://e.test/echo",
+        "https://f.test/foxtrot",
+    ]
+    gap = sink.payloads("deep_research_gap_planned")[0]
+    assert gap["round"] == 2
+    assert gap["queries"] == ["q4", "q5"]
+    assert gap["missing"] == ["recent funding"]
+    rounds = [payload["round"] for payload in sink.payloads("deep_research_round_started")]
+    assert rounds == [1, 2]
+
+    citations = result.output_payload["citations"]
+    assert [item["url"] for item in citations] == [
+        "https://b.test/beta?ref=research",
+        "https://e.test/echo",
+        "https://a.test/alpha",
+        "https://d.test/delta",
+    ]
+    assert len({item["url"] for item in citations}) == 4
+    assert all("f.test" not in item["url"] for item in citations)
+    ready = sink.payloads("deep_research_sources_ready")[0]
+    assert ready["count"] == 4
+    assert ready["rounds"] == 2
+    assert ready["dropped"] == 1
+
+    assert result.output_text is not None
+    assert "## Sources" in result.output_text
+    assert "https://e.test/echo" in result.output_text
+    assert "https://c.test/gamma" not in result.output_text
+    assert "https://f.test/foxtrot" not in result.output_text
+    assert result.usage == {
+        "prompt_tokens": 12,
+        "completion_tokens": 6,
+        "total_tokens": 18,
+    }
+    assert len(model.calls) == 3
+    gap_prompt = model.calls[1]["messages"][-1].content
+    assert "Current source summaries" in gap_prompt
+    assert "Beta page" in gap_prompt
+    synthesis_prompt = model.calls[2]["messages"][-1].content
+    assert "Echo page" in synthesis_prompt
+
+    check = result.output_payload["citation_check"]
+    assert check["ok"] is True
+    assert check["retried"] is False
+    assert check["source_count"] == 4
+    assert check["cited"] == [1, 2, 3, 4]
+    assert check["coverage"] == 1.0
+    assert sink.payloads("deep_research_citation_check")[0]["citation_check"] == check
+    completed = sink.payloads("deep_research_completed")[0]
+    assert completed["rounds"] == 2
+    assert completed["citation_check"] == check
+
+
+async def test_deep_research_citation_retry_succeeds(checkpointer) -> None:
+    search_results = {
+        "q1": [
+            {"title": "Alpha", "url": "https://a.test/alpha", "snippet": "alpha"}
+        ],
+        "q2": [{"title": "Beta", "url": "https://b.test/beta", "snippet": "beta"}],
+    }
+    pages = {
+        "https://a.test/alpha": {
+            "url": "https://a.test/alpha",
+            "final_url": "https://a.test/alpha",
+            "title": "Alpha page",
+            "text": "Alpha evidence.",
+        },
+        "https://b.test/beta": {
+            "url": "https://b.test/beta",
+            "final_url": "https://b.test/beta",
+            "title": "Beta page",
+            "text": "Beta evidence.",
+        },
+    }
+    model = SequentialModel(
+        [
+            json.dumps({"queries": ["q1", "q2"]}),
+            "# Draft\n\nThis draft has no citations.",
+            "# Corrected\n\nAlpha supports the claim [1].",
+        ]
+    )
+    sink = FakeSink()
+    tools = DeepResearchTools(search_results, pages)
+    runtime = make_runtime(model=model, tools=tools, sink=sink, checkpointer=checkpointer)
+
+    result = await runtime.run(
+        execution_id="exec-deep-research-cite-retry",
+        snapshot=make_snapshot(_deep_research_definition({"max_rounds": 1})),
+        user=USER,
+        input_text="What changed in the market?",
+    )
+
+    assert result.status == "completed", result.error
+    assert len(model.calls) == 3
+    assert "did not contain any valid inline citations" in (
+        model.calls[2]["messages"][-1].content
+    )
+    assert "This draft has no citations." in model.calls[2]["messages"][-2].content
+    check = result.output_payload["citation_check"]
+    assert check["ok"] is True
+    assert check["valid"] is True
+    assert check["retried"] is True
+    assert check["cited"] == [1]
+    assert check["coverage"] == 0.5
+    assert result.output_text is not None
+    assert "Alpha supports the claim [1]." in result.output_text
+    assert "## Sources" in result.output_text
+    assert result.usage == {
+        "prompt_tokens": 12,
+        "completion_tokens": 6,
+        "total_tokens": 18,
+    }
+
+
+async def test_deep_research_citation_retry_can_still_fail(checkpointer) -> None:
+    search_results = {
+        "q1": [
+            {"title": "Alpha", "url": "https://a.test/alpha", "snippet": "alpha"}
+        ],
+        "q2": [{"title": "Beta", "url": "https://b.test/beta", "snippet": "beta"}],
+    }
+    pages = {
+        "https://a.test/alpha": {
+            "url": "https://a.test/alpha",
+            "final_url": "https://a.test/alpha",
+            "title": "Alpha page",
+            "text": "Alpha evidence.",
+        },
+        "https://b.test/beta": {
+            "url": "https://b.test/beta",
+            "final_url": "https://b.test/beta",
+            "title": "Beta page",
+            "text": "Beta evidence.",
+        },
+    }
+    model = SequentialModel(
+        [
+            json.dumps({"queries": ["q1", "q2"]}),
+            "# Draft\n\nNo citations here.",
+            "# Retry\n\nStill no citations here.",
+        ]
+    )
+    sink = FakeSink()
+    tools = DeepResearchTools(search_results, pages)
+    runtime = make_runtime(model=model, tools=tools, sink=sink, checkpointer=checkpointer)
+
+    result = await runtime.run(
+        execution_id="exec-deep-research-cite-fail",
+        snapshot=make_snapshot(_deep_research_definition({"max_rounds": 1})),
+        user=USER,
+        input_text="What changed in the market?",
+    )
+
+    assert result.status == "completed", result.error
+    check = result.output_payload["citation_check"]
+    assert check["ok"] is False
+    assert check["valid"] is False
+    assert check["retried"] is True
+    assert check["cited"] == []
+    assert check["coverage"] == 0.0
+    assert result.output_text is not None
+    assert "Still no citations here." in result.output_text
+    assert "## Sources" in result.output_text
+    assert sink.payloads("deep_research_citation_check")[0]["citation_check"] == check
+
+
+def test_deep_research_quality_ranking_uses_hits_domain_and_richness() -> None:
+    entries = [
+        {
+            "url": "https://a.test/high",
+            "title": "A high",
+            "snippet": "s" * 400,
+            "content": "c" * 1600,
+            "hits": 3,
+            "rank": 0,
+            "order": 0,
+            "fetch_ok": True,
+        },
+        {
+            "url": "https://a.test/second",
+            "title": "A second",
+            "snippet": "s" * 400,
+            "content": "c" * 1600,
+            "hits": 2,
+            "rank": 0,
+            "order": 1,
+            "fetch_ok": True,
+        },
+        {
+            "url": "https://b.test/only",
+            "title": "B only",
+            "snippet": "s",
+            "content": "c" * 100,
+            "hits": 1,
+            "rank": 0,
+            "order": 2,
+            "fetch_ok": True,
+        },
+        {
+            "url": "https://c.test/failed",
+            "title": "C failed",
+            "snippet": "s" * 400,
+            "content": "",
+            "hits": 5,
+            "rank": 0,
+            "order": 3,
+            "fetch_ok": False,
+        },
+    ]
+
+    selected = select_quality_sources(entries, limit=3)
+
+    assert [entry["url"] for entry in selected] == [
+        "https://a.test/high",
+        "https://b.test/only",
+        "https://a.test/second",
+    ]
+    assert all(entry["fetch_ok"] for entry in selected)
+
+
+def test_parse_gap_plan_filters_duplicates_and_garbage() -> None:
+    queries, missing = parse_gap_plan(
+        '{"missing": ["funding"], "queries": ["q3", "q4", "q3"]}',
+        maximum=2,
+        exclude={"q4"},
+    )
+    assert queries == ["q3"]
+    assert missing == ["funding"]
+    assert parse_gap_plan("not json", maximum=2) == ([], [])

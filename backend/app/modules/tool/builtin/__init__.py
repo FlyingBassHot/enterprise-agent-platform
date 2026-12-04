@@ -10,12 +10,14 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 
+from app.core.config import get_settings
 from app.core.contracts import AgentSnapshot, ToolDescriptor
 from app.core.plan import PLAN_STATUSES, PLAN_TOOL_NAME
 from app.modules.tool.builtin.artifacts import read_artifact_tool
 from app.modules.tool.builtin.calculator import calculator_tool
 from app.modules.tool.builtin.http import http_request_tool
 from app.modules.tool.builtin.plan import update_plan_tool
+from app.modules.tool.builtin.sandbox import run_code_tool
 from app.modules.tool.builtin.search import web_search_tool
 from app.modules.tool.builtin.time import current_time_tool
 from app.modules.tool.builtin.tool_search import search_tools_tool
@@ -27,6 +29,7 @@ TOOL_NAMES = (
     "platform_read_artifact",
     "platform_http_request",
     "platform_calculator",
+    "platform_run_code",
     "platform_web_search",
     "platform_web_fetch",
     "platform_search_tools",
@@ -43,6 +46,7 @@ BASELINE_TOOL_NAMES = (
     "platform_web_search",
     "platform_web_fetch",
     "platform_calculator",
+    "platform_run_code",
     SEARCH_TOOL_NAME,
 )
 
@@ -119,6 +123,26 @@ _CALCULATOR_OUTPUT: dict[str, Any] = {
         "result": {"type": ["number", "integer"]},
     },
     "required": ["expression", "result"],
+}
+
+_RUN_CODE_OUTPUT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "stdout": {"type": "string"},
+        "stderr": {"type": "string"},
+        "exit_code": {"type": "integer"},
+        "duration_ms": {"type": "integer"},
+        "timed_out": {"type": "boolean"},
+        "truncated": {"type": "boolean"},
+    },
+    "required": [
+        "stdout",
+        "stderr",
+        "exit_code",
+        "duration_ms",
+        "timed_out",
+        "truncated",
+    ],
 }
 
 _SEARCH_OUTPUT: dict[str, Any] = {
@@ -398,6 +422,48 @@ def build_descriptors() -> list[ToolDescriptor]:
             enabled=True,
         ),
         ToolDescriptor(
+            name="platform_run_code",
+            description=(
+                "在平台 Docker 沙箱中运行 Python（或已配置的 Node.js）代码，"
+                "返回 stdout、stderr 与退出码。容器无网络、只读根文件系统、非 root、"
+                "丢弃全部 capabilities，并受内存/CPU/进程数与超时限制；代码不会在"
+                "宿主机执行。Docker 或镜像不可用时会直接报错，不回退到宿主机。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 100_000,
+                        "description": "要执行的完整代码",
+                    },
+                    "language": {
+                        "type": "string",
+                        "enum": ["python", "javascript"],
+                        "default": "python",
+                        "description": "默认 python；javascript 需要配置 APP_SANDBOX_NODE_IMAGE",
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 30,
+                        "description": "宿主侧超时；实际值不超过 APP_SANDBOX_TIMEOUT_SECONDS",
+                    },
+                },
+                "required": ["code"],
+                "additionalProperties": False,
+            },
+            output_schema=_RUN_CODE_OUTPUT,
+            version="1.0.0",
+            source_type="native",
+            risk_level="high",
+            timeout_seconds=60,
+            permission_scope=[],
+            requires_approval=False,
+            enabled=get_settings().sandbox_enabled,
+        ),
+        ToolDescriptor(
             name="platform_web_search",
             description=(
                 "通过平台配置的搜索服务检索网页，返回标题、链接和摘要。"
@@ -512,6 +578,7 @@ def tool_handlers() -> dict[str, _CALLABLE]:
         "platform_calculator": calculator_tool,
         "platform_web_search": web_search_tool,
         "platform_web_fetch": web_fetch_tool,
+        "platform_run_code": run_code_tool,
         SEARCH_TOOL_NAME: search_tools_tool,
     }
 

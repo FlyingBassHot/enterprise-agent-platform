@@ -50,11 +50,11 @@ Agent 执行链路：
 | 模型管理 | Provider / Model Config、健康检查、API Key 加密与掩码、Mock + OpenAI 兼容 |
 | Prompt | 模板版本、变量 Schema、渲染校验、预览、发布 |
 | Agent | CRUD、草稿/发布/停用、版本快照、发布前校验、工具版本固定 |
-| Tool Registry | Native / HTTP / MCP 工具、JSON Schema 校验、权限范围、风险等级、超时、脱敏、执行记录；L1 基线自动注入（含网页读取）；扩展工具全局发现；网页引用可追溯、按需延迟注入 schema，无需 Agent 逐个绑定；工具管理页只展示扩展工具 |
+| Tool Registry | Native / HTTP / MCP 工具、JSON Schema 校验、权限范围、风险等级、超时、脱敏、执行记录；L1 基线自动注入（含网页读取与 Docker 代码沙箱）；扩展工具全局发现；网页引用可追溯、按需延迟注入 schema，无需 Agent 逐个绑定；工具管理页只展示扩展工具 |
 | Knowledge | 知识库/文档权限、PDF/DOC/DOCX/XLS/XLSX/PPT/PPTX/ODT/ODS/ODP/RTF/TXT/MD/CSV 解析、扫描 PDF OCR（需 tesseract 语言包）、切片、本地 Hash Embedding、混合检索、引用注入 |
 | Skill | 文件系统 SKILL.md、版本/依赖、启停、Agent 绑定、运行时指令注入 |
 | MCP | stdio / Streamable HTTP Server、工具发现与同步、管理员权限、调用超时 |
-| Workflow | 版本化 JSON 定义、Start/LLM/Agent/Tool/Knowledge/Deep Research/Condition/Approval/End、LangGraph 执行、审批/恢复/重试、Agent `workflow`/`hybrid` 模式 |
+| Workflow | 版本化 JSON 定义、Start/LLM/Agent/Tool/Knowledge/Deep Research（多轮补搜、来源质量、引用校验）/Condition/Approval/End、LangGraph 执行、审批/恢复/重试、Agent `workflow`/`hybrid` 模式 |
 | Governance | RBAC + ABAC 策略、操作员/审批人角色、审批分离、HTTP 审计日志、登录限流、用户存储配额、SQLite+文件备份/恢复 |
 | Runtime | LangGraph 状态图、流式输出、Tool Calling、并行工具调用、计划状态、缓存友好的上下文布局、上下文压缩、结构化工具错误、无进展检测、工具幂等重放、完成校验、环境声明、统一策略决策、RAG 引用、Skill 注入、工具绑定校验 |
 | Execution | execution_id、状态机（含 `incomplete` 未完成态）、事件序号、SSE 断线重连、取消、失败恢复、预算追加续跑；首轮完成后自动生成对话摘要标题；长期记忆自动抽取、去重并动态注入 |
@@ -265,7 +265,7 @@ npx vue-tsc --noEmit -p tsconfig.app.json
 npm run build
 ```
 
-当前结果：**310 个后端测试通过**，前端类型检查与生产构建通过。测试不依赖真实模型、PostgreSQL、Redis 或 MinIO。
+当前结果：**324 个后端测试通过**，前端类型检查与生产构建通过。测试不依赖真实模型、PostgreSQL、Redis 或 MinIO。
 
 ---
 
