@@ -27,12 +27,6 @@ const router = createRouter({
           component: () => import('@own/views/FilesView.vue'),
           meta: { title: '文件' },
         },
-        {
-          path: 'account',
-          name: 'account',
-          component: () => import('@own/views/AccountView.vue'),
-          meta: { title: '账户' },
-        },
       ],
     },
     { path: '/:pathMatch(.*)*', redirect: '/chat' },

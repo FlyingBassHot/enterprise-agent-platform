@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Back,
   Delete,
   Document,
+  Download,
   Edit,
   Folder,
   FolderAdd,
@@ -27,6 +29,7 @@ import type {
 } from '@own/types'
 import { formatBytes, formatDate } from '@shared/utils/format'
 
+const router = useRouter()
 const READ_ALLOW = ['READ', 'DOWNLOAD']
 const WRITE_ALLOW = ['READ', 'WRITE', 'CREATE', 'DELETE', 'DOWNLOAD']
 
@@ -488,6 +491,7 @@ onMounted(() => {
         <p>管理个人文件、查看他人授权的目录，并为自己的目录配置访问授权。</p>
       </div>
       <div class="head-actions">
+        <el-button :icon="Back" @click="router.push({ name: 'chat' })">返回对话</el-button>
         <el-button v-if="activeDirectory" :icon="Back" @click="openPersonal">返回个人空间</el-button>
         <el-button :icon="Refresh" :loading="filesLoading" @click="reloadAll">刷新</el-button>
       </div>
@@ -574,7 +578,7 @@ onMounted(() => {
               row-key="path"
               @row-dblclick="openEntry"
             >
-              <el-table-column label="名称" min-width="240">
+              <el-table-column label="名称" min-width="160">
                 <template #default="{ row }">
                   <button type="button" class="entry-name" @click="openEntry(row)">
                     <el-icon class="entry-icon" :class="{ folder: row.type === 'directory' }">
@@ -585,64 +589,60 @@ onMounted(() => {
                   </button>
                 </template>
               </el-table-column>
-              <el-table-column label="大小" width="100">
+              <el-table-column label="大小" width="90">
                 <template #default="{ row }">
                   <span class="muted">{{ row.type === 'file' ? formatBytes(row.size) : '—' }}</span>
                 </template>
               </el-table-column>
-              <el-table-column label="修改时间" width="170">
+              <el-table-column label="修改时间" width="150">
                 <template #default="{ row }">
                   <span class="muted">{{ formatDate(row.modified_at) }}</span>
                 </template>
               </el-table-column>
-              <el-table-column label="操作" width="270" align="right">
+              <el-table-column label="操作" width="148" align="right">
                 <template #default="{ row }">
                   <div class="row-actions">
                     <el-button
                       v-if="row.type === 'file'"
                       link
                       size="small"
+                      :icon="Download"
+                      title="下载"
                       @click="downloadEntry(row)"
-                    >
-                      下载
-                    </el-button>
+                    />
                     <el-button
                       v-if="row.type === 'directory' && !activeDirectory"
                       link
                       size="small"
                       :icon="Share"
+                      title="授权"
                       @click="openPermissions(row)"
-                    >
-                      授权
-                    </el-button>
+                    />
                     <el-button
                       link
                       size="small"
                       :icon="Edit"
+                      title="重命名"
                       :disabled="readOnly"
                       @click="openRename(row)"
-                    >
-                      重命名
-                    </el-button>
+                    />
                     <el-button
                       link
                       size="small"
                       :icon="Rank"
+                      title="移动"
                       :disabled="readOnly"
                       @click="openMove(row)"
-                    >
-                      移动
-                    </el-button>
+                    />
                     <el-button
                       link
                       type="danger"
                       size="small"
                       :icon="Delete"
+                      title="删除"
                       :disabled="readOnly"
                       @click="removeEntry(row)"
-                    >
-                      删除
-                    </el-button>
+                    />
                   </div>
                 </template>
               </el-table-column>
@@ -676,7 +676,7 @@ onMounted(() => {
       <aside class="files-side">
         <section class="card quota-card">
           <div class="side-card-head">
-            <h2>存储配额</h2>
+            <h2>配额与用量</h2>
             <el-button
               link
               size="small"
@@ -856,7 +856,7 @@ onMounted(() => {
 
 .files-head p {
   margin: 0;
-  color: var(--app-muted);
+  color: var(--muted);
   font-size: 12.5px;
 }
 
@@ -868,7 +868,7 @@ onMounted(() => {
 
 .files-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 340px;
+  grid-template-columns: minmax(0, 1fr) 320px;
   gap: 16px;
   align-items: start;
 }
@@ -876,6 +876,7 @@ onMounted(() => {
 .files-main {
   padding: 0;
   overflow: hidden;
+  min-width: 0;
 }
 
 .files-toolbar {
@@ -884,7 +885,8 @@ onMounted(() => {
   justify-content: space-between;
   gap: 12px;
   padding: 14px 16px;
-  border-bottom: 1px solid var(--app-border);
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
 }
 
 .location {
@@ -905,6 +907,7 @@ onMounted(() => {
 .toolbar-actions {
   display: flex;
   gap: 6px;
+  flex-wrap: wrap;
 }
 
 .hidden-input {
@@ -916,9 +919,14 @@ onMounted(() => {
   align-items: center;
   gap: 8px;
   padding: 9px 16px;
-  border-bottom: 1px solid var(--app-border);
-  background: #fbfcff;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
   flex-wrap: wrap;
+  min-width: 0;
+}
+
+.crumbs :deep(.el-breadcrumb) {
+  min-width: 0;
 }
 
 .crumb {
@@ -927,18 +935,19 @@ onMounted(() => {
   padding: 0;
   font: inherit;
   font-size: 12px;
-  color: var(--app-muted);
+  color: var(--muted);
   cursor: pointer;
 }
 
 .crumb:hover {
-  color: var(--el-color-primary);
+  color: var(--accent);
 }
 
 .files-body {
   display: grid;
-  grid-template-columns: 210px minmax(0, 1fr);
+  grid-template-columns: 190px minmax(0, 1fr);
   min-height: 380px;
+  min-width: 0;
 }
 
 .files-list {
@@ -954,8 +963,13 @@ onMounted(() => {
 
 .files-table {
   width: 100%;
-  --el-table-border-color: var(--app-border);
-  --el-table-header-bg-color: #fbfcff;
+  --el-table-border-color: var(--border);
+  --el-table-header-bg-color: var(--surface);
+  --el-table-header-text-color: var(--muted);
+  --el-table-bg-color: var(--bg);
+  --el-table-tr-bg-color: var(--bg);
+  --el-table-row-hover-bg-color: var(--hover);
+  --el-table-text-color: var(--text);
 }
 
 .entry-name {
@@ -978,17 +992,17 @@ onMounted(() => {
 }
 
 .entry-icon {
-  color: var(--app-muted);
-  font-size: 15px;
+  color: var(--muted);
+  font-size: 16px;
   flex: 0 0 auto;
 }
 
 .entry-icon.folder {
-  color: #e6a23c;
+  color: var(--warning);
 }
 
 .entry-name:hover span {
-  color: var(--el-color-primary);
+  color: var(--accent);
 }
 
 .row-actions {
@@ -1001,7 +1015,7 @@ onMounted(() => {
 
 .table-empty {
   padding: 16px;
-  color: var(--app-muted);
+  color: var(--muted);
   font-size: 12px;
   text-align: center;
 }
@@ -1012,7 +1026,7 @@ onMounted(() => {
   justify-content: space-between;
   gap: 10px;
   padding: 10px 16px;
-  border-top: 1px solid var(--app-border);
+  border-top: 1px solid var(--border);
   font-size: 11.5px;
 }
 
@@ -1046,7 +1060,7 @@ onMounted(() => {
   gap: 10px;
   flex-wrap: wrap;
   font-size: 10.5px;
-  color: var(--app-muted);
+  color: var(--muted);
 }
 
 .dir-section {
@@ -1057,14 +1071,14 @@ onMounted(() => {
 
 .dir-section + .dir-section {
   padding-top: 12px;
-  border-top: 1px solid var(--app-border);
+  border-top: 1px solid var(--border);
 }
 
 .dir-section-title {
   font-size: 10.5px;
   font-weight: 650;
   letter-spacing: 0.4px;
-  color: var(--app-muted);
+  color: var(--muted);
   text-transform: uppercase;
 }
 
@@ -1074,9 +1088,15 @@ onMounted(() => {
   justify-content: space-between;
   gap: 8px;
   padding: 8px;
-  border: 1px solid var(--app-border);
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: #fbfcff;
+  background: var(--bg);
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.dir-row:hover {
+  border-color: var(--accent);
+  background: var(--surface);
 }
 
 .dir-main {
@@ -1087,7 +1107,7 @@ onMounted(() => {
 }
 
 .dir-main .el-icon {
-  color: #e6a23c;
+  color: var(--warning);
   flex: 0 0 auto;
   font-size: 17px;
 }
@@ -1109,7 +1129,7 @@ onMounted(() => {
 
 .dir-sub {
   font-size: 10.5px;
-  color: var(--app-muted);
+  color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1126,13 +1146,13 @@ onMounted(() => {
 
 .dir-empty {
   padding: 4px 2px;
-  color: var(--app-muted);
+  color: var(--muted);
   font-size: 11.5px;
 }
 
 .dialog-hint {
   margin: 0 0 10px;
-  color: var(--app-muted);
+  color: var(--muted);
   font-size: 11.5px;
   line-height: 1.7;
 }
@@ -1146,7 +1166,7 @@ onMounted(() => {
 }
 
 .permission-head .el-icon {
-  color: #e6a23c;
+  color: var(--warning);
 }
 
 .grant-form {
@@ -1165,7 +1185,8 @@ onMounted(() => {
 }
 
 .grant-table {
-  --el-table-border-color: var(--app-border);
+  --el-table-border-color: var(--border);
+  --el-table-header-bg-color: var(--surface);
 }
 
 @media (max-width: 900px) {
@@ -1174,7 +1195,7 @@ onMounted(() => {
   }
 }
 
-@media (max-width: 1080px) {
+@media (max-width: 1200px) {
   .files-grid {
     grid-template-columns: 1fr;
   }

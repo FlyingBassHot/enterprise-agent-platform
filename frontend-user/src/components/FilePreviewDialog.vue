@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Download } from '@element-plus/icons-vue'
 import MarkdownRenderer from '@shared/components/renderers/MarkdownRenderer.vue'
+import { DOCX_RENDER_OPTIONS, scrubDocxContainer } from '@shared/components/renderers/docxPreview'
 import { describeError } from '@own/api/client'
 import { filesApi } from '@own/api/user'
 import type { UserFileEntry } from '@own/types'
@@ -18,7 +19,13 @@ const emit = defineEmits<{
   'update:modelValue': [value: boolean]
 }>()
 
-type PreviewKind = 'markdown' | 'text' | 'image' | 'pdf' | 'other'
+type PreviewKind = 'markdown' | 'text' | 'image' | 'pdf' | 'docx' | 'xlsx' | 'other'
+
+interface SheetData {
+  name: string
+  rows: string[][]
+  truncated: boolean
+}
 
 const TEXT_EXTENSIONS = new Set([
   'txt', 'md', 'json', 'yaml', 'yml', 'csv', 'tsv', 'ts', 'js', 'vue', 'py',
@@ -26,6 +33,8 @@ const TEXT_EXTENSIONS = new Set([
 ])
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'])
 const TEXT_LIMIT = 1024 * 1024
+const XLSX_MAX_ROWS = 500
+const XLSX_MAX_COLUMNS = 40
 
 const loading = ref(false)
 const downloading = ref(false)
@@ -34,6 +43,9 @@ const kind = ref<PreviewKind>('other')
 const textContent = ref('')
 const objectUrl = ref('')
 const blob = ref<Blob | null>(null)
+const docxContainer = ref<HTMLElement | null>(null)
+const sheets = ref<SheetData[]>([])
+const activeSheet = ref('')
 let token = 0
 
 const extension = computed(() => {
@@ -42,12 +54,51 @@ const extension = computed(() => {
   return index > 0 ? name.slice(index + 1).toLowerCase() : ''
 })
 
+const activeSheetData = computed(
+  () => sheets.value.find((sheet) => sheet.name === activeSheet.value) || sheets.value[0] || null,
+)
+
+const sheetColumns = computed(() => {
+  let width = 0
+  for (const row of activeSheetData.value?.rows || []) width = Math.max(width, row.length)
+  return Math.min(width, XLSX_MAX_COLUMNS)
+})
+
+const sheetRows = computed(() => {
+  const columns = sheetColumns.value
+  return (activeSheetData.value?.rows || []).map((row) => {
+    const cells = row.slice(0, columns)
+    while (cells.length < columns) cells.push('')
+    return cells
+  })
+})
+
+const sheetTruncated = computed(() => activeSheetData.value?.truncated ?? false)
+
+function columnName(index: number): string {
+  let name = ''
+  let value = index
+  do {
+    name = String.fromCharCode(65 + (value % 26)) + name
+    value = Math.floor(value / 26) - 1
+  } while (value >= 0)
+  return name
+}
+
+function cellText(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  if (value instanceof Date) return value.toISOString().slice(0, 16).replace('T', ' ')
+  return String(value)
+}
+
 function detectKind(): PreviewKind {
   if (TEXT_EXTENSIONS.has(extension.value)) {
     return extension.value === 'md' ? 'markdown' : 'text'
   }
   if (IMAGE_EXTENSIONS.has(extension.value)) return 'image'
   if (extension.value === 'pdf') return 'pdf'
+  if (extension.value === 'docx') return 'docx'
+  if (extension.value === 'xlsx' || extension.value === 'xls') return 'xlsx'
   return 'other'
 }
 
@@ -58,13 +109,49 @@ function revoke() {
   }
 }
 
+function clearDocx() {
+  docxContainer.value?.replaceChildren()
+}
+
+async function mountDocx(data: Blob, current: number) {
+  const { renderAsync } = await import('docx-preview')
+  const stage = document.createElement('div')
+  await renderAsync(data, stage, undefined, DOCX_RENDER_OPTIONS)
+  scrubDocxContainer(stage)
+  if (current !== token) return
+  await nextTick()
+  if (current !== token) return
+  docxContainer.value?.replaceChildren(...Array.from(stage.childNodes))
+}
+
+async function readSheets(data: Blob, current: number) {
+  const XLSX = await import('xlsx')
+  const workbook = XLSX.read(await data.arrayBuffer(), { type: 'array' })
+  const parsed = workbook.SheetNames.slice(0, 8).map((name) => {
+    const sheet = workbook.Sheets[name]
+    const raw = (sheet
+      ? XLSX.utils.sheet_to_json(sheet, { header: 1, blankrows: false, defval: '' })
+      : []) as unknown[][]
+    const rows = raw.slice(0, XLSX_MAX_ROWS).map((row) =>
+      (Array.isArray(row) ? row : []).slice(0, XLSX_MAX_COLUMNS).map(cellText),
+    )
+    return { name, rows, truncated: raw.length > XLSX_MAX_ROWS }
+  })
+  if (current !== token) return
+  sheets.value = parsed
+  activeSheet.value = parsed[0]?.name || ''
+}
+
 async function load() {
   const current = ++token
   revoke()
+  clearDocx()
   blob.value = null
   textContent.value = ''
   error.value = ''
   kind.value = 'other'
+  sheets.value = []
+  activeSheet.value = ''
   if (!props.modelValue || !props.file || props.file.type !== 'file') return
 
   const file = props.file
@@ -92,6 +179,16 @@ async function load() {
       }
       kind.value = detected
       objectUrl.value = url
+      return
+    }
+    if (detected === 'docx') {
+      kind.value = 'docx'
+      await mountDocx(data, current)
+      return
+    }
+    if (detected === 'xlsx') {
+      kind.value = 'xlsx'
+      await readSheets(data, current)
       return
     }
     kind.value = 'other'
@@ -133,6 +230,13 @@ function close() {
   emit('update:modelValue', false)
 }
 
+function onClosed() {
+  revoke()
+  clearDocx()
+  sheets.value = []
+  activeSheet.value = ''
+}
+
 watch(
   () => [props.modelValue, props.file?.path, props.ownerId] as const,
   () => void load(),
@@ -148,12 +252,12 @@ onBeforeUnmount(() => {
 <template>
   <el-dialog
     :model-value="modelValue"
-    width="min(900px, 92vw)"
+    :width="kind === 'docx' || kind === 'xlsx' ? 'min(1080px, 94vw)' : 'min(900px, 92vw)'"
     top="5vh"
     destroy-on-close
     class="file-preview-dialog"
     @update:model-value="emit('update:modelValue', $event)"
-    @closed="revoke"
+    @closed="onClosed"
   >
     <template #header>
       <div class="preview-head">
@@ -181,6 +285,41 @@ onBeforeUnmount(() => {
         :src="objectUrl"
         :title="file?.name || 'PDF 预览'"
       />
+      <div v-else-if="kind === 'docx'" ref="docxContainer" class="preview-docx" />
+      <div v-else-if="kind === 'xlsx'" class="preview-xlsx">
+        <div class="xlsx-bar">
+          <el-select
+            v-if="sheets.length > 1"
+            v-model="activeSheet"
+            size="small"
+            class="xlsx-select"
+            placeholder="工作表"
+          >
+            <el-option v-for="sheet in sheets" :key="sheet.name" :label="sheet.name" :value="sheet.name" />
+          </el-select>
+          <span v-else class="xlsx-sheet">{{ activeSheetData?.name || '工作表' }}</span>
+          <span class="preview-meta">
+            {{ sheetRows.length }} 行
+            <template v-if="sheetTruncated">（最多显示 {{ XLSX_MAX_ROWS }} 行）</template>
+          </span>
+        </div>
+        <div class="xlsx-scroll">
+          <table class="xlsx-table">
+            <thead>
+              <tr>
+                <th class="xlsx-index">#</th>
+                <th v-for="column in sheetColumns" :key="column">{{ columnName(column - 1) }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(row, rowIndex) in sheetRows" :key="rowIndex">
+                <td class="xlsx-index">{{ rowIndex + 1 }}</td>
+                <td v-for="(cell, cellIndex) in row" :key="cellIndex" :title="cell">{{ cell }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
       <div v-else-if="!loading" class="preview-other">
         <p>该文件类型暂不支持在线预览，请下载后查看。</p>
         <el-button type="primary" plain size="small" :icon="Download" @click="download">
@@ -220,7 +359,7 @@ onBeforeUnmount(() => {
 
 .preview-meta {
   font-size: 11px;
-  color: var(--app-muted);
+  color: var(--muted);
 }
 
 .preview-body {
@@ -232,10 +371,10 @@ onBeforeUnmount(() => {
 .preview-text {
   margin: 0;
   padding: 14px;
-  background: #fbfcfe;
-  border: 1px solid var(--app-border);
+  background: var(--surface);
+  border: 1px solid var(--border);
   border-radius: 10px;
-  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.65;
   white-space: pre-wrap;
@@ -255,12 +394,112 @@ onBeforeUnmount(() => {
   height: 64vh;
   border: 0;
   border-radius: 8px;
-  background: #f4f6fb;
+  background: var(--surface);
+}
+
+.preview-docx {
+  padding: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.preview-docx :deep(.docx-wrapper) {
+  background: transparent;
+  padding: 0;
+}
+
+.preview-docx :deep(.docx-wrapper > section.docx) {
+  background: var(--bg);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+  margin: 0 auto 12px;
+}
+
+.preview-xlsx {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 240px;
+}
+
+.xlsx-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.xlsx-select {
+  width: 180px;
+}
+
+.xlsx-sheet {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xlsx-scroll {
+  max-height: 60vh;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.xlsx-table {
+  border-collapse: collapse;
+  font-size: 11.5px;
+  width: max-content;
+  min-width: 100%;
+}
+
+.xlsx-table th,
+.xlsx-table td {
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  padding: 5px 9px;
+  text-align: left;
+  white-space: nowrap;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+
+.xlsx-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface);
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.xlsx-table tbody tr:hover td {
+  background: var(--hover);
+}
+
+.xlsx-index {
+  width: 44px;
+  min-width: 44px;
+  text-align: right;
+  color: var(--muted);
+  background: var(--sidebar);
+  font-variant-numeric: tabular-nums;
+}
+
+.xlsx-table th.xlsx-index {
+  background: var(--surface);
 }
 
 .preview-error {
   padding: 16px;
-  color: var(--el-color-danger);
+  color: var(--danger);
   font-size: 12.5px;
 }
 
@@ -271,7 +510,7 @@ onBeforeUnmount(() => {
   gap: 12px;
   padding: 40px 20px;
   text-align: center;
-  color: var(--app-muted);
+  color: var(--muted);
   font-size: 12.5px;
 }
 

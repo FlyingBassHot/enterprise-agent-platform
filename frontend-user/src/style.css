@@ -1,12 +1,73 @@
 :root {
-  --app-bg: #f4f6fb;
-  --app-surface: #ffffff;
-  --app-border: #e4e9f2;
-  --app-text: #172033;
-  --app-muted: #6b778c;
-  --el-color-primary: #2f6bff;
-  --el-border-radius-base: 8px;
-  --el-font-size-base: 13px;
+  color-scheme: light;
+
+  /* Base palette: neutral light workspace, low-saturation indigo accent. */
+  --bg: #ffffff;
+  --sidebar: #f7f8fa;
+  --surface: #f3f4f6;
+  --text: #20242c;
+  --muted: #667085;
+  --border: #e5e7eb;
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --success: #15803d;
+  --warning: #b45309;
+  --danger: #b91c1c;
+
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 20px;
+  --shadow-composer: 0 4px 20px rgba(15, 23, 42, 0.06);
+
+  /* Extra neutrals for hover/soft fills without introducing new hues. */
+  --hover: #eef1f5;
+  --placeholder: #98a2b3;
+
+  --font-sans:
+    'Inter', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
+
+  /* Legacy app tokens kept as aliases so existing components keep working. */
+  --app-bg: var(--bg);
+  --app-surface: var(--sidebar);
+  --app-border: var(--border);
+  --app-text: var(--text);
+  --app-muted: var(--muted);
+  --app-soft: var(--surface);
+  --app-hover: var(--hover);
+
+  /* Element Plus light theme, tuned to the accent above. */
+  --el-color-primary: var(--accent);
+  --el-color-primary-dark-2: var(--accent-hover);
+  --el-color-primary-light-3: #847eed;
+  --el-color-primary-light-5: #a7a3f2;
+  --el-color-primary-light-7: #cac8f7;
+  --el-color-primary-light-8: #dcdafa;
+  --el-color-primary-light-9: #edecfc;
+
+  --el-color-success: var(--success);
+  --el-color-success-light-9: #e8f2ec;
+  --el-color-warning: var(--warning);
+  --el-color-warning-light-9: #f8eee6;
+  --el-color-danger: var(--danger);
+  --el-color-danger-light-9: #f8e8e8;
+  --el-color-error: var(--danger);
+  --el-color-error-light-9: #f8e8e8;
+
+  --el-bg-color: #ffffff;
+  --el-bg-color-overlay: #ffffff;
+  --el-fill-color-blank: #ffffff;
+  --el-fill-color-light: var(--surface);
+  --el-fill-color-lighter: var(--sidebar);
+  --el-text-color-primary: var(--text);
+  --el-text-color-regular: #374151;
+  --el-text-color-secondary: var(--muted);
+  --el-text-color-placeholder: var(--placeholder);
+  --el-border-color: var(--border);
+  --el-border-color-light: #eef0f3;
+  --el-border-color-lighter: #f1f3f6;
+  --el-border-radius-base: var(--radius-sm);
+  --el-font-size-base: 14px;
 }
 
 * {
@@ -22,12 +83,13 @@ body,
 }
 
 body {
-  background: var(--app-bg);
-  color: var(--app-text);
-  font-family:
-    'Inter', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'Segoe UI',
-    'Helvetica Neue', Arial, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.65;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 a {
@@ -36,24 +98,25 @@ a {
 }
 
 .card {
-  background: var(--app-surface);
-  border: 1px solid var(--app-border);
-  border-radius: 14px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
   padding: 20px;
-  box-shadow: 0 1px 2px rgba(23, 32, 51, 0.03);
+  box-shadow: none;
 }
 
 .muted {
-  color: var(--app-muted);
+  color: var(--muted);
 }
 
 .mono {
-  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
 }
 
 .el-card {
-  border-radius: 14px;
+  border-radius: var(--radius-md);
+  border-color: var(--border);
 }
 
 .fade-enter-active,

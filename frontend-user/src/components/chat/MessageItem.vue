@@ -1,0 +1,250 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref } from 'vue'
+import { Check, CopyDocument } from '@element-plus/icons-vue'
+import MessageBubble from '@shared/components/MessageBubble.vue'
+import ArtifactCard from '@shared/components/artifacts/ArtifactCard.vue'
+import type { ArtifactInfo, ChatMessage } from '@own/types'
+
+const props = defineProps<{ message: ChatMessage }>()
+const emit = defineEmits<{
+  copy: [text: string]
+  'open-artifact': [artifact: ArtifactInfo]
+}>()
+
+const tone = computed(() => {
+  if (props.message.role === 'user') return 'user'
+  if (props.message.role === 'assistant') return 'agent'
+  return 'note'
+})
+
+const copied = ref(false)
+let copiedTimer: ReturnType<typeof setTimeout> | undefined
+
+function openArtifact(artifact: ArtifactInfo) {
+  emit('open-artifact', artifact)
+}
+
+async function copyContent() {
+  const text = props.message.content
+  if (!text) return
+  emit('copy', text)
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      copied.value = true
+      clearTimeout(copiedTimer)
+      copiedTimer = setTimeout(() => {
+        copied.value = false
+      }, 1600)
+    }
+  } catch {
+    // Clipboard denied (insecure context or permission): the copy event is
+    // still emitted so the host can surface its own feedback.
+  }
+}
+
+onBeforeUnmount(() => clearTimeout(copiedTimer))
+</script>
+
+<template>
+  <div
+    class="message-item"
+    :class="`is-${tone}`"
+    :title="message.created_at || undefined"
+  >
+    <MessageBubble
+      :role="message.role"
+      :content="message.content"
+      :created-at="message.created_at"
+      :streaming="message.streaming"
+      :pending="message.pending"
+      :error="message.error"
+    >
+      <template v-if="message.artifacts?.length" #artifacts>
+        <div class="message-artifacts">
+          <ArtifactCard
+            v-for="artifact in message.artifacts"
+            :key="artifact.id"
+            :artifact="artifact"
+            @open="openArtifact"
+          />
+        </div>
+      </template>
+    </MessageBubble>
+
+    <div v-if="tone === 'agent' && message.content" class="hover-actions">
+      <button
+        type="button"
+        class="copy-btn"
+        :aria-label="copied ? '已复制' : '复制消息'"
+        :title="copied ? '已复制' : '复制'"
+        @click="copyContent"
+      >
+        <el-icon :size="14">
+          <Check v-if="copied" />
+          <CopyDocument v-else />
+        </el-icon>
+        <span>{{ copied ? '已复制' : '复制' }}</span>
+      </button>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.message-item {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.message-item :deep(.message-row.message-row) {
+  margin-bottom: 0;
+}
+
+.message-item :deep(.bubble) {
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* User: right-aligned light-gray bubble, no gradient or heavy shadow. */
+.message-item.is-user :deep(.message-row .message-col) {
+  max-width: min(560px, 88%);
+  align-items: flex-end;
+}
+
+.message-item.is-user :deep(.message-row .bubble) {
+  padding: 10px 14px;
+  border-color: transparent;
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: none;
+}
+
+.message-item.is-user :deep(.message-row .head) {
+  display: none;
+}
+
+.message-item.is-user :deep(.content) {
+  font-size: 15px;
+  line-height: 1.65;
+}
+
+/* Agent: plain prose, no card chrome. */
+.message-item.is-agent :deep(.message-row .message-col) {
+  width: 100%;
+  max-width: 100%;
+  align-items: stretch;
+}
+
+.message-item.is-agent :deep(.message-row .bubble) {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.message-item.is-agent :deep(.message-row .head) {
+  display: none;
+}
+
+.message-item.is-agent :deep(.message-row .content) {
+  max-width: 100%;
+  font-size: 15px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.message-item.is-agent :deep(.message-row .error-line) {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-left: 3px solid var(--danger);
+  border-radius: var(--radius-sm);
+  background: var(--el-color-danger-light-9);
+  font-size: 13px;
+}
+
+/* Long content scrolls locally instead of widening the column. */
+.message-item :deep(.message-row .content) {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.message-item :deep(.message-row .content pre),
+.message-item :deep(.message-row .content table) {
+  max-width: 100%;
+}
+
+.message-item :deep(.message-row .content pre) {
+  overflow-x: auto;
+}
+
+/* The shared renderer breaks words anywhere; in table cells that collapses a
+   wide table instead of letting it scroll inside its wrapper. */
+.message-item :deep(.message-row .content th),
+.message-item :deep(.message-row .content td) {
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.message-artifacts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.message-artifacts :deep(.artifact-card) {
+  margin-top: 0;
+}
+
+.hover-actions {
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  height: 24px;
+  margin-top: 2px;
+}
+
+.copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 0.12s ease,
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.message-item:hover .copy-btn,
+.copy-btn:focus-visible {
+  opacity: 1;
+}
+
+.copy-btn:hover {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.copy-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (max-width: 720px) {
+  .message-item.is-user :deep(.message-row .message-col) {
+    max-width: 92%;
+  }
+}
+</style>

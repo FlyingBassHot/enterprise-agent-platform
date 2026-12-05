@@ -171,3 +171,36 @@ export interface AuthorizedDirectory {
   permissions: string[]
   raw: Record<string, unknown>
 }
+
+export interface ChatMessage {
+  id: string
+  role: string
+  content: string
+  created_at?: string | null
+  execution_id?: string | null
+  streaming?: boolean
+  pending?: boolean
+  artifacts?: ArtifactInfo[]
+  error?: string | null
+}
+
+export interface ToolCallView {
+  id: string
+  name: string
+  status: string
+  ok?: boolean | null
+  durationMs?: number | null
+  arguments?: Record<string, unknown> | null
+  error?: string | null
+}
+
+export interface SessionItem {
+  id: string
+  title: string
+  updated_at: string
+}
+
+export interface AgentSuggestion {
+  label: string
+  prompt: string
+}

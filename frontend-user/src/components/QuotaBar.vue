@@ -8,18 +8,20 @@ const props = defineProps<{
   fileCount?: number | null
 }>()
 
+const unlimited = computed(() => !props.quota || props.quota <= 0)
+
 const percent = computed(() => {
-  if (!props.quota || props.quota <= 0) return 0
+  if (unlimited.value) return 0
   return Math.max(0, Math.min(100, (props.used / props.quota) * 100))
 })
 
-const tone = computed(() => {
-  if (percent.value >= 90) return '#dc4446'
-  if (percent.value >= 70) return '#e6a23c'
-  return '#2f6bff'
-})
+const percentLabel = computed(() => `${percent.value.toFixed(1)}%`)
 
-const unlimited = computed(() => !props.quota || props.quota <= 0)
+const tone = computed(() => {
+  if (percent.value >= 90) return 'var(--danger)'
+  if (percent.value >= 70) return 'var(--warning)'
+  return 'var(--accent)'
+})
 </script>
 
 <template>
@@ -32,15 +34,21 @@ const unlimited = computed(() => !props.quota || props.quota <= 0)
         <template v-else> · 未限制</template>
       </span>
     </div>
-    <el-progress
-      v-if="!unlimited"
-      :percentage="Number(percent.toFixed(1))"
-      :stroke-width="8"
-      :show-text="false"
-      :color="tone"
-    />
+    <div
+      class="quota-track"
+      role="progressbar"
+      aria-label="已用存储空间"
+      :aria-valuemin="0"
+      :aria-valuemax="100"
+      :aria-valuenow="Math.round(percent)"
+    >
+      <span
+        class="quota-fill"
+        :style="{ width: unlimited ? '100%' : percentLabel, background: unlimited ? 'var(--border)' : tone }"
+      />
+    </div>
     <div class="quota-foot">
-      <span>{{ unlimited ? '未设置配额上限' : `已使用 ${percent.toFixed(1)}%` }}</span>
+      <span>{{ unlimited ? '未设置配额上限' : `已使用 ${percentLabel}` }}</span>
       <span v-if="fileCount !== null && fileCount !== undefined">{{ fileCount }} 个文件</span>
     </div>
   </div>
@@ -63,12 +71,28 @@ const unlimited = computed(() => !props.quota || props.quota <= 0)
 .quota-label {
   font-size: 12.5px;
   font-weight: 650;
+  color: var(--text);
 }
 
 .quota-value {
   font-size: 11.5px;
-  color: var(--app-muted);
+  color: var(--muted);
   text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.quota-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.quota-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  transition: width 0.2s ease;
 }
 
 .quota-foot {
@@ -76,6 +100,6 @@ const unlimited = computed(() => !props.quota || props.quota <= 0)
   justify-content: space-between;
   gap: 10px;
   font-size: 10.5px;
-  color: var(--app-muted);
+  color: var(--muted);
 }
 </style>

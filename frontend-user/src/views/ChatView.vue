@@ -1,58 +1,36 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import {
-  Back,
-  ChatDotRound,
-  Close,
-  Files,
-  Plus,
-  Promotion,
-  Refresh,
-  Upload,
-  VideoPause,
-} from '@element-plus/icons-vue'
-import MessageBubble from '@shared/components/MessageBubble.vue'
-import ArtifactCard from '@shared/components/artifacts/ArtifactCard.vue'
-import ToolCallCard from '@shared/components/ToolCallCard.vue'
 import { useExecutionStream, type ExecutionEventDto } from '@shared/composables/useExecutionStream'
-import AgentCard from '@own/components/AgentCard.vue'
+import { formatBytes } from '@shared/utils/format'
+import AgentHeader from '@own/components/layout/AgentHeader.vue'
+import AgentSelector from '@own/components/layout/AgentSelector.vue'
+import AppSidebar from '@own/components/layout/AppSidebar.vue'
+import Composer from '@own/components/chat/Composer.vue'
+import EmptyState from '@own/components/chat/EmptyState.vue'
+import MessageList from '@own/components/chat/MessageList.vue'
 import ArtifactPanel from '@own/components/ArtifactPanel.vue'
+import FileBrowser from '@own/components/FileBrowser.vue'
+import FilePreviewDialog from '@own/components/FilePreviewDialog.vue'
+import QuotaBar from '@own/components/QuotaBar.vue'
 import { describeError } from '@own/api/client'
-import { artifactsApi, executionsApi, userAgentsApi } from '@own/api/user'
+import { artifactsApi, executionsApi, filesApi, storageApi, userAgentsApi } from '@own/api/user'
 import { useAgentsStore } from '@own/stores/agents'
 import { useAuthStore } from '@own/stores/auth'
 import type {
+  AgentSuggestion,
   AgentView,
   ArtifactInfo,
+  ChatMessage,
   ConversationInfo,
   ExecutionInfo,
   MessageInfo,
+  SessionItem,
+  StorageQuota,
+  ToolCallView,
+  UserFileEntry,
 } from '@own/types'
-import { formatBytes, formatDate, formatDuration } from '@shared/utils/format'
-
-interface ChatMessage {
-  id: string
-  role: string
-  content: string
-  created_at?: string | null
-  execution_id?: string | null
-  streaming?: boolean
-  pending?: boolean
-  artifacts?: ArtifactInfo[]
-  error?: string | null
-}
-
-interface LiveToolCall {
-  id: string
-  name: string
-  status: string
-  ok?: boolean | null
-  durationMs?: number | null
-  arguments?: Record<string, unknown> | null
-  error?: string | null
-}
 
 const ACTIVE_STATUSES = new Set(['pending', 'queued', 'running', 'waiting_approval', 'cancelling'])
 const STATUS_LABELS: Record<string, string> = {
@@ -68,6 +46,17 @@ const STATUS_LABELS: Record<string, string> = {
   timed_out: '已超时',
 }
 
+const AGENT_STORAGE_KEY = 'user_agent_id'
+const SIDEBAR_STORAGE_KEY = 'user_sidebar_collapsed'
+
+const SUGGESTIONS: AgentSuggestion[] = [
+  { label: '总结文档', prompt: '帮我总结这份文档的核心结论' },
+  { label: '生成周报', prompt: '根据本周进展生成一份简洁周报' },
+  { label: '分析数据', prompt: '分析我上传的数据并给出关键发现' },
+  { label: '起草方案', prompt: '起草一份项目实施方案，包含里程碑与风险' },
+]
+const suggestions = SUGGESTIONS
+
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
@@ -79,28 +68,32 @@ const selectedAgent = computed<AgentView | null>(() => agentsStore.byId(agentId.
 const conversations = ref<ConversationInfo[]>([])
 const conversationsLoading = ref(false)
 const conversationsError = ref('')
-const visibleConversations = ref(20)
-const shownConversations = computed(() => conversations.value.slice(0, visibleConversations.value))
 
 const selectedConversationId = ref('')
 const selectedConversation = computed(
   () => conversations.value.find((item) => item.id === selectedConversationId.value) || null,
 )
 
+const sessions = computed<SessionItem[]>(() =>
+  conversations.value.map((conversation) => ({
+    id: conversation.id,
+    title: conversation.title || '未命名会话',
+    updated_at: conversation.updated_at,
+  })),
+)
+
 const messages = ref<ChatMessage[]>([])
 const messagesLoading = ref(false)
 const messagesError = ref('')
-const chatScroll = ref<HTMLElement | null>(null)
 
 const draft = ref('')
 const attachments = ref<ArtifactInfo[]>([])
 const uploading = ref(false)
 const sending = ref(false)
-const fileInput = ref<HTMLInputElement | null>(null)
 
 const execution = ref<ExecutionInfo | null>(null)
 const liveStatus = ref('')
-const liveToolCalls = ref<LiveToolCall[]>([])
+const liveToolCalls = ref<ToolCallView[]>([])
 const streamSeq = ref(0)
 const assistantDraftId = ref('')
 const cancelLoading = ref(false)
@@ -111,10 +104,31 @@ const activeArtifact = ref<ArtifactInfo | null>(null)
 const rightVisible = ref(false)
 const queuePosition = ref<number | null>(null)
 
+const sidebarCollapsed = ref(localStorage.getItem(SIDEBAR_STORAGE_KEY) === '1')
+const mobileOpen = ref(false)
+
+const accountOpen = ref(false)
+const agentsOpen = ref(false)
+const accountQuota = ref<StorageQuota | null>(null)
+const accountQuotaLoading = ref(false)
+
+const fileTab = ref<'files' | 'artifacts'>('files')
+const browserPath = ref('')
+const browserRefreshKey = ref(0)
+const browserUploading = ref(false)
+const previewVisible = ref(false)
+const previewFile = ref<UserFileEntry | null>(null)
+
+const previewRatio = ref(0.42)
+const resizing = ref(false)
+const contentRow = ref<HTMLElement | null>(null)
+
 let messagesToken = 0
 let appliedSeq = 0
 let autoSelectPending = true
 let queueTimer: number | null = null
+let mediaQuery: MediaQueryList | null = null
+let resizeCleanup: (() => void) | null = null
 
 const {
   connected,
@@ -124,10 +138,15 @@ const {
 } = useExecutionStream({ onEvent: handleStreamEvent })
 
 const status = computed(() => liveStatus.value || execution.value?.status || '')
-
 const statusLabel = computed(() => STATUS_LABELS[status.value] || status.value || '空闲')
+const headerStatusLabel = computed(() =>
+  status.value === 'queued' ? queueLabel.value : statusLabel.value,
+)
 const isActive = computed(() => ACTIVE_STATUSES.has(status.value))
 const canStop = computed(() => isActive.value && Boolean(execution.value) && !cancelLoading.value)
+const streamConnected = computed(() =>
+  isActive.value && execution.value ? connected.value : true,
+)
 
 const canSend = computed(
   () =>
@@ -138,7 +157,7 @@ const canSend = computed(
     draft.value.trim().length > 0,
 )
 
-const composerDisabled = computed(() => !selectedAgent.value || isActive.value || sending.value)
+const composerDisabled = computed(() => !selectedAgent.value || sending.value)
 
 const panelArtifacts = computed(() => {
   const seen = new Set<string>()
@@ -151,35 +170,23 @@ const panelArtifacts = computed(() => {
   return merged
 })
 
-const readyCount = computed(() => panelArtifacts.value.filter((item) => item.status === 'ready').length)
-
-const agentMetricsLine = computed(() => {
-  const agent = selectedAgent.value
-  if (!agent) return ''
-  const running =
-    agent.running === null
-      ? '未知'
-      : `${agent.running}${agent.maxConcurrency !== null ? `/${agent.maxConcurrency}` : ''}`
-  const queued =
-    agent.queued === null
-      ? '未知'
-      : `${agent.queued}${agent.maxQueueSize !== null ? `/${agent.maxQueueSize}` : ''}`
-  return `运行 ${running} · 排队 ${queued}`
-})
-
 const queueLabel = computed(() =>
   queuePosition.value !== null ? `排队第 ${queuePosition.value} 位` : '排队中',
 )
 
-const realtimeLine = computed(() => {
-  const agent = selectedAgent.value
-  if (!agent) return ''
+const showEmpty = computed(
+  () => !messages.value.length && !messagesLoading.value && !isActive.value,
+)
+
+const chatAlert = computed(() => {
   const parts: string[] = []
-  if (agent.utilization !== null) parts.push(`占用 ${agent.utilization.toFixed(0)}%`)
-  if (agent.avgDurationMs !== null) parts.push(`均耗 ${formatDuration(agent.avgDurationMs)}`)
-  if (agent.successRate !== null) parts.push(`成功率 ${agent.successRate.toFixed(0)}%`)
-  return parts.join(' · ')
+  if (chatError.value) parts.push(chatError.value)
+  if (messagesError.value) parts.push(messagesError.value)
+  if (streamError.value) parts.push(`流式连接中断：${streamError.value}，正在自动重连`)
+  return parts.join('；')
 })
+
+const previewStyle = computed(() => ({ width: `${(previewRatio.value * 100).toFixed(2)}%` }))
 
 function statusClass(value: string): string {
   if (value === 'running' || value === 'pending' || value === 'queued') return 'live'
@@ -224,13 +231,6 @@ function startQueuePolling(id: string) {
   queueTimer = window.setInterval(() => {
     void refreshQueuePosition(id)
   }, 3000)
-}
-
-function scrollToBottom() {
-  void nextTick(() => {
-    const el = chatScroll.value
-    if (el) el.scrollTop = el.scrollHeight
-  })
 }
 
 function resetLiveState() {
@@ -283,6 +283,10 @@ async function loadConversations(autoSelect = false) {
   }
 }
 
+function refreshConversations() {
+  void loadConversations(false)
+}
+
 function mapMessages(list: MessageInfo[]): ChatMessage[] {
   return list.map((item) => ({
     id: item.id,
@@ -308,7 +312,6 @@ async function loadMessages(conversationId: string) {
     messages.value = mapMessages(list)
     if (artifactList) artifacts.value = artifactList
     reattachArtifacts()
-    scrollToBottom()
   } catch (err) {
     if (token === messagesToken) messagesError.value = describeError(err)
   } finally {
@@ -347,29 +350,135 @@ function newChat() {
   autoSelectPending = false
 }
 
-function switchAgent(next: string) {
-  if (!next || next === agentId.value) return
-  if (isActive.value) {
-    ElMessage.warning('当前会话正在生成，请先停止生成或等待完成')
-    return
-  }
-  void router.push({ name: 'chat', params: { agentId: next } })
+function handleNewChat() {
+  newChat()
+  mobileOpen.value = false
 }
 
-function openPicker() {
-  if (isActive.value) {
-    ElMessage.warning('当前会话正在生成，请先停止生成或等待完成')
-    return
-  }
-  void router.push({ name: 'chat' })
+function handleSelectSession(id: string) {
+  const conversation = conversations.value.find((item) => item.id === id)
+  if (!conversation) return
+  mobileOpen.value = false
+  void selectConversation(conversation)
 }
 
-function pickAgent(agent: AgentView) {
+function toggleSidebar() {
+  sidebarCollapsed.value = !sidebarCollapsed.value
+  localStorage.setItem(SIDEBAR_STORAGE_KEY, sidebarCollapsed.value ? '1' : '0')
+}
+
+function agentQueueRank(agent: AgentView): number {
+  return agent.queued ?? Number.POSITIVE_INFINITY
+}
+
+function agentUtilizationRank(agent: AgentView): number {
+  return agent.utilization ?? Number.POSITIVE_INFINITY
+}
+
+function persistAgent(id: string) {
+  if (id) localStorage.setItem(AGENT_STORAGE_KEY, id)
+}
+
+async function ensureDefaultAgent() {
+  await agentsStore.load()
+  const available = agentsStore.agents
+  if (!available.length) return
+  const routeId = agentId.value
+  if (routeId && available.some((item) => item.id === routeId)) {
+    persistAgent(routeId)
+    return
+  }
+  const stored = localStorage.getItem(AGENT_STORAGE_KEY) || ''
+  const remembered = available.find((item) => item.id === stored)
+  const chosen =
+    remembered ||
+    [...available].sort(
+      (a, b) =>
+        agentQueueRank(a) - agentQueueRank(b) ||
+        agentUtilizationRank(a) - agentUtilizationRank(b) ||
+        a.displayName.localeCompare(b.displayName, 'zh-CN'),
+    )[0]
+  persistAgent(chosen.id)
+  if (agentId.value !== chosen.id) {
+    await router.replace({ name: 'chat', params: { agentId: chosen.id } })
+  }
+}
+
+async function openAccount() {
+  accountOpen.value = true
+  accountQuotaLoading.value = true
+  try {
+    await auth.fetchMe()
+    accountQuota.value = await storageApi.quota()
+  } catch (err) {
+    ElMessage.error(`账户信息加载失败：${describeError(err)}`)
+  } finally {
+    accountQuotaLoading.value = false
+  }
+}
+
+async function openAgents() {
+  agentsOpen.value = true
+  await agentsStore.load(true)
+}
+
+function handleSettings(command: 'account' | 'agents') {
+  if (command === 'account') void openAccount()
+  if (command === 'agents') void openAgents()
+}
+
+function chooseAgentById(id: string) {
+  const agent = agentsStore.byId(id)
+  if (!agent) return
   if (isActive.value) {
     ElMessage.warning('当前会话正在生成，请先停止生成或等待完成')
     return
   }
+  persistAgent(agent.id)
+  if (agent.id === agentId.value) return
   void router.push({ name: 'chat', params: { agentId: agent.id } })
+}
+
+async function logout() {
+  auth.logout()
+  await router.push('/login')
+}
+
+function openFileManager() {
+  mobileOpen.value = false
+  void router.push({ name: 'files' })
+}
+
+function togglePreview() {
+  if (rightVisible.value) {
+    rightVisible.value = false
+    return
+  }
+  openFilesPanel()
+}
+
+function openFilesPanel() {
+  activeArtifact.value = null
+  fileTab.value = 'files'
+  rightVisible.value = true
+}
+
+function closePreview() {
+  rightVisible.value = false
+  activeArtifact.value = null
+}
+
+function closeArtifact() {
+  activeArtifact.value = null
+}
+
+function switchTab(tab: 'files' | 'artifacts') {
+  fileTab.value = tab
+  if (tab === 'artifacts' && !activeArtifact.value) {
+    const preferred =
+      panelArtifacts.value.find((item) => item.status === 'ready') || panelArtifacts.value[0]
+    if (preferred) activeArtifact.value = preferred
+  }
 }
 
 function findArtifact(id: string): ArtifactInfo | null {
@@ -378,6 +487,12 @@ function findArtifact(id: string): ArtifactInfo | null {
     messages.value.flatMap((item) => item.artifacts || []).find((item) => item.id === id) ||
     null
   )
+}
+
+function selectArtifact(id: string) {
+  const artifact = findArtifact(id)
+  if (!artifact) return
+  activeArtifact.value = artifact
 }
 
 function upsertArtifact(artifact: ArtifactInfo) {
@@ -436,13 +551,8 @@ function reattachArtifacts() {
 }
 
 function openArtifact(artifact: ArtifactInfo) {
-  if (artifact.status !== 'ready') return
   activeArtifact.value = artifact
   rightVisible.value = true
-}
-
-function closeArtifact() {
-  activeArtifact.value = null
 }
 
 function textField(value: unknown, fallback: string): string {
@@ -554,7 +664,7 @@ function upsertTool(payload: Record<string, unknown>, completed: boolean) {
     payload.arguments && typeof payload.arguments === 'object'
       ? (payload.arguments as Record<string, unknown>)
       : existing?.arguments || null
-  const next: LiveToolCall = {
+  const next: ToolCallView = {
     id: key,
     name: String(payload.tool_name || existing?.name || '工具'),
     status: completed ? String(payload.status || (payload.ok ? 'success' : 'failed')) : 'running',
@@ -602,12 +712,10 @@ function handleStreamEvent(event: ExecutionEventDto) {
       const delta = String(payload.delta ?? payload.content ?? '')
       if (!delta) break
       ensureDraft().content += delta
-      scrollToBottom()
       break
     }
     case 'message_completed':
       finalizeAssistant(payload)
-      scrollToBottom()
       break
     case 'artifact_created':
     case 'artifact_completed':
@@ -695,7 +803,6 @@ async function send() {
     execution.value = null
     resetLiveState()
     liveStatus.value = 'pending'
-    scrollToBottom()
 
     const created = await executionsApi.create({
       agent_id: requestAgentId,
@@ -721,22 +828,8 @@ async function send() {
   }
 }
 
-function onEnter(event: Event) {
-  const keyboard = event as KeyboardEvent
-  if (keyboard.isComposing) return
-  event.preventDefault()
-  void send()
-}
-
-function pickFile() {
-  fileInput.value?.click()
-}
-
-async function onFilesChange(event: Event) {
-  const input = event.target as HTMLInputElement
-  const files = Array.from(input.files || [])
-  input.value = ''
-  if (!files.length) return
+async function onAttach(files: File[]) {
+  if (!files.length || uploading.value || isActive.value) return
   uploading.value = true
   try {
     for (const file of files) {
@@ -754,6 +847,10 @@ function removeAttachment(index: number) {
   attachments.value.splice(index, 1)
 }
 
+function applySuggestion(prompt: string) {
+  draft.value = prompt
+}
+
 async function cancelGeneration() {
   const id = execution.value?.id
   if (!id || cancelLoading.value) return
@@ -769,18 +866,123 @@ async function cancelGeneration() {
   }
 }
 
-function openArtifactCard(artifact: ArtifactInfo) {
-  openArtifact(artifact)
+function openPreviewFile(entry: UserFileEntry) {
+  previewFile.value = entry
+  previewVisible.value = true
 }
 
-function toggleRight() {
-  rightVisible.value = !rightVisible.value
+async function uploadToBrowser(files: File[]) {
+  if (!files.length || browserUploading.value) return
+  browserUploading.value = true
+  try {
+    for (const file of files) {
+      const target = browserPath.value ? `${browserPath.value}/${file.name}` : file.name
+      await filesApi.upload(file, { path: target })
+    }
+    browserRefreshKey.value += 1
+    ElMessage.success(`已上传 ${files.length} 个文件`)
+  } catch (err) {
+    ElMessage.error(`上传失败：${describeError(err)}`)
+  } finally {
+    browserUploading.value = false
+  }
+}
+
+async function downloadFromBrowser(entry: UserFileEntry) {
+  if (entry.type !== 'file') return
+  try {
+    const blob = await filesApi.download(entry.path || entry.name)
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = entry.name
+    link.rel = 'noopener'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000)
+  } catch (err) {
+    ElMessage.error(`下载失败：${describeError(err)}`)
+  }
+}
+
+function notifyCopied() {
+  ElMessage.success('已复制到剪贴板')
+}
+
+function artifactStatusLabel(value: string): string {
+  if (value === 'ready') return '可预览'
+  if (value === 'generating') return '生成中'
+  if (value === 'pending') return '待处理'
+  if (value === 'failed') return '失败'
+  return value || '未知'
+}
+
+function isCompactViewport(): boolean {
+  return window.matchMedia('(max-width: 1279px)').matches
+}
+
+function endResize() {
+  resizeCleanup?.()
+  resizeCleanup = null
+  resizing.value = false
+  document.body.style.userSelect = ''
+}
+
+function startResize(event: PointerEvent) {
+  if (isCompactViewport()) return
+  const row = contentRow.value
+  if (!row) return
+  event.preventDefault()
+  resizing.value = true
+  document.body.style.userSelect = 'none'
+  const rect = row.getBoundingClientRect()
+  const minRatio = Math.min(0.6, 360 / rect.width)
+  const move = (pointer: PointerEvent) => {
+    const ratio = (rect.right - pointer.clientX) / rect.width
+    previewRatio.value = Math.min(0.6, Math.max(minRatio, ratio))
+  }
+  const stop = () => endResize()
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', stop)
+  window.addEventListener('pointercancel', stop)
+  resizeCleanup = () => {
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', stop)
+    window.removeEventListener('pointercancel', stop)
+  }
+}
+
+function onResizeKeydown(event: KeyboardEvent) {
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+  const row = contentRow.value
+  if (!row) return
+  event.preventDefault()
+  const minRatio = Math.min(0.6, 360 / row.getBoundingClientRect().width)
+  const step = event.key === 'ArrowLeft' ? 0.02 : -0.02
+  previewRatio.value = Math.min(0.6, Math.max(minRatio, previewRatio.value + step))
+}
+
+function handleViewportChange(event: MediaQueryListEvent) {
+  if (!event.matches) mobileOpen.value = false
+}
+
+function handleGlobalKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || event.defaultPrevented) return
+  if (accountOpen.value || agentsOpen.value || previewVisible.value) return
+  if (document.querySelector('.artifact-panel.is-fullscreen')) return
+  if (mobileOpen.value) {
+    mobileOpen.value = false
+    return
+  }
+  if (rightVisible.value && isCompactViewport()) closePreview()
 }
 
 watch(
   () => agentId.value,
   async (next, previous) => {
     if (next === previous) return
+    if (next) persistAgent(next)
     clearChat()
     autoSelectPending = true
     chatError.value = ''
@@ -796,7 +998,10 @@ watch(selectedConversationId, () => {
 })
 
 onMounted(async () => {
-  await agentsStore.load()
+  mediaQuery = window.matchMedia('(max-width: 1279px)')
+  mediaQuery.addEventListener('change', handleViewportChange)
+  window.addEventListener('keydown', handleGlobalKeydown)
+  await ensureDefaultAgent()
   if (agentId.value) {
     await loadConversations(autoSelectPending)
     autoSelectPending = false
@@ -806,818 +1011,758 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   clearQueuePolling()
   stopStream()
+  endResize()
+  mediaQuery?.removeEventListener('change', handleViewportChange)
+  window.removeEventListener('keydown', handleGlobalKeydown)
 })
-
 </script>
 
 <template>
-  <div v-if="!agentId" class="picker-page">
-    <div class="picker-inner">
-      <header class="picker-head">
-        <div>
-          <h1>选择 Agent</h1>
-          <p>以下为你获授权且已发布的 Agent。指标约每 15 秒刷新一次。</p>
-        </div>
-        <div class="picker-actions">
-          <span class="online-summary">
-            <i class="status-dot" />
-            在线 {{ agentsStore.onlineCount }} / {{ agentsStore.agents.length }}
-          </span>
-          <el-button :icon="Refresh" :loading="agentsStore.loading" @click="agentsStore.load(true)">
-            刷新
-          </el-button>
-        </div>
-      </header>
+  <div class="chat-page">
+    <AppSidebar
+      :collapsed="sidebarCollapsed"
+      :mobile-open="mobileOpen"
+      :sessions="sessions"
+      :active-session-id="selectedConversationId"
+      :loading="conversationsLoading"
+      :error="conversationsError"
+      :agent-name="selectedAgent?.displayName || ''"
+      :user="auth.user"
+      @toggle="toggleSidebar"
+      @new-chat="handleNewChat"
+      @select-session="handleSelectSession"
+      @open-files="openFileManager"
+      @open-settings="handleSettings"
+      @refresh="refreshConversations"
+      @close-mobile="mobileOpen = false"
+    />
 
-      <el-alert
-        v-if="agentsStore.error"
-        type="error"
-        show-icon
-        :closable="false"
-        :title="agentsStore.error"
-        class="picker-alert"
-      />
-
-      <div v-loading="agentsStore.loading" class="picker-grid">
-        <AgentCard
-          v-for="agent in agentsStore.agents"
-          :key="agent.id"
-          :agent="agent"
-          :active="agent.id === agentId"
-          @select="pickAgent"
-        />
-      </div>
-
-      <el-empty
-        v-if="!agentsStore.loading && !agentsStore.agents.length"
-        description="暂无可用 Agent，请联系管理员发布并授权"
-      />
-    </div>
-  </div>
-
-  <div v-else class="chat-page">
-    <aside class="chat-side">
-      <div class="side-agent">
-        <el-select
-          :model-value="agentId"
-          size="default"
-          class="agent-select"
-          placeholder="选择 Agent"
-          @change="switchAgent"
-        >
-          <el-option
-            v-for="agent in agentsStore.agents"
-            :key="agent.id"
-            :label="agent.displayName"
-            :value="agent.id"
-          />
-        </el-select>
-        <div class="side-agent-meta">
-          <span class="status-inline">
-            <i class="status-dot" :class="{ online: selectedAgent?.online }" />
-            {{ selectedAgent?.online ? '在线' : '离线' }}
-          </span>
-          <span>{{ agentMetricsLine }}</span>
-        </div>
-        <div v-if="realtimeLine" class="side-agent-realtime">{{ realtimeLine }}</div>
-        <el-button link size="small" :icon="Back" @click="openPicker">全部 Agent</el-button>
-      </div>
-
-      <el-button class="new-chat" type="primary" plain :icon="Plus" @click="newChat">
-        新对话
-      </el-button>
-
-      <div class="side-head">
-        <span>会话</span>
-        <el-button
-          link
-          size="small"
-          :icon="Refresh"
-          :loading="conversationsLoading"
-          title="刷新会话"
-          @click="loadConversations(false)"
-        />
-      </div>
-
-      <el-alert
-        v-if="conversationsError"
-        type="error"
-        :closable="false"
-        show-icon
-        :title="conversationsError"
-        class="side-error"
-      />
-
-      <div v-loading="conversationsLoading" class="conversation-scroll">
+    <div class="main-column">
+      <div class="main-top">
         <button
-          v-for="conversation in shownConversations"
-          :key="conversation.id"
+          class="mobile-menu"
           type="button"
-          class="conversation-item"
-          :class="{ active: conversation.id === selectedConversationId }"
-          @click="selectConversation(conversation)"
+          aria-label="打开会话侧边栏"
+          title="打开会话侧边栏"
+          @click="mobileOpen = true"
         >
-          <span class="conversation-title">{{ conversation.title || '未命名会话' }}</span>
-          <span class="conversation-meta">{{ formatDate(conversation.updated_at) }}</span>
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16" />
+          </svg>
         </button>
-        <div v-if="!conversationsLoading && !conversations.length" class="side-empty">
-          还没有会话，发送第一条消息即可开始。
-        </div>
-        <el-button
-          v-if="conversations.length > visibleConversations"
-          text
-          size="small"
-          class="more-button"
-          @click="visibleConversations += 20"
-        >
-          加载更多（{{ conversations.length - visibleConversations }}）
-        </el-button>
+
+        <AgentHeader
+          class="main-header"
+          :agent="selectedAgent"
+          :status-label="headerStatusLabel"
+          :status-class="statusClass(status)"
+          :connected="streamConnected"
+          :can-stop="canStop"
+          :artifact-count="panelArtifacts.length"
+          :right-open="rightVisible"
+          :conversation-title="selectedConversation?.title || ''"
+          :loading="agentsStore.loading"
+          @open-agents="openAgents"
+          @toggle-files="togglePreview"
+          @stop="cancelGeneration"
+          @open-settings="handleSettings"
+        />
       </div>
-    </aside>
 
-    <section class="chat-main">
-      <header class="chat-head">
-        <div class="chat-title">
-          <div class="chat-title-row">
-            <el-icon><ChatDotRound /></el-icon>
-            <span class="session-title">
-              {{ selectedConversation?.title || (selectedAgent?.displayName ?? '对话') }}
-            </span>
-            <span class="status-pill" :class="statusClass(status)">{{ statusLabel }}</span>
-            <span v-if="status === 'queued'" class="status-pill queue">{{ queueLabel }}</span>
-            <span v-if="connected" class="stream-dot" title="流式连接已建立" />
+      <div ref="contentRow" class="content-row" :class="{ resizing }">
+        <section class="chat-column" aria-label="对话">
+          <div v-if="showEmpty" class="empty-wrap">
+            <el-alert
+              v-if="chatAlert"
+              class="empty-alert"
+              type="error"
+              show-icon
+              :closable="false"
+              :title="chatAlert"
+            />
+            <EmptyState
+              class="empty-hero"
+              :agent-name="selectedAgent?.displayName"
+              :suggestions="suggestions"
+              @pick="applySuggestion"
+            />
+            <div class="empty-composer">
+              <Composer
+                v-model="draft"
+                :attachments="attachments"
+                :sending="sending"
+                :uploading="uploading"
+                :can-send="canSend"
+                :can-stop="canStop"
+                :disabled="composerDisabled"
+                :hint="isActive ? '当前会话执行中，可停止生成' : 'Enter 发送 · Shift + Enter 换行'"
+                @send="send"
+                @stop="cancelGeneration"
+                @attach="onAttach"
+                @remove-attachment="removeAttachment"
+              />
+            </div>
           </div>
-          <div class="session-sub">
-            {{ selectedAgent?.displayName || '' }}
-            <template v-if="execution?.id"> · 执行 {{ execution.id.slice(0, 8) }}</template>
-          </div>
-        </div>
-        <div class="chat-actions">
-          <el-button
-            v-if="canStop"
-            size="small"
-            type="warning"
-            plain
-            :icon="VideoPause"
-            :loading="cancelLoading"
-            @click="cancelGeneration"
-          >
-            停止生成
-          </el-button>
-          <el-button
-            size="small"
-            :icon="Files"
-            :type="rightVisible ? 'primary' : 'default'"
-            plain
-            @click="toggleRight"
-          >
-            文件<span v-if="panelArtifacts.length"> {{ panelArtifacts.length }}</span>
-          </el-button>
-        </div>
-      </header>
 
-      <div ref="chatScroll" v-loading="messagesLoading" class="chat-scroll">
-        <el-alert
-          v-if="chatError"
-          class="chat-error"
-          type="error"
-          show-icon
-          :title="chatError"
-          @close="chatError = ''"
-        />
-        <el-alert
-          v-if="streamError"
-          class="chat-error"
-          type="warning"
-          show-icon
-          :closable="false"
-          :title="`流式连接中断：${streamError}，正在自动重连`"
-        />
-        <el-alert
-          v-if="messagesError"
-          class="chat-error"
-          type="error"
-          show-icon
-          :closable="false"
-          :title="messagesError"
-        />
-
-        <div v-if="!messages.length && !isActive && !messagesLoading" class="empty-chat">
-          <div class="empty-title">
-            {{ selectedAgent ? `与 ${selectedAgent.displayName} 开始对话` : 'Agent 不可用' }}
-          </div>
-          <div class="empty-sub">
-            描述你的任务，可附带文件；生成结果会在右侧预览，支持 Markdown、HTML、PDF、Word、Excel。
-          </div>
-        </div>
-
-        <MessageBubble
-          v-for="message in messages"
-          :key="message.id"
-          :role="message.role"
-          :content="message.content"
-          :created-at="message.created_at"
-          :streaming="message.streaming"
-          :error="message.error"
-        >
-          <template #artifacts>
-            <div v-if="message.artifacts?.length" class="message-artifacts">
-              <ArtifactCard
-                v-for="artifact in message.artifacts"
-                :key="artifact.id"
-                :artifact="artifact"
-                @open="openArtifactCard"
+          <template v-else>
+            <MessageList
+              class="messages"
+              :messages="messages"
+              :loading="messagesLoading"
+              :streaming="isActive"
+              :tool-calls="liveToolCalls"
+              :error="chatAlert"
+              @open-artifact="openArtifact"
+              @copy="notifyCopied"
+            />
+            <div class="composer-dock">
+              <Composer
+                v-model="draft"
+                :attachments="attachments"
+                :sending="sending"
+                :uploading="uploading"
+                :can-send="canSend"
+                :can-stop="canStop"
+                :disabled="composerDisabled"
+                :hint="isActive ? '当前会话执行中，可停止生成' : 'Enter 发送 · Shift + Enter 换行'"
+                @send="send"
+                @stop="cancelGeneration"
+                @attach="onAttach"
+                @remove-attachment="removeAttachment"
               />
             </div>
           </template>
-        </MessageBubble>
+        </section>
 
-        <div v-if="liveToolCalls.length" class="tool-stack">
-          <div class="tool-stack-title">工具调用</div>
-          <ToolCallCard
-            v-for="call in liveToolCalls"
-            :key="call.id"
-            :name="call.name"
-            :status="call.status"
-            :ok="call.ok"
-            :duration-ms="call.durationMs"
-            :arguments="call.arguments"
-            :error="call.error"
-          />
-        </div>
-      </div>
-
-      <div class="composer">
-        <div v-if="attachments.length" class="attachments">
-          <el-tag
-            v-for="(artifact, index) in attachments"
-            :key="artifact.id"
-            closable
-            type="info"
-            @close="removeAttachment(index)"
+        <Transition name="preview-drawer">
+          <aside
+            v-if="rightVisible"
+            class="preview-column"
+            :style="previewStyle"
+            aria-label="文件与产物预览"
           >
-            {{ artifact.filename }} · {{ formatBytes(artifact.size) }}
-          </el-tag>
-        </div>
-        <el-input
-          v-model="draft"
-          type="textarea"
-          :autosize="{ minRows: 2, maxRows: 6 }"
-          resize="none"
-          :disabled="composerDisabled"
-          placeholder="描述要执行的任务，Enter 发送，Shift+Enter 换行"
-          @keydown.enter.exact="onEnter"
-        />
-        <div class="composer-actions">
-          <div class="composer-left">
-            <input
-              ref="fileInput"
-              type="file"
-              class="hidden-input"
-              multiple
-              @change="onFilesChange"
+            <div
+              class="preview-resizer"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="拖动调整预览宽度"
+              tabindex="0"
+              @pointerdown="startResize"
+              @keydown="onResizeKeydown"
             />
-            <el-button size="small" :loading="uploading" :disabled="sending" @click="pickFile">
-              <el-icon><Upload /></el-icon>
-              附件
-            </el-button>
-            <span class="hint">
-              <template v-if="isActive">当前会话执行中，可停止生成</template>
-              <template v-else>Enter 发送 · Shift+Enter 换行</template>
-            </span>
-          </div>
-          <el-button type="primary" :loading="sending" :disabled="!canSend" @click="send">
-            <el-icon><Promotion /></el-icon>
-            发送
-          </el-button>
-        </div>
-      </div>
-    </section>
 
-    <aside class="chat-right" :class="{ open: rightVisible }">
-      <template v-if="activeArtifact">
-        <ArtifactPanel :artifact="activeArtifact" @close="closeArtifact" />
-      </template>
-      <template v-else>
-        <div class="right-head">
-          <span class="right-title">文件与产物</span>
-          <div class="right-head-actions">
-            <span class="right-count">{{ readyCount }} 可预览</span>
-            <el-button link size="small" :icon="Close" title="关闭" @click="rightVisible = false" />
+            <ArtifactPanel
+              v-if="activeArtifact"
+              :artifact="activeArtifact"
+              :siblings="panelArtifacts"
+              :open="true"
+              @close="closeArtifact"
+              @select="selectArtifact"
+            />
+
+            <template v-else>
+              <header class="preview-head">
+                <div class="preview-tabs" role="tablist" aria-label="预览类型">
+                  <button
+                    type="button"
+                    class="preview-tab"
+                    role="tab"
+                    :aria-selected="fileTab === 'files'"
+                    :class="{ active: fileTab === 'files' }"
+                    @click="switchTab('files')"
+                  >
+                    文件
+                  </button>
+                  <button
+                    type="button"
+                    class="preview-tab"
+                    role="tab"
+                    :aria-selected="fileTab === 'artifacts'"
+                    :class="{ active: fileTab === 'artifacts' }"
+                    @click="switchTab('artifacts')"
+                  >
+                    产物
+                    <span v-if="panelArtifacts.length" class="tab-count">{{ panelArtifacts.length }}</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  class="preview-close"
+                  aria-label="关闭预览"
+                  title="关闭预览"
+                  @click="closePreview"
+                >
+                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+                    <path d="M5 5l10 10M15 5 5 15" />
+                  </svg>
+                </button>
+              </header>
+
+              <div v-if="fileTab === 'files'" class="preview-body">
+                <FileBrowser
+                  class="preview-browser"
+                  :path="browserPath"
+                  :refresh-key="browserRefreshKey"
+                  @update:path="browserPath = $event"
+                  @open="openPreviewFile"
+                  @upload="uploadToBrowser"
+                  @download="downloadFromBrowser"
+                  @open-manager="openFileManager"
+                />
+              </div>
+
+              <div v-else class="preview-body">
+                <div v-if="panelArtifacts.length" class="artifact-list">
+                  <button
+                    v-for="artifact in panelArtifacts"
+                    :key="artifact.id"
+                    type="button"
+                    class="artifact-row"
+                    @click="openArtifact(artifact)"
+                  >
+                    <span class="artifact-icon" aria-hidden="true">
+                      <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 2.5H6a1.5 1.5 0 0 0-1.5 1.5v12A1.5 1.5 0 0 0 6 17.5h8a1.5 1.5 0 0 0 1.5-1.5V6z" />
+                        <path d="M12 2.5V6h3.5" />
+                      </svg>
+                    </span>
+                    <span class="artifact-text">
+                      <span class="artifact-name" :title="artifact.filename">{{ artifact.filename }}</span>
+                      <span class="artifact-meta">
+                        {{ artifactStatusLabel(artifact.status) }} · {{ formatBytes(artifact.size) }}
+                      </span>
+                    </span>
+                  </button>
+                </div>
+                <div v-else class="preview-empty">
+                  执行生成的产物与上传的附件会出现在这里，点击后在右侧预览。
+                </div>
+              </div>
+            </template>
+          </aside>
+        </Transition>
+      </div>
+    </div>
+
+    <div v-if="rightVisible" class="preview-backdrop" aria-hidden="true" @click="closePreview" />
+
+    <el-dialog v-model="accountOpen" title="账户" width="min(420px, calc(100vw - 32px))">
+      <div v-loading="accountQuotaLoading" class="account-dialog">
+        <div class="account-profile">
+          <el-avatar :size="48" :src="auth.avatar || undefined">
+            {{ (auth.displayName || 'U').slice(0, 1) }}
+          </el-avatar>
+          <div class="account-profile-text">
+            <strong>{{ auth.displayName }}</strong>
+            <span class="muted">@{{ auth.user?.username }}</span>
           </div>
+          <el-tag size="small" effect="light">{{ auth.roleLabel }}</el-tag>
         </div>
-        <div class="right-body">
-          <ArtifactCard
-            v-for="artifact in panelArtifacts"
-            :key="artifact.id"
-            :artifact="artifact"
-            @open="openArtifactCard"
-          />
-          <div v-if="!panelArtifacts.length" class="right-empty">
-            执行生成的产物与上传的附件会出现在这里，点击后在右侧预览。
-          </div>
-          <div v-else class="right-hint">点击文件卡片预览，支持 HTML / PDF / Word / Excel / Markdown。</div>
+        <QuotaBar
+          v-if="accountQuota"
+          :used="accountQuota.usedBytes"
+          :quota="accountQuota.quotaBytes"
+        />
+        <div class="account-meta">
+          <span class="muted">用户 ID</span>
+          <code>{{ auth.user?.id || '-' }}</code>
         </div>
-      </template>
-    </aside>
+        <el-button type="danger" plain @click="logout">退出登录</el-button>
+      </div>
+    </el-dialog>
+
+    <AgentSelector
+      v-model="agentsOpen"
+      :agents="agentsStore.agents"
+      :active-id="agentId"
+      :loading="agentsStore.loading"
+      :error="agentsStore.error"
+      @select="chooseAgentById"
+    />
+
+    <FilePreviewDialog v-model="previewVisible" :file="previewFile" />
   </div>
 </template>
 
 <style scoped>
-.picker-page {
-  flex: 1 1 auto;
-  overflow-y: auto;
-  padding: 26px 24px 40px;
-}
-
-.picker-inner {
-  max-width: 1180px;
-  margin: 0 auto;
-}
-
-.picker-head {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-  margin-bottom: 18px;
-}
-
-.picker-head h1 {
-  margin: 0 0 6px;
-  font-size: 22px;
-  letter-spacing: -0.3px;
-}
-
-.picker-head p {
-  margin: 0;
-  color: var(--app-muted);
-  font-size: 12.5px;
-}
-
-.picker-actions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.online-summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--app-muted);
-}
-
-.status-dot {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #cbd5e1;
-}
-
-.status-dot.online {
-  background: #22c55e;
-  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.16);
-}
-
-.picker-alert {
-  margin-bottom: 14px;
-}
-
-.picker-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-  gap: 14px;
-  min-height: 80px;
-}
-
 .chat-page {
-  flex: 1 1 auto;
-  min-height: 0;
-  height: calc(100vh - 56px);
-  display: grid;
-  grid-template-columns: 272px minmax(0, 1fr) 348px;
-  gap: 12px;
-  padding: 12px;
-}
-
-.chat-side,
-.chat-main,
-.chat-right {
-  background: var(--app-surface);
-  border: 1px solid var(--app-border);
-  border-radius: 14px;
-  min-height: 0;
   display: flex;
-  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
   overflow: hidden;
-  box-shadow: 0 1px 2px rgba(23, 32, 51, 0.03);
+  background: var(--bg);
+  color: var(--text);
 }
 
-.chat-side {
-  padding: 12px;
-  gap: 10px;
-}
-
-.side-agent {
-  border: 1px solid var(--app-border);
-  border-radius: 12px;
-  padding: 10px;
+.main-column {
   display: flex;
-  flex-direction: column;
-  gap: 7px;
-  background: #fbfcff;
-}
-
-.agent-select {
-  width: 100%;
-}
-
-.side-agent-meta,
-.side-agent-realtime {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 10.5px;
-  color: var(--app-muted);
-}
-
-.side-agent-realtime {
-  color: var(--el-color-primary);
-}
-
-.status-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.new-chat {
-  width: 100%;
-}
-
-.side-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11.5px;
-  font-weight: 650;
-  color: var(--app-muted);
-  letter-spacing: 0.4px;
-  padding: 2px 2px 0;
-}
-
-.side-error {
-  padding: 0;
-}
-
-.conversation-scroll {
   flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  display: flex;
   flex-direction: column;
-  gap: 4px;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 
-.conversation-item {
+.main-top {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  width: 100%;
-  padding: 9px 10px;
-  border: 1px solid transparent;
-  border-radius: 10px;
-  background: transparent;
-  text-align: left;
-  font: inherit;
-  color: inherit;
+  flex: 0 0 auto;
+  align-items: stretch;
+  min-width: 0;
+  background: var(--bg);
+}
+
+.main-header {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mobile-menu {
+  display: none;
+  flex: 0 0 48px;
+  place-items: center;
+  width: 48px;
+  height: 56px;
+  padding: 0;
+  border: 0;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
   cursor: pointer;
 }
 
-.conversation-item:hover {
-  background: rgba(47, 107, 255, 0.05);
+.mobile-menu:hover {
+  background: var(--surface);
+  color: var(--text);
 }
 
-.conversation-item.active {
-  background: rgba(47, 107, 255, 0.09);
-  border-color: rgba(47, 107, 255, 0.24);
-}
-
-.conversation-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.conversation-meta {
-  font-size: 10.5px;
-  color: var(--app-muted);
-}
-
-.side-empty {
-  padding: 10px 4px;
-  font-size: 11.5px;
-  color: var(--app-muted);
-  line-height: 1.6;
-}
-
-.more-button {
-  margin: 4px 0;
-}
-
-.chat-head {
-  flex: 0 0 auto;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--app-border);
+.content-row {
+  position: relative;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.chat-title {
+  flex: 1 1 auto;
   min-width: 0;
-}
-
-.chat-title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.session-title {
-  font-size: 13.5px;
-  font-weight: 650;
+  min-height: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 420px;
 }
 
-.session-sub {
-  margin-top: 3px;
-  font-size: 10.5px;
-  color: var(--app-muted);
+.content-row.resizing {
+  cursor: col-resize;
 }
 
-.status-pill {
-  font-size: 10px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: #f1f4f9;
-  color: var(--app-muted);
-  flex: 0 0 auto;
-}
-
-.status-pill.live {
-  background: rgba(47, 107, 255, 0.1);
-  color: var(--el-color-primary);
-}
-
-.status-pill.done {
-  background: rgba(34, 197, 94, 0.12);
-  color: #15803d;
-}
-
-.status-pill.error {
-  background: rgba(220, 68, 70, 0.1);
-  color: var(--el-color-danger);
-}
-
-.status-pill.queue {
-  background: rgba(230, 162, 60, 0.14);
-  color: #b45309;
-}
-
-.stream-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #22c55e;
-  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.16);
-}
-
-.chat-actions {
+.chat-column {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
 }
 
-.chat-scroll {
+.empty-wrap {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  min-height: 0;
+  padding: 24px;
+  overflow-y: auto;
+}
+
+.empty-wrap > .empty-hero {
+  flex: 0 0 auto;
+  width: 100%;
+  min-height: 0;
+  padding: 0 0 16px;
+}
+
+.empty-composer {
+  flex: 0 0 auto;
+  width: 100%;
+}
+
+.empty-alert {
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: 800px;
+  margin-bottom: 12px;
+}
+
+.chat-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.chat-body > .messages {
   flex: 1 1 auto;
   min-height: 0;
-  overflow-y: auto;
-  padding: 16px 16px 8px;
-  background: linear-gradient(180deg, #ffffff 0%, #fbfcff 100%);
 }
 
-.chat-error {
-  margin-bottom: 10px;
+.composer-dock {
+  flex: 0 0 auto;
+  padding: 8px 24px 18px;
+  background: var(--bg);
 }
 
-.empty-chat {
-  height: 100%;
-  min-height: 220px;
+.preview-column {
+  position: relative;
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  min-width: 360px;
+  max-width: 60%;
+  min-height: 0;
+  overflow: hidden;
+  border-left: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.preview-column > .artifact-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.preview-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -4px;
+  z-index: 2;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.preview-resizer::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  background: transparent;
+  content: '';
+  transition: background-color 140ms ease;
+}
+
+.preview-resizer:hover::after,
+.preview-resizer:focus-visible::after,
+.content-row.resizing .preview-resizer::after {
+  background: var(--accent);
+}
+
+.preview-resizer:focus-visible {
+  outline: none;
+}
+
+.preview-head {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 48px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.preview-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.preview-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    border-color 140ms ease;
+}
+
+.preview-tab:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.preview-tab.active {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.tab-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.preview-close {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.preview-close:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.preview-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.preview-body > .preview-browser {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.artifact-list {
   display: flex;
   flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  overflow-y: auto;
+}
+
+.artifact-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease;
+}
+
+.artifact-row:hover {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+.artifact-icon {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--accent);
+}
+
+.artifact-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.artifact-name {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.artifact-meta {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.preview-empty {
+  display: flex;
+  flex: 1 1 auto;
   align-items: center;
   justify-content: center;
+  padding: 32px 24px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.7;
   text-align: center;
 }
 
-.empty-title {
-  font-size: 15px;
-  font-weight: 650;
-}
-
-.empty-sub {
-  margin-top: 6px;
-  max-width: 430px;
-  font-size: 12px;
-  color: var(--app-muted);
-  line-height: 1.7;
-}
-
-.message-artifacts {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.tool-stack {
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px dashed var(--app-border);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.tool-stack-title {
-  font-size: 11px;
-  font-weight: 650;
-  color: var(--app-muted);
-  letter-spacing: 0.4px;
-}
-
-.composer {
-  flex: 0 0 auto;
-  border-top: 1px solid var(--app-border);
-  padding: 10px 14px 12px;
-  background: #fff;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.attachments {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.composer-actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.composer-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.hidden-input {
+.preview-backdrop {
   display: none;
 }
 
-.hint {
-  font-size: 11px;
-  color: var(--app-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.preview-drawer-enter-active,
+.preview-drawer-leave-active {
+  transition:
+    opacity 160ms ease,
+    transform 160ms ease;
 }
 
-.chat-right {
+.preview-drawer-enter-from,
+.preview-drawer-leave-to {
+  opacity: 0;
+}
+
+.account-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.account-profile {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.account-profile-text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
   min-width: 0;
 }
 
-.right-head {
-  flex: 0 0 auto;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--app-border);
+.account-profile-text strong {
+  overflow: hidden;
+  font-size: 15px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.account-profile-text .muted {
+  overflow: hidden;
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.account-meta {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-}
-
-.right-title {
-  font-size: 13px;
-  font-weight: 650;
-}
-
-.right-head-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.right-count {
-  font-size: 10.5px;
-  color: var(--app-muted);
-}
-
-.right-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.right-empty {
-  padding: 18px 6px;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
   font-size: 12px;
-  color: var(--app-muted);
-  line-height: 1.7;
-  text-align: center;
 }
 
-.right-hint {
-  font-size: 10.5px;
-  color: var(--app-muted);
-  padding: 2px 2px 0;
-  line-height: 1.6;
+.account-meta code {
+  overflow: hidden;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
-@media (max-width: 1320px) {
-  .chat-page {
-    grid-template-columns: 244px minmax(0, 1fr) 310px;
-  }
+.chat-page button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
-@media (max-width: 1180px) {
-  .chat-page {
-    grid-template-columns: 230px minmax(0, 1fr);
-  }
-
-  .chat-right {
-    display: none;
+@media (max-width: 1279px) {
+  .preview-column {
     position: fixed;
-    top: 56px;
+    top: 0;
     right: 0;
     bottom: 0;
-    width: min(100vw, 560px);
-    z-index: 400;
-    border-radius: 0;
-    border-left: 1px solid var(--app-border);
-    box-shadow: -8px 0 30px rgba(15, 23, 42, 0.16);
+    z-index: 70;
+    width: min(480px, 92vw) !important;
+    min-width: 0;
+    max-width: none;
+    border-left: 1px solid var(--border);
+    box-shadow: -12px 0 40px rgba(15, 23, 42, 0.16);
   }
 
-  .chat-right.open {
-    display: flex;
+  .preview-resizer {
+    display: none;
+  }
+
+  .preview-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 65;
+    display: block;
+    background: rgba(16, 24, 40, 0.28);
+  }
+
+  .preview-drawer-enter-from,
+  .preview-drawer-leave-to {
+    opacity: 0;
+    transform: translateX(18px);
   }
 }
 
-@media (max-width: 780px) {
-  .chat-page {
-    grid-template-columns: 1fr;
-    height: auto;
-    min-height: calc(100vh - 56px);
-    overflow-y: auto;
+@media (max-width: 768px) {
+  .mobile-menu {
+    display: grid;
   }
 
-  .chat-side {
-    max-height: 300px;
+  .preview-column {
+    width: 100vw !important;
+    border-left: 0;
+    box-shadow: none;
   }
 
-  .chat-main {
-    min-height: 620px;
+  .empty-wrap {
+    padding: 12px;
   }
 
-  .session-title {
-    max-width: 210px;
+  .composer-dock {
+    padding: 8px 12px 12px;
   }
+}
 
-  .chat-right {
-    top: 0;
-    width: 100vw;
+@media (prefers-reduced-motion: reduce) {
+  .preview-tab,
+  .preview-close,
+  .artifact-row,
+  .preview-resizer::after,
+  .preview-drawer-enter-active,
+  .preview-drawer-leave-active {
+    transition: none !important;
   }
 }
 </style>

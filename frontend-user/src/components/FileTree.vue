@@ -186,8 +186,8 @@ watch(
   display: flex;
   flex-direction: column;
   min-height: 0;
-  border-right: 1px solid var(--app-border);
-  background: #fbfcff;
+  border-right: 1px solid var(--border);
+  background: var(--sidebar);
 }
 
 .tree-head {
@@ -196,14 +196,14 @@ watch(
   align-items: center;
   justify-content: space-between;
   padding: 9px 10px;
-  border-bottom: 1px solid var(--app-border);
+  border-bottom: 1px solid var(--border);
 }
 
 .tree-title {
   font-size: 10.5px;
   font-weight: 650;
   letter-spacing: 0.4px;
-  color: var(--app-muted);
+  color: var(--muted);
   text-transform: uppercase;
 }
 
@@ -228,7 +228,7 @@ watch(
   padding: 6px 8px;
   font: inherit;
   font-size: 12px;
-  color: var(--app-text);
+  color: var(--text);
   text-align: left;
   cursor: pointer;
 }
@@ -240,43 +240,52 @@ watch(
 }
 
 .tree-row .el-icon {
-  color: #e6a23c;
+  color: var(--warning);
   flex: 0 0 auto;
 }
 
 .tree-row:hover {
-  background: rgba(47, 107, 255, 0.06);
+  background: var(--hover);
 }
 
 .tree-row.active {
-  background: rgba(47, 107, 255, 0.11);
-  color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+  color: var(--accent);
   font-weight: 600;
+}
+
+.tree-row.active .el-icon {
+  color: var(--accent);
+}
+
+.tree-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .tree-loading {
   margin-left: auto;
-  color: var(--app-muted);
+  color: var(--muted);
 }
 
 .tree-error {
   padding: 8px 6px;
   font-size: 11px;
-  color: var(--el-color-danger);
+  color: var(--danger);
   line-height: 1.5;
 }
 
 .tree-empty {
   padding: 8px 6px;
   font-size: 11px;
-  color: var(--app-muted);
+  color: var(--muted);
 }
 
 @media (max-width: 900px) {
   .file-tree {
     max-height: 220px;
     border-right: 0;
-    border-bottom: 1px solid var(--app-border);
+    border-bottom: 1px solid var(--border);
   }
 }
 </style>
