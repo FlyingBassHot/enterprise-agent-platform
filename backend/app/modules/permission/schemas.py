@@ -32,6 +32,10 @@ class UserOut(BaseModel):
     display_name: str = ""
     is_active: bool
     is_superuser: bool
+    role: str = "user"
+    status: str = "active"
+    avatar: str = ""
+    storage_quota_bytes: int | None = None
     department_id: str | None = None
     roles: list[str] = Field(default_factory=list)
     permissions: list[str] = Field(default_factory=list)
@@ -43,8 +47,10 @@ class UserCreate(BaseModel):
     password: str = Field(min_length=8, max_length=128)
     display_name: str = ""
     email: str | None = None
-    role_names: list[str] = Field(default_factory=lambda: ["viewer"])
+    role_names: list[str] = Field(default_factory=lambda: ["user"])
     department_id: str | None = None
+    avatar: str = Field(default="", max_length=255)
+    storage_quota_bytes: int | None = Field(default=None, ge=0)
     is_superuser: bool = False
 
 
@@ -53,8 +59,11 @@ class UserUpdate(BaseModel):
     email: str | None = None
     password: str | None = Field(default=None, min_length=8, max_length=128)
     is_active: bool | None = None
+    is_superuser: bool | None = None
     department_id: str | None = None
     role_names: list[str] | None = None
+    avatar: str | None = Field(default=None, max_length=255)
+    storage_quota_bytes: int | None = Field(default=None, ge=0)
 
 
 class TokenResponse(BaseModel):

@@ -7,6 +7,7 @@ executing user.
 
 from __future__ import annotations
 
+import hashlib
 import mimetypes
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.contracts import ArtifactInfo, UserContext
 from app.core.exceptions import (
+    ConflictError,
     NotFoundError,
     PayloadTooLargeError,
     PermissionDeniedError,
@@ -25,6 +27,12 @@ from app.core.exceptions import (
 from app.core.ids import new_id
 from app.infrastructure.database.session import get_session_factory
 from app.infrastructure.storage.local import LocalFileStorage, get_storage
+from app.modules.execution.artifact_manager import (
+    download_url,
+    preview_url,
+    quota_mb_label,
+    storage_limit_bytes,
+)
 from app.modules.execution.models import Artifact
 from app.modules.execution.repository import ExecutionRepository
 from app.modules.execution.schemas import ArtifactOut
@@ -87,10 +95,13 @@ class ArtifactService:
                 raise ValidationError(f"File exceeds the {settings.max_upload_mb} MB limit")
             chunks.append(chunk)
         current_usage = await self.repo.sum_artifact_size(actor.user_id)
-        quota_bytes = max(0, settings.user_storage_quota_mb) * 1024 * 1024
+        quota_bytes = await storage_limit_bytes(
+            self.db, actor.user_id, settings=settings
+        )
         if quota_bytes and current_usage + total > quota_bytes:
             raise PayloadTooLargeError(
-                f"Artifact storage quota exceeded ({settings.user_storage_quota_mb} MB)"
+                "Artifact storage quota exceeded "
+                f"({quota_mb_label(quota_bytes)} MB)"
             )
         data = b"".join(chunks)
 
@@ -115,10 +126,15 @@ class ArtifactService:
             size=stored.size,
             storage_key=storage_key,
             conversation_id=conversation_id,
+            format=extension.lstrip("."),
+            status="ready",
+            version=1,
+            checksum=hashlib.sha256(data).hexdigest(),
+            tenant_id=actor.tenant_id or "default",
         )
         await self.repo.create_artifact(artifact)
         await self.db.commit()
-        return ArtifactOut.model_validate(artifact)
+        return to_out(artifact)
 
     async def _load(self, actor: UserContext, artifact_id: str) -> Artifact:
         artifact = await self.repo.get_artifact(artifact_id)
@@ -143,22 +159,46 @@ class ArtifactService:
                 f"No read access to artifact {artifact.id}"
             ) from None
 
+    @staticmethod
+    def _require_ready(artifact: Artifact) -> None:
+        if artifact.status != "ready":
+            raise ConflictError(
+                f"Artifact {artifact.id} is {artifact.status}; content is not available"
+            )
+
     async def get_meta(self, actor: UserContext, artifact_id: str) -> ArtifactOut:
         artifact = await self._load(actor, artifact_id)
-        return ArtifactOut.model_validate(artifact)
+        return to_out(artifact)
+
+    async def list_for_conversation(
+        self, actor: UserContext, conversation_id: str
+    ) -> list[ArtifactOut]:
+        conversation = await self.repo.get_conversation(conversation_id)
+        if conversation is None:
+            raise NotFoundError("Conversation not found")
+        if not actor.is_superuser and conversation.user_id != actor.user_id:
+            raise PermissionDeniedError("No access to this conversation")
+        rows = await self.repo.list_conversation_artifacts(conversation_id)
+        return [to_out(row) for row in rows]
 
     async def read(self, actor: UserContext, artifact_id: str) -> tuple[ArtifactOut, bytes]:
         artifact = await self._load(actor, artifact_id)
+        self._require_ready(artifact)
         data = await self.storage.get(artifact.storage_key)
-        return ArtifactOut.model_validate(artifact), data
+        return to_out(artifact), data
 
     async def file_path(self, actor: UserContext, artifact_id: str) -> tuple[ArtifactOut, Path]:
         artifact = await self._load(actor, artifact_id)
+        self._require_ready(artifact)
         root = self.storage.root
         path = (root / artifact.storage_key).resolve()
-        if not str(path).startswith(str(root)) or not path.is_file():
+        try:
+            path.relative_to(root)
+        except ValueError:
+            raise NotFoundError(f"Artifact {artifact_id} content is missing") from None
+        if not path.is_file():
             raise NotFoundError(f"Artifact {artifact_id} content is missing")
-        return ArtifactOut.model_validate(artifact), path
+        return to_out(artifact), path
 
     async def info_for_tool(self, artifact_id: str, actor: UserContext) -> ArtifactInfo:
         artifact = await self._load(actor, artifact_id)
@@ -188,8 +228,37 @@ async def read_artifact_for_tool(
     async with get_session_factory()() as db:
         service = ArtifactService(db)
         artifact = await service._load(user, artifact_id)
+        service._require_ready(artifact)
         data = await service.storage.get(artifact.storage_key)
         return _to_info(artifact), data
 
 
-__all__ = ["ALLOWED_EXTENSIONS", "ArtifactService", "read_artifact_for_tool"]
+def resolve_format(format_value: str | None, filename: str | None) -> str:
+    """Effective artifact format: stored format, else the filename extension."""
+
+    value = (format_value or "").strip().lstrip(".").lower()
+    if not value:
+        value = Path(filename or "").suffix.lstrip(".").lower()
+    return "html" if value == "htm" else value
+
+
+def to_out(artifact: Artifact) -> ArtifactOut:
+    data = ArtifactOut.model_validate(artifact)
+    artifact_format = resolve_format(artifact.format, artifact.filename)
+    return data.model_copy(
+        update={
+            "format": artifact_format,
+            "mime_type": artifact.content_type,
+            "preview_url": preview_url(artifact.id),
+            "download_url": download_url(artifact.id),
+        }
+    )
+
+
+__all__ = [
+    "ALLOWED_EXTENSIONS",
+    "ArtifactService",
+    "read_artifact_for_tool",
+    "resolve_format",
+    "to_out",
+]

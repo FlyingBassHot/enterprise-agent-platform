@@ -4,6 +4,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowLeft, Link, Promotion, Refresh, Upload } from '@element-plus/icons-vue'
 import MessageBubble from '@/components/MessageBubble.vue'
+import ArtifactCard from '@/components/artifacts/ArtifactCard.vue'
+import ArtifactViewer from '@/components/artifacts/ArtifactViewer.vue'
 import ToolCallCard from '@/components/ToolCallCard.vue'
 import ApprovalDialog from '@/components/ApprovalDialog.vue'
 import KnowledgeCitations from '@/components/KnowledgeCitations.vue'
@@ -50,6 +52,7 @@ interface ChatMessage {
   execution_id?: string | null
   streaming?: boolean
   pending?: boolean
+  artifacts?: ArtifactInfo[]
 }
 
 interface LiveToolCall {
@@ -100,6 +103,11 @@ const previewFile = ref<{
   rootName: string
   entry: FileRootEntry
 } | null>(null)
+const conversationArtifacts = ref<ArtifactInfo[]>([])
+const activeArtifact = ref<ArtifactInfo | null>(null)
+const artifactPanelOpen = ref(false)
+const artifactWidth = ref(560)
+let resizing = false
 
 const messages = ref<ChatMessage[]>([])
 const messagesLoading = ref(false)
@@ -122,6 +130,7 @@ const approvalDialogVisible = ref(false)
 const decisionLoading = ref(false)
 const cancelLoading = ref(false)
 const chatError = ref('')
+const outputWarning = ref('')
 const streamSeq = ref(0)
 const assistantDraftId = ref('')
 const chatScroll = ref<HTMLElement | null>(null)
@@ -135,6 +144,16 @@ const {
   start: startStream,
   stop: stopStream,
 } = useExecutionStream({ onEvent: handleStreamEvent })
+
+const workspaceStyle = computed(() =>
+  artifactPanelOpen.value
+    ? { gridTemplateColumns: `280px minmax(0, 1fr) ${artifactWidth.value}px` }
+    : undefined,
+)
+
+const readyArtifacts = computed(() =>
+  conversationArtifacts.value.filter((item) => item.status === 'ready'),
+)
 
 const selectedAgent = computed(
   () => agents.value.find((item) => item.id === agentId.value) || null,
@@ -219,8 +238,25 @@ const composerDisabled = computed(
 
 function describeError(value: unknown): string {
   if (typeof value === 'object' && value !== null && 'response' in value) {
-    const response = (value as { response?: { data?: { message?: string } } }).response
-    if (response?.data?.message) return response.data.message
+    const response = (
+      value as {
+        response?: {
+          status?: number
+          data?: { message?: string; detail?: string; error?: string }
+        }
+      }
+    ).response
+    const message =
+      response?.data?.message || response?.data?.detail || response?.data?.error
+    if (typeof message === 'string' && message) return message
+    if (response?.status === 502) {
+      return '后端服务不可用（HTTP 502）：后端可能正在重启，或反向代理无法连接上游。请稍后重试；持续失败请查看 backend 容器日志。'
+    }
+    if (response?.status === 504) {
+      return '后端响应超时（HTTP 504）：请求已到达网关但上游未及时返回，请稍后重试。'
+    }
+    if (response?.status === 413) return '请求或文件超过平台大小限制（HTTP 413）。'
+    if (response?.status === 409) return '当前状态不允许该操作（HTTP 409），请刷新会话后重试。'
   }
   return value instanceof Error ? value.message : '请求失败'
 }
@@ -316,6 +352,12 @@ async function loadMessages(conversationId: string) {
   chatError.value = ''
   try {
     const list = await workspaceApi.messages(currentAgentId, conversationId)
+    let artifactList: ArtifactInfo[] = []
+    try {
+      artifactList = await artifactsApi.conversation(conversationId)
+    } catch {
+      // The conversation is still readable if the artifact index is unavailable.
+    }
     if (
       token !== messagesToken ||
       selectedConversationId.value !== conversationId ||
@@ -323,17 +365,171 @@ async function loadMessages(conversationId: string) {
     ) {
       return
     }
-    messages.value = list.map((item) => ({
+    const mapped: ChatMessage[] = list.map((item) => ({
       id: item.id,
       role: item.role,
       content: item.content,
       created_at: item.created_at,
       execution_id: item.execution_id,
+      artifacts: [],
     }))
+    attachArtifacts(mapped, artifactList)
+    conversationArtifacts.value = artifactList
+    messages.value = mapped
+    if (activeArtifact.value) {
+      const refreshed = artifactList.find((item) => item.id === activeArtifact.value?.id)
+      if (refreshed) activeArtifact.value = refreshed
+    }
   } catch (err) {
     if (token === messagesToken) chatError.value = describeError(err)
   } finally {
     if (token === messagesToken) messagesLoading.value = false
+  }
+}
+
+function attachArtifacts(target: ChatMessage[], artifactList: ArtifactInfo[]) {
+  const byMessage = new Map<string, ArtifactInfo[]>()
+  const byExecution = new Map<string, ArtifactInfo[]>()
+  for (const artifact of artifactList) {
+    if (artifact.message_id) {
+      const bucket = byMessage.get(artifact.message_id) || []
+      bucket.push(artifact)
+      byMessage.set(artifact.message_id, bucket)
+    } else if (artifact.execution_id) {
+      const bucket = byExecution.get(artifact.execution_id) || []
+      bucket.push(artifact)
+      byExecution.set(artifact.execution_id, bucket)
+    }
+  }
+  for (const message of target) {
+    if (message.role !== 'assistant') continue
+    const attached = [
+      ...(byMessage.get(message.id) || []),
+      ...(byExecution.get(message.execution_id || '') || []),
+    ]
+    if (attached.length) message.artifacts = attached
+  }
+}
+
+function upsertConversationArtifact(artifact: ArtifactInfo) {
+  const index = conversationArtifacts.value.findIndex((item) => item.id === artifact.id)
+  if (index >= 0) conversationArtifacts.value.splice(index, 1, artifact)
+  else conversationArtifacts.value.push(artifact)
+  if (activeArtifact.value?.id === artifact.id) activeArtifact.value = artifact
+}
+
+function findArtifact(artifactId: string): ArtifactInfo | null {
+  const listed = conversationArtifacts.value.find((item) => item.id === artifactId)
+  if (listed) return listed
+  for (const message of messages.value) {
+    const found = message.artifacts?.find((item) => item.id === artifactId)
+    if (found) return found
+  }
+  return activeArtifact.value?.id === artifactId ? activeArtifact.value : null
+}
+
+function lastAssistantMessage(): ChatMessage | null {
+  for (let index = messages.value.length - 1; index >= 0; index -= 1) {
+    const message = messages.value[index]
+    if (message?.role === 'assistant') return message
+  }
+  return null
+}
+
+/**
+ * Artifact events are emitted from inside the tool call, i.e. after
+ * `message_completed`, so an assistant draft is not necessarily open. Reuse the
+ * bubble that already shows the card, then the streaming draft, then the last
+ * assistant turn; never fabricate a placeholder bubble that idles at "生成中".
+ */
+function attachArtifactToMessage(artifact: ArtifactInfo) {
+  for (const message of messages.value) {
+    const list = message.artifacts
+    if (!list?.length) continue
+    const index = list.findIndex((item) => item.id === artifact.id)
+    if (index >= 0) {
+      list.splice(index, 1, artifact)
+      return
+    }
+  }
+  const target =
+    messages.value.find((item) => item.id === assistantDraftId.value) ||
+    lastAssistantMessage()
+  if (target) {
+    target.artifacts = target.artifacts || []
+    target.artifacts.push(artifact)
+    return
+  }
+  messages.value.push({
+    id: `local-artifact-${artifact.id}`,
+    role: 'assistant',
+    content: '',
+    created_at: new Date().toISOString(),
+    artifacts: [artifact],
+  })
+}
+
+function openArtifact(artifact: ArtifactInfo) {
+  if (artifact.status !== 'ready') return
+  activeArtifact.value = artifact
+  artifactPanelOpen.value = true
+}
+
+function closeArtifact() {
+  artifactPanelOpen.value = false
+  activeArtifact.value = null
+}
+
+function openFirstArtifact() {
+  const first = readyArtifacts.value[0]
+  if (first) openArtifact(first)
+}
+
+function selectArtifactById(id: string) {
+  const artifact = conversationArtifacts.value.find((item) => item.id === id)
+  if (artifact) openArtifact(artifact)
+}
+
+function startResize(event: PointerEvent) {
+  resizing = true
+  const target = event.currentTarget as HTMLElement | null
+  target?.setPointerCapture?.(event.pointerId)
+  event.preventDefault()
+}
+
+function onResize(event: PointerEvent) {
+  if (!resizing) return
+  const width = window.innerWidth - event.clientX
+  artifactWidth.value = Math.min(900, Math.max(360, Math.round(width)))
+}
+
+function stopResize() {
+  resizing = false
+}
+
+async function restoreConversationExecution(conversationId: string) {
+  if (!conversationId) return
+  const currentAgentId = agentId.value
+  try {
+    const list = await workspaceApi.executions(currentAgentId, { limit: 100 })
+    if (
+      currentAgentId !== agentId.value ||
+      selectedConversationId.value !== conversationId
+    ) {
+      return
+    }
+    const latest = list.find((item) => item.conversation_id === conversationId)
+    if (!latest) return
+    execution.value = latest
+    liveStatus.value = latest.status
+    if (latest.error) chatError.value = latest.error
+    if (!ACTIVE_STATUSES.includes(latest.status)) return
+    // The browser may have left this conversation while it was still running.
+    // Reconnect from seq 0 and rebuild the draft/tool cards from persisted events.
+    resetLiveState()
+    startStream(latest.id, 0)
+  } catch {
+    // A failed execution lookup must not prevent reading the conversation.
   }
 }
 
@@ -362,12 +558,15 @@ function clearChatState() {
   messagesToken += 1
   messagesLoading.value = false
   messages.value = []
+  conversationArtifacts.value = []
+  closeArtifact()
   draft.value = ''
   attachments.value = []
   execution.value = null
   executionDetail.value = null
   liveStatus.value = ''
   chatError.value = ''
+  outputWarning.value = ''
   resetLiveState()
 }
 
@@ -395,7 +594,7 @@ function forgetSession() {
 }
 
 async function restoreLastSession() {
-  if (isActive.value || sending.value) return
+  if (sending.value) return
   if (route.params.sessionId || selectedConversationId.value) return
   let stored = ''
   try {
@@ -438,8 +637,8 @@ async function selectConversation(conversation: ConversationInfo, syncRoute = tr
     ElMessage.warning('该对话不属于当前 Agent，已忽略')
     return
   }
-  if (isActive.value || sending.value) {
-    ElMessage.warning('当前执行仍在进行，请等待结束或先取消执行')
+  if (sending.value) {
+    ElMessage.warning('正在提交消息，请稍后切换会话')
     return
   }
   selectedConversationId.value = conversation.id
@@ -448,6 +647,8 @@ async function selectConversation(conversation: ConversationInfo, syncRoute = tr
   rightTab.value =
     conversation.root_id && hasFileRoot(conversation.root_id) ? 'files' : 'sessions'
   previewFile.value = null
+  closeArtifact()
+  conversationArtifacts.value = []
   rememberSession(conversation.id)
   messagesToken += 1
   draft.value = ''
@@ -460,6 +661,7 @@ async function selectConversation(conversation: ConversationInfo, syncRoute = tr
   stopStream()
   if (syncRoute) navigateSession(conversation.id)
   await loadMessages(conversation.id)
+  await restoreConversationExecution(conversation.id)
 }
 
 function hasFileRoot(rootId: string | null): boolean {
@@ -467,21 +669,23 @@ function hasFileRoot(rootId: string | null): boolean {
 }
 
 function newChat(rootId: string | null = null) {
-  if (isActive.value || sending.value) {
-    ElMessage.warning('当前执行仍在进行，请等待结束或先取消执行')
+  if (sending.value) {
+    ElMessage.warning('正在提交消息，请稍后新建会话')
     return
   }
   activeRootId.value = rootId
   pendingRootId.value = rootId
   rightTab.value = hasFileRoot(rootId) ? 'files' : 'sessions'
   previewFile.value = null
+  closeArtifact()
+  conversationArtifacts.value = []
   forgetSession()
   clearChatState()
   navigateSession()
 }
 
 function selectRoot(rootId: string | null) {
-  if (isActive.value || sending.value) return
+  if (sending.value) return
   activeRootId.value = rootId
   pendingRootId.value = rootId
   rightTab.value = hasFileRoot(rootId) ? 'files' : 'sessions'
@@ -519,7 +723,7 @@ async function refreshWorkspace() {
 }
 
 async function applyRouteSession() {
-  if (isActive.value || sending.value) return
+  if (sending.value) return
   const sessionId = String(route.params.sessionId || '')
   if (!sessionId) {
     if (selectedConversationId.value) clearChatState()
@@ -634,7 +838,7 @@ function finalizeAssistant(payload: Record<string, unknown>) {
   const index = messages.value.findIndex((item) => item.id === assistantDraftId.value)
   if (index >= 0) {
     const message = messages.value[index]
-    if (!content && toolCalls.length > 0) {
+    if (!content && toolCalls.length > 0 && !message.artifacts?.length) {
       messages.value.splice(index, 1)
     } else {
       message.content = content || message.content
@@ -712,6 +916,73 @@ function resolveApproval(payload: Record<string, unknown>) {
   if (dialogApproval.value?.approval_id === id) approvalDialogVisible.value = false
 }
 
+function textField(value: unknown, fallback: string): string {
+  if (value === undefined || value === null || value === '') return fallback
+  return String(value)
+}
+
+function countField(value: unknown, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (value === undefined || value === null || value === '') return fallback
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : fallback
+}
+
+/**
+ * `artifact_created` / `artifact_failed` events carry only a subset of the
+ * metadata (`artifact_failed` has no filename or size), so event payloads are
+ * merged over the record already known for that id instead of replacing it.
+ */
+function artifactFromEvent(
+  payload: Record<string, unknown>,
+  previous: ArtifactInfo | null,
+): ArtifactInfo | null {
+  const id = String(payload.id || payload.artifact_id || '')
+  if (!id) return null
+  const mime = textField(payload.mime_type || payload.content_type, previous?.mime_type || '')
+  const conversationId = payload.conversation_id
+    ? String(payload.conversation_id)
+    : previous?.conversation_id ?? (selectedConversationId.value || null)
+  const executionId = payload.execution_id
+    ? String(payload.execution_id)
+    : previous?.execution_id ?? (execution.value?.id || null)
+  return {
+    id,
+    filename: textField(payload.filename, previous?.filename || '生成文件'),
+    content_type: mime,
+    mime_type: mime,
+    format: textField(payload.format, previous?.format || ''),
+    status: textField(payload.status, previous?.status || 'ready'),
+    version: countField(payload.version, previous?.version || 1),
+    size: countField(payload.size, previous?.size || 0),
+    checksum: payload.checksum ? String(payload.checksum) : previous?.checksum ?? null,
+    error:
+      payload.error !== undefined
+        ? payload.error
+          ? String(payload.error)
+          : null
+        : previous?.error ?? null,
+    owner_id: textField(payload.owner_id, previous?.owner_id || auth.user?.id || ''),
+    conversation_id: conversationId,
+    execution_id: executionId,
+    message_id: payload.message_id ? String(payload.message_id) : previous?.message_id ?? null,
+    storage_key: previous?.storage_key || '',
+    preview_url: textField(payload.preview_url, previous?.preview_url || ''),
+    download_url: textField(payload.download_url, previous?.download_url || ''),
+    created_at: textField(payload.created_at, previous?.created_at || new Date().toISOString()),
+  }
+}
+
+function applyArtifactEvent(payload: Record<string, unknown>): ArtifactInfo | null {
+  const id = String(payload.id || payload.artifact_id || '')
+  if (!id) return null
+  const artifact = artifactFromEvent(payload, findArtifact(id))
+  if (!artifact) return null
+  upsertConversationArtifact(artifact)
+  attachArtifactToMessage(artifact)
+  return artifact
+}
+
 function handleStreamEvent(event: ExecutionEventDto) {
   const activeId = execution.value?.id
   if (!activeId) return
@@ -734,6 +1005,19 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'message_completed':
       finalizeAssistant(payload)
       break
+    case 'artifact_created':
+    case 'artifact_completed':
+    case 'artifact_failed':
+      applyArtifactEvent(payload)
+      break
+    case 'model_output_truncated': {
+      const hint = String(payload.hint || '')
+      const maxTokens = payload.max_tokens ? `（max_tokens=${payload.max_tokens}）` : ''
+      outputWarning.value = hint
+        ? `${hint}${maxTokens}`
+        : `模型输出达到上限${maxTokens}，工具参数或正文可能被截断。请提高 Agent 的 max_tokens 或缩小内容后重试。`
+      break
+    }
     case 'tool_call_started':
       liveStatus.value = 'running'
       upsertTool(payload, false)
@@ -993,6 +1277,8 @@ watch(
     pendingRootId.value = null
     rightTab.value = 'sessions'
     previewFile.value = null
+    closeArtifact()
+    conversationArtifacts.value = []
     await loadAgents()
     if (selectedAgent.value) {
       await loadConversations()
@@ -1072,7 +1358,11 @@ onMounted(async () => {
       </div>
     </header>
 
-    <div class="workspace">
+    <div
+      class="workspace"
+      :class="{ 'artifact-mode': artifactPanelOpen }"
+      :style="workspaceStyle"
+    >
       <aside class="workspace-left">
         <WorkspaceRootSidebar
           :agent-id="agentId"
@@ -1126,6 +1416,16 @@ onMounted(async () => {
         >
           <el-button size="small" type="warning" plain @click="reconnectStream">重新连接</el-button>
         </el-alert>
+        <el-alert
+          v-if="outputWarning"
+          type="warning"
+          :closable="true"
+          show-icon
+          title="模型输出被截断"
+          @close="outputWarning = ''"
+        >
+          {{ outputWarning }}
+        </el-alert>
 
         <div ref="chatScroll" v-loading="messagesLoading" class="chat-scroll">
           <div v-if="agentUnavailable" class="empty-agents">
@@ -1162,7 +1462,18 @@ onMounted(async () => {
               :created-at="message.created_at"
               :streaming="message.streaming"
               :pending="message.pending"
-            />
+            >
+              <template #artifacts>
+                <div v-if="message.artifacts?.length" class="message-artifacts">
+                  <ArtifactCard
+                    v-for="artifact in message.artifacts"
+                    :key="artifact.id"
+                    :artifact="artifact"
+                    @open="openArtifact"
+                  />
+                </div>
+              </template>
+            </MessageBubble>
 
             <KnowledgeCitations
               v-if="knowledgeCitations.length"
@@ -1252,7 +1563,7 @@ onMounted(async () => {
               <span class="hint">
                 <template v-if="rootUnavailable">当前工作区已不可用，请选择其他工作区</template>
                 <template v-else-if="conversationAgentMismatch">当前对话属于其他 Agent，请新建对话</template>
-                <template v-else-if="isActive">执行进行中，结束后可继续发送</template>
+                <template v-else-if="isActive">当前会话执行中；可切换到其他会话继续</template>
                 <template v-else>Enter 发送 · Shift+Enter 换行</template>
               </span>
             </div>
@@ -1264,7 +1575,35 @@ onMounted(async () => {
         </div>
       </section>
 
-      <aside class="workspace-right">
+      <aside v-if="artifactPanelOpen && activeArtifact" class="workspace-right artifact-panel">
+        <div
+          class="artifact-resizer"
+          title="拖动调整宽度"
+          @pointerdown="startResize"
+          @pointermove="onResize"
+          @pointerup="stopResize"
+          @pointercancel="stopResize"
+        />
+        <div v-if="conversationArtifacts.length > 1" class="artifact-switchbar">
+          <el-select
+            :model-value="activeArtifact.id"
+            size="small"
+            style="width: 100%"
+            @change="selectArtifactById"
+          >
+            <el-option
+              v-for="artifact in conversationArtifacts"
+              :key="artifact.id"
+              :label="`${artifact.filename} · ${artifact.status}`"
+              :value="artifact.id"
+              :disabled="artifact.status !== 'ready'"
+            />
+          </el-select>
+        </div>
+        <ArtifactViewer :artifact="activeArtifact" @close="closeArtifact" />
+      </aside>
+
+      <aside v-else class="workspace-right">
         <div class="right-head">
           <div class="right-tabs" role="tablist" aria-label="右侧面板">
             <button
@@ -1287,6 +1626,17 @@ onMounted(async () => {
               @click="rightTab = 'sessions'"
             >
               最近会话
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="right-tab"
+              :aria-selected="false"
+              :disabled="!readyArtifacts.length"
+              :title="readyArtifacts.length ? '打开成果预览' : '暂无成果文件'"
+              @click="openFirstArtifact"
+            >
+              成果<span v-if="conversationArtifacts.length"> {{ conversationArtifacts.length }}</span>
             </button>
           </div>
           <el-button
@@ -2113,6 +2463,82 @@ onMounted(async () => {
 
   .workspace-chip {
     max-width: 120px;
+  }
+}
+
+.message-artifacts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.artifact-panel {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  min-width: 0;
+}
+
+.artifact-panel > :deep(.artifact-viewer) {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.artifact-resizer {
+  position: absolute;
+  left: -5px;
+  top: 0;
+  bottom: 0;
+  width: 10px;
+  cursor: col-resize;
+  z-index: 5;
+}
+
+.artifact-resizer:hover {
+  background: rgba(47, 107, 255, 0.18);
+}
+
+.artifact-switchbar {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--app-border);
+  background: #f8fafc;
+  flex: 0 0 auto;
+}
+
+.workspace.artifact-mode .workspace-right {
+  padding: 0;
+}
+
+@media (max-width: 1180px) {
+  .workspace.artifact-mode {
+    grid-template-columns: 230px minmax(0, 1fr) !important;
+  }
+
+  .workspace.artifact-mode .workspace-right.artifact-panel {
+    display: flex;
+    position: fixed;
+    top: 54px;
+    right: 0;
+    bottom: 0;
+    width: min(100vw, 620px);
+    z-index: 2500;
+    background: #fff;
+    border-left: 1px solid var(--app-border);
+    border-radius: 0;
+    box-shadow: -8px 0 30px rgba(15, 23, 42, 0.16);
+  }
+}
+
+@media (max-width: 780px) {
+  .workspace.artifact-mode {
+    grid-template-columns: 1fr !important;
+    height: auto;
+    overflow-y: auto;
+  }
+
+  .workspace.artifact-mode .workspace-right.artifact-panel {
+    top: 0;
+    width: 100vw;
   }
 }
 </style>

@@ -6,13 +6,17 @@ import { Plus, Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import JsonBlock from '@/components/JsonBlock.vue'
-import { agentsApi, modelsApi } from '@/api/platform'
+import { agentsApi, modelsApi, usersApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
 import type {
+  AgentAccessInfo,
   AgentInfo,
+  AgentPublishOptions,
   AgentValidation,
   AgentVersion,
+  AgentVisibility,
   ModelConfig,
+  UserInfo,
 } from '@/types/api'
 import { formatDate, shortId } from '@/utils/format'
 
@@ -27,8 +31,26 @@ const statusFilter = ref('all')
 
 const validatingId = ref('')
 const publishingId = ref('')
+const unpublishingId = ref('')
 const validation = ref<AgentValidation | null>(null)
 const validationVisible = ref(false)
+
+const publishVisible = ref(false)
+const publishTarget = ref<AgentInfo | null>(null)
+const publishForm = ref({
+  visibility: 'all' as AgentVisibility,
+  max_concurrency: 4,
+  max_queue_size: 20,
+})
+
+const accessVisible = ref(false)
+const accessAgent = ref<AgentInfo | null>(null)
+const accessLoading = ref(false)
+const accessError = ref('')
+const accessGrants = ref<AgentAccessInfo[]>([])
+const accessUsers = ref<UserInfo[]>([])
+const accessUserId = ref('')
+const accessSaving = ref(false)
 
 const versionsVisible = ref(false)
 const versionsLoading = ref(false)
@@ -133,7 +155,29 @@ async function validateAgent(agent: AgentInfo) {
   }
 }
 
-async function publishAgent(agent: AgentInfo) {
+function visibilityLabel(value: string): string {
+  return value === 'selected' ? '指定用户' : '全部用户'
+}
+
+function accessUserLabel(userId: string): string {
+  const user = accessUsers.value.find((item) => item.id === userId)
+  if (!user) return userId
+  return user.display_name ? `${user.display_name} (${user.username})` : user.username
+}
+
+function openPublish(agent: AgentInfo) {
+  publishTarget.value = agent
+  publishForm.value = {
+    visibility: agent.visibility || 'all',
+    max_concurrency: agent.max_concurrency || 4,
+    max_queue_size: agent.max_queue_size ?? 20,
+  }
+  publishVisible.value = true
+}
+
+async function submitPublish() {
+  const agent = publishTarget.value
+  if (!agent) return
   publishingId.value = agent.id
   try {
     let result: AgentValidation
@@ -158,15 +202,114 @@ async function publishAgent(agent: AgentInfo) {
         return
       }
     }
+    const payload: AgentPublishOptions = {
+      visibility: publishForm.value.visibility,
+      max_concurrency: publishForm.value.max_concurrency,
+      max_queue_size: publishForm.value.max_queue_size,
+    }
+    let published: AgentInfo
     try {
-      await agentsApi.publish(agent.id)
-      ElMessage.success('Agent 已发布')
-      await load()
+      published = await agentsApi.publish(agent.id, payload)
     } catch {
       // interceptor surfaces the backend message
+      return
     }
+    ElMessage.success('Agent 已发布')
+    publishVisible.value = false
+    await load()
+    if (payload.visibility === 'selected') await openAccess(published)
   } finally {
     publishingId.value = ''
+  }
+}
+
+async function unpublishAgent(agent: AgentInfo) {
+  try {
+    await ElMessageBox.confirm(
+      `确定下架 Agent「${agent.name}」吗？下架后普通用户无法再提交新任务，已运行任务按平台策略处理。`,
+      '下架确认',
+      { confirmButtonText: '下架', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  unpublishingId.value = agent.id
+  try {
+    await agentsApi.unpublish(agent.id)
+    ElMessage.success('Agent 已下架')
+    await load()
+  } catch {
+    // interceptor surfaces the backend message
+  } finally {
+    unpublishingId.value = ''
+  }
+}
+
+async function openAccess(agent: AgentInfo) {
+  accessAgent.value = agent
+  accessVisible.value = true
+  accessError.value = ''
+  accessUserId.value = ''
+  await loadAccess()
+  if (!accessUsers.value.length) {
+    try {
+      accessUsers.value = await usersApi.list()
+    } catch {
+      // Manual user_id entry still works without the user directory.
+    }
+  }
+}
+
+async function loadAccess() {
+  const agent = accessAgent.value
+  if (!agent) return
+  accessLoading.value = true
+  accessError.value = ''
+  try {
+    accessGrants.value = await agentsApi.access(agent.id)
+  } catch (err) {
+    accessGrants.value = []
+    accessError.value = describeError(err)
+  } finally {
+    accessLoading.value = false
+  }
+}
+
+async function grantAccess() {
+  const agent = accessAgent.value
+  const userId = accessUserId.value.trim()
+  if (!agent || !userId) return
+  accessSaving.value = true
+  try {
+    await agentsApi.grantAccess(agent.id, userId)
+    ElMessage.success('已授权')
+    accessUserId.value = ''
+    await loadAccess()
+  } catch {
+    // interceptor surfaces the backend message
+  } finally {
+    accessSaving.value = false
+  }
+}
+
+async function revokeAccess(userId: string) {
+  const agent = accessAgent.value
+  if (!agent) return
+  try {
+    await ElMessageBox.confirm(`确定撤销用户 ${accessUserLabel(userId)} 的使用授权吗？`, '撤销授权', {
+      confirmButtonText: '撤销',
+      cancelButtonText: '取消',
+      type: 'warning',
+    })
+  } catch {
+    return
+  }
+  try {
+    await agentsApi.revokeAccess(agent.id, userId)
+    ElMessage.success('授权已撤销')
+    await loadAccess()
+  } catch {
+    // interceptor surfaces the backend message
   }
 }
 
@@ -266,6 +409,16 @@ onMounted(load)
             <span v-else class="muted">未发布</span>
           </template>
         </el-table-column>
+        <el-table-column label="发布配置" width="168">
+          <template #default="{ row }">
+            <div class="publish-cell">
+              <span class="muted">{{ visibilityLabel(row.visibility) }}</span>
+              <span class="muted mono">
+                并发 {{ row.max_concurrency }} · 队列 {{ row.max_queue_size }}
+              </span>
+            </div>
+          </template>
+        </el-table-column>
         <el-table-column label="模型" min-width="150">
           <template #default="{ row }">
             <div class="name-cell">
@@ -282,7 +435,7 @@ onMounted(load)
         <el-table-column label="更新时间" width="168">
           <template #default="{ row }">{{ formatDate(row.updated_at) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="330" fixed="right">
+        <el-table-column label="操作" width="430" fixed="right">
           <template #default="{ row }">
             <div class="row-actions">
               <el-button
@@ -306,9 +459,26 @@ onMounted(load)
                 link
                 type="success"
                 :loading="publishingId === row.id"
-                @click="publishAgent(row)"
+                @click="openPublish(row)"
               >
-                发布
+                {{ row.status === 'published' ? '重新发布' : '发布' }}
+              </el-button>
+              <el-button
+                v-if="canPublish && row.status === 'published'"
+                link
+                type="primary"
+                @click="openAccess(row)"
+              >
+                授权
+              </el-button>
+              <el-button
+                v-if="canPublish && row.status === 'published'"
+                link
+                type="danger"
+                :loading="unpublishingId === row.id"
+                @click="unpublishAgent(row)"
+              >
+                下架
               </el-button>
               <el-button
                 v-if="canPublish && row.status === 'published'"
@@ -371,6 +541,146 @@ onMounted(load)
         <el-button @click="validationVisible = false">关闭</el-button>
       </template>
     </el-dialog>
+
+    <el-dialog
+      v-model="publishVisible"
+      :title="publishTarget?.status === 'published' ? '重新发布 Agent' : '发布 Agent'"
+      width="560px"
+    >
+      <div v-if="publishTarget" class="publish-head">
+        <div>
+          <div class="drawer-title">{{ publishTarget.name }}</div>
+          <div class="muted mono">{{ publishTarget.id }}</div>
+        </div>
+        <StatusTag :status="publishTarget.status" />
+      </div>
+      <el-form label-position="top" @submit.prevent="submitPublish">
+        <el-form-item label="可见范围">
+          <el-radio-group v-model="publishForm.visibility">
+            <el-radio-button value="all">全部用户</el-radio-button>
+            <el-radio-button value="selected">指定用户</el-radio-button>
+          </el-radio-group>
+          <div class="inline-hint muted">
+            全部用户无需逐人授权；指定用户发布后需在「授权」中按 user_id 授予。
+          </div>
+        </el-form-item>
+        <div class="publish-grid">
+          <el-form-item label="最大并发（max_concurrency）">
+            <el-input-number
+              v-model="publishForm.max_concurrency"
+              :min="1"
+              :max="64"
+              controls-position="right"
+              class="full"
+            />
+            <div class="inline-hint muted">单 Agent 同时运行的任务上限，1–64。</div>
+          </el-form-item>
+          <el-form-item label="队列上限（max_queue_size）">
+            <el-input-number
+              v-model="publishForm.max_queue_size"
+              :min="0"
+              :max="1000"
+              controls-position="right"
+              class="full"
+            />
+            <div class="inline-hint muted">超过并发后等待的任务数，0 表示不排队。</div>
+          </el-form-item>
+        </div>
+      </el-form>
+      <template #footer>
+        <el-button @click="publishVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="publishingId === publishTarget?.id"
+          @click="submitPublish"
+        >
+          校验并发布
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <el-drawer
+      v-model="accessVisible"
+      :title="`使用授权 · ${accessAgent?.name || ''}`"
+      size="560px"
+    >
+      <el-alert
+        v-if="accessError"
+        type="error"
+        :closable="false"
+        show-icon
+        :title="accessError"
+        class="validation-alert"
+      >
+        <el-button link type="primary" @click="loadAccess">重试</el-button>
+      </el-alert>
+      <el-alert
+        v-if="accessAgent && accessAgent.visibility !== 'selected'"
+        type="info"
+        :closable="false"
+        show-icon
+        title="当前可见范围为“全部用户”；单独授权只在切换为“指定用户”后决定可见性。"
+        class="validation-alert"
+      />
+
+      <div class="access-grant">
+        <el-select
+          v-model="accessUserId"
+          filterable
+          allow-create
+          default-first-option
+          clearable
+          class="access-user"
+          placeholder="选择用户，或直接输入 user_id"
+        >
+          <el-option
+            v-for="user in accessUsers"
+            :key="user.id"
+            :label="`${user.username}${user.display_name ? ` · ${user.display_name}` : ''}`"
+            :value="user.id"
+          />
+        </el-select>
+        <el-button
+          type="primary"
+          :loading="accessSaving"
+          :disabled="!accessUserId"
+          @click="grantAccess"
+        >
+          授权
+        </el-button>
+      </div>
+      <div class="inline-hint muted">
+        授权按用户 ID 持久保存；撤销后该用户无法再看到或提交此 Agent。
+      </div>
+
+      <el-table
+        v-loading="accessLoading"
+        :data="accessGrants"
+        row-key="id"
+        size="small"
+        class="access-table"
+      >
+        <el-table-column label="用户" min-width="190">
+          <template #default="{ row }">
+            <div class="name-cell">
+              <span>{{ accessUserLabel(row.user_id) }}</span>
+              <span class="muted mono">{{ row.user_id }}</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="授权时间" width="168">
+          <template #default="{ row }">{{ formatDate(row.created_at) }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="80">
+          <template #default="{ row }">
+            <el-button link type="danger" @click="revokeAccess(row.user_id)">撤销</el-button>
+          </template>
+        </el-table-column>
+        <template #empty>
+          <el-empty description="暂无单独授权" :image-size="70" />
+        </template>
+      </el-table>
+    </el-drawer>
 
     <el-drawer v-model="versionsVisible" title="版本记录" size="560px">
       <div v-if="versionsAgent" class="drawer-head">
@@ -519,5 +829,53 @@ onMounted(load)
   font-size: 12px;
   font-weight: 600;
   margin-bottom: 8px;
+}
+
+.publish-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.publish-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--app-border);
+  margin-bottom: 14px;
+}
+
+.publish-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.access-grant {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.access-user {
+  flex: 1;
+}
+
+.access-table {
+  margin-top: 12px;
+}
+
+.full {
+  width: 100%;
+}
+
+.inline-hint {
+  font-size: 12px;
+  line-height: 1.6;
+  margin-top: 4px;
 }
 </style>

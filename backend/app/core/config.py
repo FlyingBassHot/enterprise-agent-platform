@@ -32,6 +32,14 @@ class Settings(BaseSettings):
     storage_dir: str = "./data/files"
     max_upload_mb: int = 50
 
+    # Generated artifacts (create_artifact). Content is validated JSON rendered
+    # by platform-owned generators; no model code is ever executed.
+    artifact_max_mb: int = 25
+    artifact_generation_timeout_seconds: int = 45
+    # Embed a local CJK font for PDF output. Empty means search common system
+    # paths, then fall back to ReportLab's built-in STSong-Light CID font.
+    artifact_pdf_font_path: str = ""
+
     cors_origins: Annotated[list[str], NoDecode] = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",
@@ -115,6 +123,14 @@ class Settings(BaseSettings):
 
     execution_max_iterations: int = 12
     execution_timeout_seconds: int = 600
+    # Single-process scheduler limits.  Per-agent limits come from the agent
+    # record; these defaults apply before an agent has been scheduled.
+    execution_global_max_concurrency: int = 8
+    execution_user_max_concurrency: int = 2
+    execution_agent_default_max_concurrency: int = 4
+    execution_agent_default_queue_size: int = 20
+    execution_queue_timeout_seconds: int = 1800
+    execution_metrics_window_minutes: int = 60
     # Last-resort resource guard per execution. 0 disables it.
     execution_token_budget: int = 200_000
     # Upper bound on concurrently running tool calls in one batch.

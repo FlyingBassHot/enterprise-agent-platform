@@ -18,8 +18,21 @@ client.interceptors.response.use(
   (response) => response,
   (error) => {
     const status = error.response?.status
+    const payload = error.response?.data as
+      | { message?: string; detail?: string; error?: string }
+      | string
+      | undefined
+    const backendMessage =
+      typeof payload === 'string'
+        ? ''
+        : payload?.message || payload?.detail || payload?.error
     const message =
-      error.response?.data?.message || error.message || '请求失败'
+      backendMessage ||
+      (status === 502
+        ? '后端服务不可用（HTTP 502）：后端可能正在重启，或反向代理无法连接上游。请稍后重试。'
+        : status === 504
+          ? '后端响应超时（HTTP 504），请稍后重试。'
+          : error.message || '请求失败')
     if (status === 401) {
       localStorage.removeItem('access_token')
       if (!window.location.pathname.startsWith('/login')) {

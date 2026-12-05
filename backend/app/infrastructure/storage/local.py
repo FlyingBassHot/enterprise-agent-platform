@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 
 from app.core.config import get_settings
@@ -27,6 +28,18 @@ class LocalFileStorage:
         path.parent.mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(path.write_bytes, data)
         return StoredObject(key=key, uri=path.as_uri(), size=len(data), content_type=content_type)
+
+    async def promote(self, source_key: str, target_key: str) -> None:
+        """Atomically move a validated temp object into its final key."""
+
+        source = self._path(source_key)
+        target = self._path(target_key)
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        def _move() -> None:
+            os.replace(source, target)
+
+        await asyncio.to_thread(_move)
 
     async def get(self, key: str) -> bytes:
         path = self._path(key)

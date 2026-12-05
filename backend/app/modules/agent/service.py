@@ -17,15 +17,19 @@ from app.core.exceptions import (
 )
 from app.core.ids import new_id
 from app.core.policy import effective_token_budget
-from app.modules.agent.models import Agent, AgentVersion
+from app.modules.agent.models import Agent, AgentVersion, UserAgentPermission
 from app.modules.agent.repository import AgentRepository
 from app.modules.agent.schemas import (
+    AgentAccessOut,
     AgentConfig,
     AgentCreate,
+    AgentLimits,
     AgentOut,
+    AgentPublishOptions,
     AgentUpdate,
     AgentValidationResult,
     AgentVersionOut,
+    AvailableAgentOut,
 )
 from app.modules.permission.service import PermissionService
 
@@ -56,6 +60,8 @@ class AgentService:
         agent = Agent(
             name=payload.name,
             description=payload.description,
+            display_name=payload.display_name,
+            avatar=payload.avatar,
             status="draft",
             owner_id=actor.user_id,
             draft_config=payload.config.model_dump(mode="json"),
@@ -75,6 +81,10 @@ class AgentService:
             agent.name = payload.name
         if payload.description is not None:
             agent.description = payload.description
+        if payload.display_name is not None:
+            agent.display_name = payload.display_name
+        if payload.avatar is not None:
+            agent.avatar = payload.avatar
         if payload.config is not None:
             agent.draft_config = payload.config.model_dump(mode="json")
         await self.db.commit()
@@ -94,7 +104,14 @@ class AgentService:
         result, _, _ = await self._collect_validation(agent, actor)
         return result
 
-    async def publish(self, agent_id: str, actor: UserContext) -> AgentOut:
+    async def publish(
+        self, agent_id: str, actor: UserContext, options: AgentPublishOptions | None = None
+    ) -> AgentOut:
+        return await self.publish_options(agent_id, actor, options)
+
+    async def publish_options(
+        self, agent_id: str, actor: UserContext, options: AgentPublishOptions | None = None
+    ) -> AgentOut:
         agent = await self._get_authorized(agent_id, actor, "agents:publish", "publish")
         result, tool_descriptors, skill_contexts = await self._collect_validation(agent, actor)
         if not result.valid:
@@ -183,12 +200,69 @@ class AgentService:
         )
         self.db.add(version)
         await self._skill_service().sync_agent_bindings(agent.id, skill_contexts, actor)
+        if options is not None:
+            if options.visibility is not None:
+                agent.visibility = options.visibility
+            if options.max_concurrency is not None:
+                agent.max_concurrency = options.max_concurrency
+            if options.max_queue_size is not None:
+                agent.max_queue_size = options.max_queue_size
         agent.status = "published"
         agent.current_version_id = version_id
         agent.published_at = now
         await self.db.commit()
         await self.db.refresh(agent)
         return await self._agent_out(agent)
+
+    async def unpublish(self, agent_id: str, actor: UserContext) -> AgentOut:
+        agent = await self._get_authorized(agent_id, actor, "agents:publish", "publish")
+        agent.status = "draft"
+        agent.published_at = None
+        await self.db.commit()
+        await self.db.refresh(agent)
+        return await self._agent_out(agent)
+
+    async def set_limits(
+        self, agent_id: str, limits: AgentLimits, actor: UserContext
+    ) -> AgentOut:
+        agent = await self._get_authorized(agent_id, actor, "agents:publish", "publish")
+        agent.max_concurrency = limits.max_concurrency
+        agent.max_queue_size = limits.max_queue_size
+        await self.db.commit()
+        await self.db.refresh(agent)
+        return await self._agent_out(agent)
+
+    # -------------------------------------------------------------------- access
+
+    async def list_access(self, agent_id: str, actor: UserContext) -> list[AgentAccessOut]:
+        agent = await self._get_authorized(agent_id, actor, "agents:publish", "publish")
+        return [
+            AgentAccessOut.model_validate(grant) for grant in await self.repo.list_grants(agent.id)
+        ]
+
+    async def grant_access(
+        self, agent_id: str, user_id: str, actor: UserContext
+    ) -> AgentAccessOut:
+        agent = await self._get_authorized(agent_id, actor, "agents:publish", "publish")
+        target = await PermissionService(self.db).repo.get_user(user_id)
+        if target is None:
+            raise NotFoundError("User not found")
+        grant = await self.repo.get_grant(agent.id, target.id)
+        if grant is None:
+            grant = UserAgentPermission(agent_id=agent.id, user_id=target.id)
+            self.db.add(grant)
+        grant.granted_by = actor.user_id
+        await self.db.commit()
+        await self.db.refresh(grant)
+        return AgentAccessOut.model_validate(grant)
+
+    async def revoke_access(self, agent_id: str, user_id: str, actor: UserContext) -> None:
+        agent = await self._get_authorized(agent_id, actor, "agents:publish", "publish")
+        grant = await self.repo.get_grant(agent.id, user_id)
+        if grant is None:
+            return
+        await self.db.delete(grant)
+        await self.db.commit()
 
     async def disable(self, agent_id: str, actor: UserContext) -> AgentOut:
         agent = await self._get_authorized(agent_id, actor, "agents:publish", "publish")
@@ -249,11 +323,27 @@ class AgentService:
             return None
         return AgentSnapshot.model_validate(version.snapshot)
 
-    async def list_usable(self, actor: UserContext) -> list[tuple[Agent, AgentSnapshot]]:
-        """Published agents whose snapshot permissions the actor satisfies."""
+    def _has_user_access(
+        self, agent: Agent, actor: UserContext, granted: set[str]
+    ) -> bool:
+        """Published agents visible to the actor through publishing rules."""
 
+        if agent.status != "published" or not agent.current_version_id:
+            return False
+        if actor.is_superuser or agent.owner_id == actor.user_id:
+            return True
+        if agent.visibility == "all":
+            return True
+        return agent.id in granted
+
+    async def list_usable(self, actor: UserContext) -> list[tuple[Agent, AgentSnapshot]]:
+        """Published agents the actor may use (publishing rules + snapshot permissions)."""
+
+        granted = await self.repo.granted_agent_ids(actor.user_id)
         usable: list[tuple[Agent, AgentSnapshot]] = []
         for agent in await self.repo.list_agents():
+            if not self._has_user_access(agent, actor, granted):
+                continue
             snapshot = await self._published_snapshot(agent)
             if snapshot is None:
                 continue
@@ -265,14 +355,43 @@ class AgentService:
         return usable
 
     async def load_usable_agent(
-        self, agent_id: str, actor: UserContext
+        self,
+        agent_id: str,
+        actor: UserContext,
+        *,
+        disabled_is_conflict: bool = False,
     ) -> tuple[Agent, AgentSnapshot]:
         agent = await self._get_agent_or_404(agent_id)
+        if disabled_is_conflict and agent.status == "disabled":
+            raise ConflictError(f"Agent {agent.name} is disabled")
         snapshot = await self._published_snapshot(agent)
         if snapshot is None:
             raise NotFoundError("Agent is not published or has no current version")
+        granted = await self.repo.granted_agent_ids(actor.user_id)
+        if not self._has_user_access(agent, actor, granted):
+            raise PermissionDeniedError(f"No access to agent {agent.id}")
         self.require_snapshot_access(actor, snapshot)
         return agent, snapshot
+
+    async def list_available(self, actor: UserContext) -> list[AvailableAgentOut]:
+        """Ordinary-user catalogue: published agents the actor may use."""
+
+        await PermissionService(self.db).require_permission(actor, "executions:read")
+        return [
+            AvailableAgentOut(
+                id=agent.id,
+                display_name=agent.display_name,
+                name=agent.name,
+                description=agent.description,
+                avatar=agent.avatar,
+                status=agent.status,
+                max_concurrency=agent.max_concurrency,
+                max_queue_size=agent.max_queue_size,
+                published_at=agent.published_at,
+                current_version=snapshot.version,
+            )
+            for agent, snapshot in await self.list_usable(actor)
+        ]
 
     # -------------------------------------------------------------------- helpers
 
@@ -426,8 +545,13 @@ class AgentService:
             id=agent.id,
             name=agent.name,
             description=agent.description,
+            display_name=agent.display_name,
+            avatar=agent.avatar,
             status=agent.status,
             owner_id=agent.owner_id,
+            visibility=agent.visibility,
+            max_concurrency=agent.max_concurrency,
+            max_queue_size=agent.max_queue_size,
             draft_config=AgentConfig.model_validate(agent.draft_config),
             current_version_id=agent.current_version_id,
             current_version=current_version,

@@ -130,6 +130,15 @@ async def list_users(
     return await PermissionService(db).list_users()
 
 
+@users_router.get("/users/{user_id}", response_model=UserOut)
+async def get_user(
+    user_id: str,
+    _: UserContext = Depends(require_permission("users:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    return await PermissionService(db).get_user(user_id)
+
+
 @users_router.post("/users", response_model=UserOut, status_code=201)
 async def create_user(
     payload: UserCreate,

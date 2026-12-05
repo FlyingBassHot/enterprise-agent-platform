@@ -1,8 +1,10 @@
 import client from './client'
 import type {
   AccessPolicyInfo,
+  AgentAccessInfo,
   AgentConfig,
   AgentInfo,
+  AgentPublishOptions,
   AgentValidation,
   AgentVersion,
   ModelConfig,
@@ -65,8 +67,17 @@ export const agentsApi = {
   remove: (id: string) => client.delete(`/agents/${id}`),
   validate: (id: string) =>
     client.post<AgentValidation>(`/agents/${id}/validate`).then((r) => r.data),
-  publish: (id: string) => client.post<AgentInfo>(`/agents/${id}/publish`).then((r) => r.data),
+  publish: (id: string, payload?: AgentPublishOptions) =>
+    client.post<AgentInfo>(`/agents/${id}/publish`, payload || {}).then((r) => r.data),
+  unpublish: (id: string) =>
+    client.post<AgentInfo>(`/agents/${id}/unpublish`).then((r) => r.data),
   disable: (id: string) => client.post<AgentInfo>(`/agents/${id}/disable`).then((r) => r.data),
+  access: (id: string) =>
+    client.get<AgentAccessInfo[]>(`/agents/${id}/access`).then((r) => r.data),
+  grantAccess: (id: string, userId: string) =>
+    client.put<AgentAccessInfo>(`/agents/${id}/access/${userId}`).then((r) => r.data),
+  revokeAccess: (id: string, userId: string) =>
+    client.delete(`/agents/${id}/access/${userId}`),
   versions: (id: string) =>
     client.get<AgentVersion[]>(`/agents/${id}/versions`).then((r) => r.data),
 }
@@ -314,7 +325,19 @@ export const artifactsApi = {
       .then((r) => r.data)
   },
   meta: (id: string) => client.get<ArtifactInfo>(`/artifacts/${id}/meta`).then((r) => r.data),
-  downloadUrl: (id: string) => `/api/v1/artifacts/${id}`,
+  preview: (id: string, signal?: AbortSignal) =>
+    client
+      .get<Blob>(`/artifacts/${id}/preview`, { responseType: 'blob', signal })
+      .then((r) => r.data),
+  download: (id: string, signal?: AbortSignal) =>
+    client
+      .get<Blob>(`/artifacts/${id}/download`, { responseType: 'blob', signal })
+      .then((r) => r.data),
+  conversation: (conversationId: string) =>
+    client
+      .get<ArtifactInfo[]>(`/conversations/${conversationId}/artifacts`)
+      .then((r) => r.data),
+  downloadUrl: (id: string) => `/api/v1/artifacts/${id}/download`,
 }
 
 export const auditApi = {

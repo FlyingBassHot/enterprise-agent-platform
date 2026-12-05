@@ -19,6 +19,7 @@ class ExecutionMode(StrEnum):
 
 class ExecutionStatus(StrEnum):
     PENDING = "pending"
+    QUEUED = "queued"
     RUNNING = "running"
     WAITING_APPROVAL = "waiting_approval"
     COMPLETED = "completed"
@@ -26,6 +27,7 @@ class ExecutionStatus(StrEnum):
     INCOMPLETE = "incomplete"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    TIMED_OUT = "timed_out"
 
 
 class ApprovalStatus(StrEnum):
@@ -110,4 +112,5 @@ TERMINAL_EXECUTION_STATUSES = {
     ExecutionStatus.INCOMPLETE,
     ExecutionStatus.FAILED,
     ExecutionStatus.CANCELLED,
+    ExecutionStatus.TIMED_OUT,
 }

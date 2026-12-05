@@ -182,6 +182,31 @@ class CancelResult(BaseModel):
     status: str
 
 
+class AgentMetricsOut(BaseModel):
+    """Live capacity plus historical performance for one agent.
+
+    Averages and success_rate stay ``None`` until there is real data; they are
+    never filled with placeholder values.
+    """
+
+    agent_id: str
+    online: bool
+    running: int
+    queued: int
+    max_concurrency: int
+    max_queue_size: int
+    utilization: float
+    avg_first_token_latency_ms: float | None = None
+    avg_response_time_ms: float | None = None
+    success_rate: float | None = None
+    sampled_at: datetime
+
+
+class ExecutionQueueOut(BaseModel):
+    status: str
+    position: int | None = None
+
+
 # ---------------------------------------------------------------------------
 # Artifacts
 # ---------------------------------------------------------------------------
@@ -195,10 +220,21 @@ class ArtifactOut(_ORMModel):
     storage_key: str
     owner_id: str
     conversation_id: str | None = None
+    format: str = ""
+    status: str = "ready"
+    version: int = 1
+    execution_id: str | None = None
+    message_id: str | None = None
+    checksum: str | None = None
+    error: str | None = None
+    mime_type: str = ""
+    preview_url: str = ""
+    download_url: str = ""
     created_at: datetime
 
 
 __all__ = [
+    "AgentMetricsOut",
     "ApprovalDecision",
     "ApprovalOut",
     "ArtifactOut",
@@ -209,6 +245,7 @@ __all__ = [
     "ExecutionDetailOut",
     "ExecutionEventOut",
     "ExecutionOut",
+    "ExecutionQueueOut",
     "LLMCallOut",
     "MessageOut",
     "ResumeExecutionRequest",

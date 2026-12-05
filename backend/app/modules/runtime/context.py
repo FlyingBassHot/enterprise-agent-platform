@@ -149,6 +149,19 @@ def _knowledge_block(chunks: Sequence[RetrievalChunk], max_chars: int) -> str:
 
 MAX_ENVIRONMENT_LISTING = 50
 
+PLATFORM_OUTPUT_RULES = """## 平台输出规范（平台内置，优先级高于 Skill 内容）
+- 普通回复使用 Markdown；按需使用标题、列表、表格、引用和代码块。
+- 数学公式使用 LaTeX（行内 $...$，块级 $$...$$），流程图/时序图使用 ```mermaid 代码块。
+- 需要独立成果文件（报告、表格、网页等）时调用平台内置 `create_artifact` 工具，
+  由平台真实生成并持久化；普通回答不要为聊天文本额外创建 .md 文件。
+- 不得虚构文件 ID、路径或下载地址；只有 `create_artifact` 返回成功后，
+  才能向用户声明文件已生成，并只引用工具返回的 filename / preview_url / download_url。
+- 不要生成或执行 Python、Shell 等任意代码来创建文件；文件内容以结构化 JSON 交给工具。
+- 如果当前模型不支持工具调用，需要生成文件时只输出一个 ```artifact 代码块，
+  内容为 JSON：{"filename": "...", "format": "md|html|docx|pdf|xlsx", "content": {...}}。
+  平台会校验后再生成；该 JSON 不会直接当作指令执行。
+"""
+
 
 def render_environment_section(descriptor: EnvironmentDescriptor | None) -> str:
     if descriptor is None:
@@ -221,6 +234,7 @@ def build_system_prompt(
     environment_block = render_environment_section(environment)
     if environment_block:
         parts.append(environment_block)
+    parts.append(PLATFORM_OUTPUT_RULES)
     return "\n\n".join(part for part in parts if part)
 
 

@@ -65,6 +65,18 @@ class Artifact(UUIDMixin, Base):
     size: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     storage_key: Mapped[str] = mapped_column(String(512), nullable=False)
     conversation_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    # Generation metadata. Uploads use the same table with format inferred from
+    # the extension and status=ready, so old clients keep working.
+    format: Mapped[str] = mapped_column(String(16), default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="ready", index=True, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    execution_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    message_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    tool_call_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), default="default", nullable=False)
+    agent_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )

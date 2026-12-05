@@ -25,6 +25,7 @@ from app.modules.agent.service import AgentService
 from app.modules.audit_log.service import AuditService
 from app.modules.execution.repository import ExecutionRepository
 from app.modules.execution.schemas import ConversationOut, ExecutionOut, MessageOut, TaskOut
+from app.modules.files.paths import normalize_relative, safe_entry, safe_target
 from app.modules.permission.service import PermissionService
 from app.modules.workspace.models import AgentFileRoot, FileRoot
 from app.modules.workspace.repository import WorkspaceRepository
@@ -332,27 +333,10 @@ class WorkspaceService:
 
     @staticmethod
     def _relative_path(raw: str | None) -> PurePosixPath:
-        value = (raw or "").strip()
-        if "\x00" in value:
-            raise ValidationError("Invalid path")
-        value = value.replace("\\", "/")
-        if value.startswith("/"):
-            raise ValidationError("Absolute paths are not allowed")
-        path = PurePosixPath(value)
-        if path.is_absolute():
-            raise ValidationError("Absolute paths are not allowed")
-        parts = [part for part in path.parts if part not in {"", "."}]
-        if any(part == ".." for part in parts):
-            raise ValidationError("Path traversal is not allowed")
-        return PurePosixPath(*parts) if parts else PurePosixPath(".")
+        return normalize_relative(raw)
 
     def _safe_target(self, root_path: Path, relative: PurePosixPath) -> Path:
-        try:
-            target = (root_path / Path(*relative.parts)).resolve()
-            target.relative_to(root_path)
-        except (OSError, ValueError) as exc:
-            raise ValidationError("Path escapes the file root") from exc
-        return target
+        return safe_target(root_path, relative)
 
     def _safe_entry(self, root_path: Path, relative: PurePosixPath) -> Path:
         """Containment-checked path that still refers to the directory entry.
@@ -361,12 +345,7 @@ class WorkspaceService:
         deleting a link removes the link instead of its resolved target.
         """
 
-        entry = root_path / Path(*relative.parts)
-        try:
-            entry.resolve().relative_to(root_path)
-        except (OSError, ValueError) as exc:
-            raise ValidationError("Path escapes the file root") from exc
-        return entry
+        return safe_entry(root_path, relative)
 
     async def list_entries(
         self,

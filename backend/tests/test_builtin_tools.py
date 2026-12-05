@@ -635,6 +635,7 @@ def test_baseline_names_exclude_time_and_preserve_order() -> None:
         "platform_web_fetch",
         "platform_calculator",
         SEARCH_TOOL_NAME,
+        "create_artifact",
     ]
     assert effective_tool_names(["echo", PLAN_TOOL_NAME]) == [
         *BASELINE_TOOL_NAMES,

@@ -11,10 +11,23 @@ services:
       APP_STORAGE_DIR: /data/files
       APP_SKILL_ROOT: /data/skills
       APP_AUTO_CREATE_TABLES: "false"
+      # Generated artifacts (platform-owned create_artifact generator)
+      APP_ARTIFACT_MAX_MB: ${APP_ARTIFACT_MAX_MB:-25}
+      APP_ARTIFACT_GENERATION_TIMEOUT_SECONDS: ${APP_ARTIFACT_GENERATION_TIMEOUT_SECONDS:-45}
+      APP_ARTIFACT_PDF_FONT_PATH: ${APP_ARTIFACT_PDF_FONT_PATH:-}
       APP_SEED_DEMO: ${APP_SEED_DEMO:-true}
       APP_BOOTSTRAP_ADMIN_USERNAME: ${APP_BOOTSTRAP_ADMIN_USERNAME:-admin}
       APP_BOOTSTRAP_TOKEN: ${APP_BOOTSTRAP_TOKEN:-}
-      APP_CORS_ORIGINS: http://localhost:${FRONTEND_PORT:-8080},http://127.0.0.1:${FRONTEND_PORT:-8080}
+      # Both entrypoints are separate origins; the backend authenticates every request.
+      APP_CORS_ORIGINS: http://localhost:${FRONTEND_PORT:-8080},http://127.0.0.1:${FRONTEND_PORT:-8080},http://localhost:${FRONTEND_USER_PORT:-8081},http://127.0.0.1:${FRONTEND_USER_PORT:-8081}
+      # Per-user storage quota (MB) and execution scheduling limits.
+      APP_USER_STORAGE_QUOTA_MB: ${APP_USER_STORAGE_QUOTA_MB:-200}
+      APP_EXECUTION_GLOBAL_MAX_CONCURRENCY: ${APP_EXECUTION_GLOBAL_MAX_CONCURRENCY:-8}
+      APP_EXECUTION_USER_MAX_CONCURRENCY: ${APP_EXECUTION_USER_MAX_CONCURRENCY:-2}
+      APP_EXECUTION_AGENT_DEFAULT_MAX_CONCURRENCY: ${APP_EXECUTION_AGENT_DEFAULT_MAX_CONCURRENCY:-4}
+      APP_EXECUTION_AGENT_DEFAULT_QUEUE_SIZE: ${APP_EXECUTION_AGENT_DEFAULT_QUEUE_SIZE:-20}
+      APP_EXECUTION_QUEUE_TIMEOUT_SECONDS: ${APP_EXECUTION_QUEUE_TIMEOUT_SECONDS:-1800}
+      APP_EXECUTION_METRICS_WINDOW_MINUTES: ${APP_EXECUTION_METRICS_WINDOW_MINUTES:-60}
       APP_LLM_BASE_URL: ${APP_LLM_BASE_URL:-http://host.docker.internal:8000/v1}
       APP_LLM_API_KEY: ${APP_LLM_API_KEY:-not-needed}
       APP_LLM_MODEL: ${APP_LLM_MODEL:-local-model}
@@ -44,6 +57,19 @@ services:
         condition: service_healthy
     ports:
       - "${FRONTEND_PORT:-8080}:80"
+    restart: unless-stopped
+
+  frontend-user:
+    # Build context is the repository root: the user app reuses renderer
+    # components from frontend/src at build time.
+    build:
+      context: .
+      dockerfile: frontend-user/Dockerfile
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_USER_PORT:-8081}:80"
     restart: unless-stopped
 
 volumes:

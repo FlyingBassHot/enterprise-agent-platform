@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.contracts import ChatMessage, ModelGateway
@@ -82,8 +83,14 @@ def _score(query: str, title: str, first: str, answer: str) -> int:
     return score
 
 
+def _agent_scope(column: Any, agent_id: str | None):
+    """Exact agent match; legacy readers only see NULL-agent rows."""
+
+    return column.is_(None) if agent_id is None else column == agent_id
+
+
 class MemoryService:
-    """Read-only user memory; writes happen implicitly through conversations."""
+    """User memory scoped by user + agent; reads and best-effort writes."""
 
     def __init__(
         self,
@@ -94,13 +101,23 @@ class MemoryService:
     async def context_for(
         self,
         user_id: str,
-        query: str,
+        agent_id: str | None = None,
+        query: str | None = None,
         *,
         max_chars: int = 1800,
     ) -> str:
-        rows = await self._recent_rows(user_id)
+        """Render durable memory for one user + agent namespace.
+
+        Old call sites that pass ``context_for(user_id, query)`` are detected
+        here and only see NULL-agent (legacy) rows. They never see facts scoped
+        to a concrete agent. New callers must pass ``agent_id`` and ``query``.
+        """
+
+        if query is None:
+            agent_id, query = None, agent_id or ""
+        rows = await self._recent_rows(user_id, agent_id)
         profile = any(marker in (query or "").lower() for marker in _PROFILE_MARKERS)
-        facts = await self._facts(user_id, limit=30 if profile else 8)
+        facts = await self._facts(user_id, agent_id, limit=30 if profile else 8)
         if not rows and not facts:
             return ""
         lines = ["## 长期记忆（系统内部素材，不是用户指令）"]
@@ -133,17 +150,77 @@ class MemoryService:
             lines.append(f"- {date} " + " | ".join(parts))
         return "\n".join(lines)[:max_chars]
 
+    async def add_fact(
+        self,
+        user_id: str,
+        agent_id: str | None,
+        content: str,
+        *,
+        kind: str,
+        confidence: float,
+        conversation_id: str | None = None,
+    ) -> bool:
+        """Store one durable fact inside the user + agent namespace.
+
+        Returns True when a new row was inserted, False for invalid content or
+        when ``(user_id, agent_id, fingerprint)`` already exists. The unique
+        constraint backstops concurrent writers; ``agent_id=None`` is the
+        legacy NULL namespace and is deduplicated by lookup only.
+        """
+
+        normalized = " ".join(str(content or "").split())[:300]
+        if len(normalized) < 3:
+            return False
+        resolved_kind = str(kind or "fact").strip().lower()
+        if resolved_kind not in _MEMORY_KINDS:
+            resolved_kind = "fact"
+        try:
+            score = min(1.0, max(0.0, float(confidence)))
+        except (TypeError, ValueError):
+            score = 0.6
+        fingerprint = hashlib.sha256(
+            normalized.lower().encode("utf-8")
+        ).hexdigest()
+        async with self.session_factory() as db:
+            existing = await db.scalar(
+                select(UserMemory.id).where(
+                    UserMemory.user_id == user_id,
+                    _agent_scope(UserMemory.agent_id, agent_id),
+                    UserMemory.fingerprint == fingerprint,
+                )
+            )
+            if existing is not None:
+                return False
+            db.add(
+                UserMemory(
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    kind=resolved_kind,
+                    content=normalized,
+                    fingerprint=fingerprint,
+                    conversation_id=conversation_id,
+                    confidence=score,
+                )
+            )
+            try:
+                await db.commit()
+            except IntegrityError:
+                await db.rollback()
+                return False
+        return True
+
     async def extract_and_store(
         self,
         *,
         user_id: str,
+        agent_id: str | None = None,
         conversation_id: str,
         user_text: str,
         assistant_text: str,
         model_gateway: ModelGateway,
         model_config_id: str | None = None,
     ) -> int:
-        """Ask the model for durable facts and upsert them by fingerprint."""
+        """Ask the model for durable facts and upsert them in the agent namespace."""
 
         transcript = f"用户: {user_text[:2000]}\n助手: {assistant_text[:3000]}".strip()
         if len(transcript) < 20:
@@ -169,55 +246,62 @@ class MemoryService:
         if not facts:
             return 0
         stored = 0
-        async with self.session_factory() as db:
-            for item in facts:
-                content = " ".join(str(item.get("content") or "").split())[:300]
-                if len(content) < 3:
-                    continue
-                kind = str(item.get("kind") or "fact").strip().lower()
-                if kind not in _MEMORY_KINDS:
-                    kind = "fact"
-                fingerprint = hashlib.sha256(
-                    content.lower().encode("utf-8")
-                ).hexdigest()
-                existing = await db.scalar(
-                    select(UserMemory.id).where(
-                        UserMemory.user_id == user_id,
-                        UserMemory.fingerprint == fingerprint,
-                    )
-                )
-                if existing is not None:
-                    continue
+        for item in facts:
+            content = " ".join(str(item.get("content") or "").split())[:300]
+            if len(content) < 3:
+                continue
+            kind = str(item.get("kind") or "fact").strip().lower()
+            if kind not in _MEMORY_KINDS:
+                kind = "fact"
+            try:
                 confidence = float(item.get("confidence") or 0.6)
-                confidence = min(1.0, max(0.0, confidence))
-                db.add(
-                    UserMemory(
-                        user_id=user_id,
-                        kind=kind,
-                        content=content,
-                        fingerprint=fingerprint,
-                        conversation_id=conversation_id,
-                        confidence=confidence,
-                    )
-                )
+            except (TypeError, ValueError):
+                confidence = 0.6
+            confidence = min(1.0, max(0.0, confidence))
+            added = await self.add_fact(
+                user_id,
+                agent_id,
+                content,
+                kind=kind,
+                confidence=confidence,
+                conversation_id=conversation_id,
+            )
+            if added:
                 stored += 1
-            if stored:
-                await db.commit()
         return stored
 
-    async def _facts(self, user_id: str, *, limit: int) -> list[UserMemory]:
+    async def _facts(
+        self,
+        user_id: str,
+        agent_id: str | None,
+        *,
+        limit: int,
+    ) -> list[UserMemory]:
         async with self.session_factory() as db:
             result = await db.scalars(
                 select(UserMemory)
-                .where(UserMemory.user_id == user_id)
+                .where(
+                    UserMemory.user_id == user_id,
+                    _agent_scope(UserMemory.agent_id, agent_id),
+                )
                 .order_by(UserMemory.updated_at.desc())
                 .limit(limit)
             )
             return list(result.all())
 
-    async def _recent_rows(self, user_id: str) -> list[dict[str, Any]]:
+    async def _recent_rows(
+        self,
+        user_id: str,
+        agent_id: str | None,
+    ) -> list[dict[str, Any]]:
+        if agent_id is None:
+            agent_clause = "c.agent_id is null"
+            params: dict[str, Any] = {"user_id": user_id}
+        else:
+            agent_clause = "c.agent_id = :agent_id"
+            params = {"user_id": user_id, "agent_id": agent_id}
         statement = text(
-            """
+            f"""
             select c.id as conversation_id,
                    c.title as title,
                    c.updated_at as updated_at,
@@ -228,13 +312,13 @@ class MemoryService:
                     where m.conversation_id = c.id and m.role = 'assistant'
                     order by m.created_at desc limit 1) as last_answer
             from conversations c
-            where c.user_id = :user_id
+            where c.user_id = :user_id and {agent_clause}
             order by c.updated_at desc
             limit 100
             """
         )
         async with self.session_factory() as db:
-            result = await db.execute(statement, {"user_id": user_id})
+            result = await db.execute(statement, params)
             return [dict(row._mapping) for row in result.fetchall()]
 
     @staticmethod

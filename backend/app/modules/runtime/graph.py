@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import time
 import weakref
 from collections.abc import Sequence
@@ -178,6 +179,47 @@ def _normalize_decision(raw: Any) -> dict[str, Any]:
     return {"approved": False, "comment": ""}
 
 
+_ARTIFACT_BLOCK = re.compile(
+    r"```(?:artifact|json)\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE
+)
+
+
+def extract_artifact_tool_call(
+    text: str, step: int, allowed_tools: set[str]
+) -> ToolCall | None:
+    """Validated structured-output adapter for models without tool calling.
+
+    Only an explicit ```artifact block with the exact create_artifact argument
+    shape is accepted. Arbitrary prose is never interpreted as a tool call.
+    """
+
+    if "create_artifact" not in allowed_tools:
+        return None
+    for match in _ARTIFACT_BLOCK.finditer(text or ""):
+        try:
+            payload = json.loads(match.group(1))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if set(payload) - {"filename", "format", "content"}:
+            continue
+        if not {"filename", "format", "content"} <= set(payload):
+            continue
+        if not isinstance(payload["filename"], str) or not payload["filename"].strip():
+            continue
+        if payload["format"] not in {"md", "html", "docx", "pdf", "xlsx"}:
+            continue
+        if not isinstance(payload["content"], dict):
+            continue
+        return ToolCall(
+            id=f"structured_artifact_{step}",
+            name="create_artifact",
+            arguments=payload,
+        )
+    return None
+
+
 def build_agent_graph(
     *,
     model_gateway: ModelGateway,
@@ -301,11 +343,13 @@ def build_agent_graph(
 
         provider = ""
         model_name = ""
+        supports_tools = True
         model_config_id = snapshot.model.config_id
         try:
             resolved = await model_gateway.resolve(model_config_id)
             provider = resolved.provider_name or resolved.provider_type
             model_name = resolved.model
+            supports_tools = resolved.supports_tools
             if model_config_id is None:
                 model_config_id = resolved.config_id
         except Exception:  # noqa: BLE001 - surfaced by the model call below
@@ -315,6 +359,8 @@ def build_agent_graph(
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         usage = accumulate_usage(state.get("usage", {}), 0, 0, 0)
+        finish_reason = "stop"
+        call_completion_tokens = 0
         error: str | None = None
         timeout_seconds = max(1, int(snapshot.timeout_seconds or settings.execution_timeout_seconds))
         try:
@@ -322,7 +368,7 @@ def build_agent_graph(
                 stream = model_gateway.stream_chat(
                     model_config_id=model_config_id,
                     messages=chat_messages,
-                    tools=specs,
+                    tools=specs if supports_tools else (),
                     temperature=snapshot.model.temperature,
                     max_tokens=snapshot.model.max_tokens,
                     execution_id=execution_id,
@@ -337,6 +383,8 @@ def build_agent_graph(
                     elif event.kind == "tool_call" and event.tool_call is not None:
                         tool_calls.append(event.tool_call)
                     elif event.kind == "done":
+                        finish_reason = event.finish_reason or finish_reason
+                        call_completion_tokens = event.usage.completion_tokens
                         usage = accumulate_usage(
                             state.get("usage", {}),
                             event.usage.prompt_tokens,
@@ -366,6 +414,12 @@ def build_agent_graph(
         )
 
         text = "".join(text_parts)
+        if not tool_calls and not supports_tools:
+            structured = extract_artifact_tool_call(
+                text, steps, set(snapshot.tool_names)
+            )
+            if structured is not None:
+                tool_calls.append(structured)
         if tool_calls:
             # Provider ids are untrusted and must be unique/pairable in the
             # whole transcript, not just this batch: tool execution replay is
@@ -382,6 +436,34 @@ def build_agent_graph(
                 used_ids.add(call_id)
                 normalized_calls.append(call.model_copy(update={"id": call_id}))
             tool_calls = normalized_calls
+        max_tokens = int(snapshot.model.max_tokens or 0)
+        has_incomplete_arguments = any(
+            "_raw" in (call.arguments or {}) for call in tool_calls
+        )
+        truncated = (
+            finish_reason in {"length", "max_tokens"} or has_incomplete_arguments
+        )
+        if truncated:
+            truncated_tools = sorted(
+                {call.name for call in tool_calls if "_raw" in (call.arguments or {})}
+            )
+            hint = (
+                f"模型输出达到 max_tokens={max_tokens or 'unknown'} 上限"
+                + (f"，工具 {', '.join(truncated_tools)} 的参数被截断" if truncated_tools else "，正文可能不完整")
+                + "。请在 Agent 配置中提高模型 max_tokens（当前 "
+                + f"{max_tokens or 'unknown'}），或缩小本次文件内容/参数后重试。"
+            )
+            await sink.emit(
+                "model_output_truncated",
+                {
+                    "finish_reason": finish_reason,
+                    "max_tokens": max_tokens,
+                    "completion_tokens": call_completion_tokens,
+                    "tool_names": truncated_tools,
+                    "hint": hint,
+                },
+            )
+
         assistant_message: dict[str, Any] = {"role": "assistant", "content": text}
         if tool_calls:
             assistant_message["tool_calls"] = [call.model_dump() for call in tool_calls]
@@ -419,6 +501,7 @@ def build_agent_graph(
                 "content": text,
                 "tool_calls": [call.model_dump() for call in tool_calls],
                 "finish_reason": "tool_calls" if tool_calls else "stop",
+                "provider_finish_reason": finish_reason,
             },
         )
 

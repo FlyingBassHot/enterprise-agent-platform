@@ -7,7 +7,7 @@ import StatusTag from '@/components/StatusTag.vue'
 import { accessPoliciesApi, usersApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
 import type { AccessPolicyInfo, PermissionInfo, RoleInfo, UserInfo } from '@/types/api'
-import { formatDate } from '@/utils/format'
+import { formatBytes, formatDate } from '@/utils/format'
 
 const auth = useAuthStore()
 
@@ -27,7 +27,10 @@ const userForm = ref({
   password: '',
   display_name: '',
   email: '',
-  role_names: [] as string[],
+  roleType: 'user' as 'admin' | 'user',
+  extraRoles: [] as string[],
+  avatar: '',
+  storageQuotaMb: null as number | null,
   is_active: true,
 })
 
@@ -114,6 +117,25 @@ const roleOptions = computed(() => {
   return Array.from(names)
 })
 
+// admin/user are the two account roles; other roles stay attachable.
+const extraRoleOptions = computed(() =>
+  roleOptions.value.filter((name) => name !== 'admin' && name !== 'user'),
+)
+
+const isSuperuser = computed(() => Boolean(auth.user?.is_superuser))
+const roleTypeLocked = computed(() => Boolean(editingUser.value?.is_superuser))
+
+function buildRoleNames(): string[] {
+  const extra = userForm.value.extraRoles.filter(
+    (name) => name !== 'admin' && name !== 'user',
+  )
+  return Array.from(new Set([userForm.value.roleType, ...extra]))
+}
+
+function extraRolesOf(user: UserInfo): string[] {
+  return user.roles.filter((name) => name !== 'admin' && name !== 'user')
+}
+
 function describeError(value: unknown): string {
   if (typeof value === 'object' && value !== null && 'response' in value) {
     const response = (value as { response?: { data?: { message?: string } } }).response
@@ -168,7 +190,13 @@ function openUserDialog(user?: UserInfo) {
         password: '',
         display_name: user.display_name,
         email: user.email || '',
-        role_names: [...user.roles],
+        roleType: user.role === 'admin' ? 'admin' : 'user',
+        extraRoles: user.roles.filter((name) => name !== 'admin' && name !== 'user'),
+        avatar: user.avatar || '',
+        storageQuotaMb:
+          user.storage_quota_bytes === null || user.storage_quota_bytes === undefined
+            ? null
+            : Math.round((user.storage_quota_bytes / (1024 * 1024)) * 10) / 10,
         is_active: user.is_active,
       }
     : {
@@ -176,7 +204,10 @@ function openUserDialog(user?: UserInfo) {
         password: '',
         display_name: '',
         email: '',
-        role_names: roleOptions.value.includes('viewer') ? ['viewer'] : [],
+        roleType: 'user',
+        extraRoles: roleOptions.value.includes('viewer') ? ['viewer'] : [],
+        avatar: '',
+        storageQuotaMb: null,
         is_active: true,
       }
   userVisible.value = true
@@ -198,26 +229,41 @@ async function saveUser() {
     ElMessage.warning('新密码至少需要 8 个字符')
     return
   }
+  const rawQuota = userForm.value.storageQuotaMb as number | null | undefined
+  const quotaBytes =
+    typeof rawQuota === 'number' && Number.isFinite(rawQuota)
+      ? Math.round(rawQuota * 1024 * 1024)
+      : null
   savingUser.value = true
   try {
     if (editingUser.value) {
       const payload: Record<string, unknown> = {
         display_name: userForm.value.display_name,
         email: userForm.value.email.trim() || null,
-        role_names: userForm.value.role_names,
-        is_active: userForm.value.is_active,
+        avatar: userForm.value.avatar.trim(),
+      }
+      if (isSuperuser.value) {
+        payload.role_names = buildRoleNames()
+        payload.is_active = userForm.value.is_active
+        // null means "keep the current quota" on update.
+        if (quotaBytes !== null) payload.storage_quota_bytes = quotaBytes
       }
       if (password) payload.password = password
       await usersApi.update(editingUser.value.id, payload)
       ElMessage.success('用户已更新')
     } else {
-      await usersApi.create({
+      const payload: Record<string, unknown> = {
         username,
         password,
         display_name: userForm.value.display_name,
         email: userForm.value.email.trim() || null,
-        role_names: userForm.value.role_names,
-      })
+        avatar: userForm.value.avatar.trim(),
+      }
+      if (isSuperuser.value) {
+        payload.role_names = buildRoleNames()
+        payload.storage_quota_bytes = quotaBytes
+      }
+      await usersApi.create(payload)
       ElMessage.success('用户已创建')
     }
     userVisible.value = false
@@ -226,6 +272,20 @@ async function saveUser() {
     // interceptor surfaces the backend message
   } finally {
     savingUser.value = false
+  }
+}
+
+async function toggleUserActive(user: UserInfo, next: boolean) {
+  if (!isSuperuser.value) {
+    ElMessage.warning('只有超级管理员可以启用或禁用账户')
+    return
+  }
+  try {
+    await usersApi.update(user.id, { is_active: next })
+    user.is_active = next
+    ElMessage.success(next ? '账户已启用' : '账户已禁用')
+  } catch {
+    // interceptor surfaces the backend message
   }
 }
 
@@ -493,15 +553,20 @@ onMounted(() => {
       <el-tabs v-model="activeTab">
         <el-tab-pane label="用户" name="users">
           <el-table v-loading="loading" :data="users" row-key="id" size="small">
-            <el-table-column label="用户名" min-width="150">
+            <el-table-column label="用户" min-width="180">
               <template #default="{ row }">
-                <div class="name-cell">
-                  <span class="name">{{ row.username }}</span>
-                  <span class="muted">{{ row.display_name || '-' }}</span>
+                <div class="user-cell">
+                  <el-avatar :size="32" :src="row.avatar || undefined">
+                    {{ (row.display_name || row.username || 'U').slice(0, 1).toUpperCase() }}
+                  </el-avatar>
+                  <div class="name-cell">
+                    <span class="name">{{ row.username }}</span>
+                    <span class="muted">{{ row.display_name || '-' }}</span>
+                  </div>
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="邮箱" min-width="180">
+            <el-table-column label="邮箱" min-width="170">
               <template #default="{ row }">
                 <span class="muted">{{ row.email || '-' }}</span>
               </template>
@@ -510,23 +575,43 @@ onMounted(() => {
               <template #default="{ row }">
                 <div class="tag-row">
                   <el-tag
-                    v-for="roleName in row.roles"
+                    size="small"
+                    :type="row.role === 'admin' ? 'danger' : 'primary'"
+                    effect="light"
+                  >
+                    {{ row.role === 'admin' ? '管理员' : '普通用户' }}
+                  </el-tag>
+                  <el-tag
+                    v-for="roleName in extraRolesOf(row)"
                     :key="roleName"
                     size="small"
                     effect="plain"
                   >
                     {{ roleName }}
                   </el-tag>
-                  <span v-if="!row.roles.length" class="muted">未分配</span>
                   <el-tag v-if="row.is_superuser" size="small" type="danger" effect="plain">
                     超级管理员
                   </el-tag>
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="状态" width="92">
+            <el-table-column label="存储配额" width="116">
               <template #default="{ row }">
-                <StatusTag :status="row.is_active ? 'enabled' : 'disabled'" />
+                <span>{{ row.storage_quota_bytes === null ? '平台默认' : formatBytes(row.storage_quota_bytes) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="状态" width="128">
+              <template #default="{ row }">
+                <div class="status-cell">
+                  <StatusTag :status="row.is_active ? 'enabled' : 'disabled'" />
+                  <el-switch
+                    v-if="canManageUsers"
+                    :model-value="row.is_active"
+                    size="small"
+                    :disabled="!isSuperuser || row.id === auth.user?.id"
+                    @change="(value: string | number | boolean) => toggleUserActive(row, Boolean(value))"
+                  />
+                </div>
               </template>
             </el-table-column>
             <el-table-column label="创建时间" width="168">
@@ -775,27 +860,73 @@ onMounted(() => {
             <el-input v-model="userForm.email" placeholder="可选" />
           </el-form-item>
         </div>
-        <el-form-item label="角色">
+        <el-form-item label="头像">
+          <el-input
+            v-model="userForm.avatar"
+            maxlength="255"
+            placeholder="头像 URL 或资源标识，留空使用默认字母头像"
+          />
+          <div class="inline-hint muted">
+            头像会显示在用户端与管理端的账户区域。
+          </div>
+        </el-form-item>
+        <div class="grid-2">
+          <el-form-item label="账号类型">
+            <el-radio-group
+              v-model="userForm.roleType"
+              :disabled="!isSuperuser || roleTypeLocked"
+            >
+              <el-radio-button value="user">普通用户</el-radio-button>
+              <el-radio-button value="admin">管理员</el-radio-button>
+            </el-radio-group>
+            <div v-if="roleTypeLocked" class="inline-hint muted">
+              超级管理员身份不可在此降级。
+            </div>
+          </el-form-item>
+          <el-form-item label="存储配额（MB）">
+            <el-input-number
+              v-model="userForm.storageQuotaMb"
+              :min="0"
+              :step="100"
+              :precision="0"
+              controls-position="right"
+              :disabled="!isSuperuser"
+              class="full"
+              placeholder="留空使用平台默认"
+            />
+          </el-form-item>
+        </div>
+        <el-form-item label="附加角色（可选）">
           <el-select
-            v-model="userForm.role_names"
+            v-model="userForm.extraRoles"
             multiple
             filterable
             allow-create
             default-first-option
             class="full"
-            placeholder="选择或输入角色名称"
+            :disabled="!isSuperuser"
+            placeholder="除 admin / user 外的扩展角色"
           >
-            <el-option v-for="roleName in roleOptions" :key="roleName" :label="roleName" :value="roleName" />
+            <el-option
+              v-for="roleName in extraRoleOptions"
+              :key="roleName"
+              :label="roleName"
+              :value="roleName"
+            />
           </el-select>
           <div v-if="!roles.length" class="inline-hint muted">
             角色清单不可用，可直接输入角色名称；服务端会校验角色是否存在。
           </div>
         </el-form-item>
+        <div v-if="!isSuperuser" class="inline-hint muted">
+          只有超级管理员可以修改角色、存储配额与账户状态。
+        </div>
         <el-form-item v-if="editingUser" label="账号状态">
           <el-switch
             v-model="userForm.is_active"
             active-text="启用"
             inactive-text="停用"
+            :disabled="!isSuperuser"
           />
         </el-form-item>
       </el-form>
@@ -1069,5 +1200,17 @@ onMounted(() => {
 .code {
   margin-left: 6px;
   font-size: 10.5px;
+}
+
+.user-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.status-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 </style>

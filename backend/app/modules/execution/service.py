@@ -34,15 +34,22 @@ from app.core.exceptions import (
 from app.core.ids import new_id
 from app.core.logging import get_logger, request_id_var
 from app.infrastructure.database.session import get_session_factory
+from app.modules.execution.artifact_manager import (
+    STATUS_FAILED,
+    STATUS_GENERATING,
+    STATUS_PENDING,
+)
 from app.modules.execution.environments import ArtifactWorkspace
 from app.modules.execution.events import ExecutionEventBroker, ExecutionEventSink, get_broker
 from app.modules.execution.models import (
     AgentExecution,
     ApprovalRequest,
+    Artifact,
     Conversation,
     Message,
 )
 from app.modules.execution.repository import ExecutionRepository
+from app.modules.execution.scheduler import configure_scheduler, get_scheduler
 from app.modules.execution.schemas import (
     ApprovalOut,
     ConversationCreate,
@@ -71,6 +78,8 @@ _RESUME_LOCKS: dict[str, asyncio.Lock] = {}
 _RESUME_DRAINS: set[asyncio.Task[Any]] = {}
 _TITLE_TASKS: set[asyncio.Task[Any]] = set()
 _MEMORY_TASKS: set[asyncio.Task[Any]] = set()
+# One pending queue-timeout watchdog per queued execution.
+_QUEUE_TIMERS: dict[str, asyncio.Task[Any]] = {}
 
 _TITLE_SYSTEM_PROMPT = (
     "请用中文概括这段对话的主题，只输出一个不超过20个字符的标题；"
@@ -186,6 +195,99 @@ def _memory_task_done(task: asyncio.Task[Any]) -> None:
     error = task.exception()
     if error is not None:
         logger.error("conversation memory task failed", exc_info=error)
+
+
+async def _agent_limits(db: AsyncSession, agent_id: str) -> tuple[int, int]:
+    """Concurrency/queue limits from the Agent row, else platform defaults."""
+
+    settings = get_settings()
+    concurrency = max(1, int(settings.execution_agent_default_max_concurrency))
+    queue_size = max(0, int(settings.execution_agent_default_queue_size))
+    if agent_id:
+        from app.modules.agent.repository import AgentRepository
+
+        agent = await AgentRepository(db).get_agent(agent_id)
+        if agent is not None:
+            concurrency = max(1, int(agent.max_concurrency))
+            queue_size = max(0, int(agent.max_queue_size))
+    return concurrency, queue_size
+
+
+def _drop_queue_timer(execution_id: str) -> None:
+    task = _QUEUE_TIMERS.pop(execution_id, None)
+    if task is not None and not task.done() and task is not asyncio.current_task():
+        task.cancel()
+
+
+def _queue_timer_done(execution_id: str, task: asyncio.Task[Any]) -> None:
+    if _QUEUE_TIMERS.get(execution_id) is task:
+        _QUEUE_TIMERS.pop(execution_id, None)
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.error(
+            "execution queue timeout task failed",
+            exc_info=error,
+            extra={"execution_id": execution_id},
+        )
+
+
+def _cancel_all_queue_timers() -> None:
+    for task in list(_QUEUE_TIMERS.values()):
+        if not task.done():
+            task.cancel()
+    _QUEUE_TIMERS.clear()
+
+
+async def _queue_timeout(
+    execution_id: str,
+    session_factory: async_sessionmaker[AsyncSession],
+    broker: ExecutionEventBroker,
+) -> None:
+    """Mark a still-queued execution TIMED_OUT and free its queue slot."""
+
+    await asyncio.sleep(max(0, int(get_settings().execution_queue_timeout_seconds)))
+    scheduler = get_scheduler()
+    if execution_id not in scheduler.queued_ids():
+        return
+    await scheduler.cancel(execution_id)
+    async with session_factory() as db:
+        result = await db.execute(
+            update(AgentExecution)
+            .where(
+                AgentExecution.id == execution_id,
+                AgentExecution.status.in_(
+                    (
+                        ExecutionStatus.PENDING.value,
+                        ExecutionStatus.QUEUED.value,
+                    )
+                ),
+            )
+            .values(
+                status=ExecutionStatus.TIMED_OUT.value,
+                error="排队超时",
+                finished_at=_now(),
+            )
+        )
+        if result.rowcount != 1:
+            await db.rollback()
+            return
+        await db.commit()
+    await ExecutionEventSink(session_factory, execution_id, broker=broker).emit(
+        "execution_timed_out", {"reason": "queue timeout"}
+    )
+
+
+def _start_queue_timer(
+    execution_id: str,
+    session_factory: async_sessionmaker[AsyncSession],
+    broker: ExecutionEventBroker,
+) -> None:
+    _drop_queue_timer(execution_id)
+    task = asyncio.create_task(_queue_timeout(execution_id, session_factory, broker))
+    _QUEUE_TIMERS[execution_id] = task
+    task.add_done_callback(lambda done: _queue_timer_done(execution_id, done))
 
 
 def _agent_service(db: AsyncSession) -> AgentLoader:
@@ -315,6 +417,21 @@ class ExecutionService:
         loader = self._agent_loader or _agent_service(self.db)
         snapshot = await loader.load_published(execution.agent_id)
         self._check_agent_access(actor, snapshot)
+
+    async def _revalidate_agent_access(
+        self, execution: AgentExecution, actor: UserContext
+    ) -> None:
+        """Published + grant + snapshot checks right before a worker runs."""
+
+        if execution.workflow_id or not execution.agent_id:
+            return
+        if self._agent_loader is not None:
+            snapshot = await self._agent_loader.load_published(execution.agent_id)
+            self._check_agent_access(actor, snapshot)
+            return
+        from app.modules.agent.service import AgentService
+
+        await AgentService(self.db).load_usable_agent(execution.agent_id, actor)
 
     # -------------------------------------------------------------- conversations
 
@@ -452,13 +569,23 @@ class ExecutionService:
         from app.modules.workflow.service import WorkflowService
 
         snapshot: AgentSnapshot | None = None
+        agent_row = None
         workflow_snapshot = None
         if payload.agent_id:
-            loader = self._agent_loader
-            if loader is None:
-                loader = _agent_service(self.db)
-            snapshot = await loader.load_published(payload.agent_id)
-            self._check_agent_access(actor, snapshot)
+            if self._agent_loader is None:
+                # Published + grant + snapshot permission checks in one place,
+                # and the Agent row carries the runtime limits.
+                from app.modules.agent.service import AgentService
+
+                agent_row, snapshot = await AgentService(self.db).load_usable_agent(
+                    payload.agent_id, actor, disabled_is_conflict=True
+                )
+            else:
+                snapshot = await self._agent_loader.load_published(payload.agent_id)
+                self._check_agent_access(actor, snapshot)
+                from app.modules.agent.repository import AgentRepository
+
+                agent_row = await AgentRepository(self.db).get_agent(snapshot.agent_id)
             if snapshot.mode in {"workflow", "hybrid"}:
                 if not snapshot.workflow_id:
                     raise ValidationError("Agent workflow mode has no workflow binding")
@@ -539,6 +666,41 @@ class ExecutionService:
         attachments = await self._load_attachments(actor, payload.artifact_ids)
         user_text = render_user_text(payload.input, attachments)
 
+        settings = get_settings()
+        if snapshot is not None:
+            scheduler_agent_id = snapshot.agent_id
+            max_concurrency = max(
+                1,
+                int(
+                    agent_row.max_concurrency
+                    if agent_row is not None
+                    else settings.execution_agent_default_max_concurrency
+                ),
+            )
+            max_queue_size = max(
+                0,
+                int(
+                    agent_row.max_queue_size
+                    if agent_row is not None
+                    else settings.execution_agent_default_queue_size
+                ),
+            )
+        else:
+            scheduler_agent_id = f"workflow:{workflow_snapshot.workflow_id}"
+            max_concurrency = max(
+                1, int(settings.execution_agent_default_max_concurrency)
+            )
+            max_queue_size = max(
+                0, int(settings.execution_agent_default_queue_size)
+            )
+        if not get_scheduler().admit(
+            agent_id=scheduler_agent_id,
+            user_id=actor.user_id,
+            max_concurrency=max_concurrency,
+            max_queue_size=max_queue_size,
+        ):
+            raise ConflictError("该 Agent 队列已满，请稍后重试")
+
         execution_id = new_id()
         trace_id = request_id_var.get()
         if not trace_id or trace_id == "-":
@@ -596,7 +758,7 @@ class ExecutionService:
             except Exception:  # noqa: BLE001 - auxiliary execution index
                 logger.exception("failed to record workflow execution")
 
-        self._schedule(execution_id, actor, mode="start")
+        await self._schedule(execution_id, actor, mode="start")
         return ExecutionOut.model_validate(execution)
 
     async def list_executions(
@@ -682,6 +844,8 @@ class ExecutionService:
         await ExecutionEventSink(self.session_factory, execution_id, broker=self.broker).emit(
             "execution_cancelled", {"reason": "cancelled by user", "by": actor.user_id}
         )
+        _drop_queue_timer(execution_id)
+        await get_scheduler().cancel(execution_id)
         task = _TASKS.get(execution_id)
         if task is not None and not task.done():
             task.cancel()
@@ -702,11 +866,18 @@ class ExecutionService:
             ExecutionStatus.COMPLETED.value,
             ExecutionStatus.CANCELLED.value,
             ExecutionStatus.RUNNING.value,
+            ExecutionStatus.QUEUED.value,
         }:
             raise ConflictError(f"Cannot resume an execution in status {execution.status}")
 
         owner = await self._owner_context(execution.user_id, fallback=actor)
         await self._require_target_access(owner, execution)
+        if not execution.workflow_id and execution.agent_id and self._agent_loader is None:
+            # Grants are checked at submission time and again when a queued or
+            # paused run resumes; revocation must block continuation.
+            from app.modules.agent.service import AgentService
+
+            await AgentService(self.db).load_usable_agent(execution.agent_id, owner)
 
         pending = await self.repo.list_pending_approvals(execution_id)
         if pending:
@@ -742,7 +913,7 @@ class ExecutionService:
             execution.started_at = _now()
         await self.db.commit()
 
-        self._schedule(
+        await self._schedule(
             execution_id,
             owner,
             mode=mode,
@@ -846,7 +1017,7 @@ class ExecutionService:
                 ExecutionStatus.RUNNING.value,
                 ExecutionStatus.WAITING_APPROVAL.value,
             }:
-                self._schedule(
+                await self._schedule(
                     execution.id,
                     owner,
                     mode="resume",
@@ -874,14 +1045,27 @@ class ExecutionService:
     async def recover_stale_executions(
         self, *, reason: str = "interrupted by restart; resumable"
     ) -> int:
-        rows = await self.repo.list_running_executions()
+        rows = await self.repo.list_interrupted_executions()
         if not rows:
             return 0
         now = _now()
         for row in rows:
+            if row.status == ExecutionStatus.QUEUED.value:
+                row.error = (
+                    "interrupted by restart; queued task was not restarted"
+                )
+            else:
+                row.error = reason
             row.status = ExecutionStatus.FAILED.value
-            row.error = reason
             row.finished_at = now
+        await self.db.execute(
+            update(Artifact)
+            .where(
+                Artifact.execution_id.in_([row.id for row in rows]),
+                Artifact.status.in_((STATUS_PENDING, STATUS_GENERATING)),
+            )
+            .values(status=STATUS_FAILED, error=reason)
+        )
         await self.db.commit()
         for row in rows:
             await ExecutionEventSink(self.session_factory, row.id, broker=self.broker).emit(
@@ -891,7 +1075,7 @@ class ExecutionService:
 
     # --------------------------------------------------------------- background
 
-    def _schedule(
+    async def _schedule(
         self,
         execution_id: str,
         actor: UserContext,
@@ -910,49 +1094,143 @@ class ExecutionService:
                 extra={"execution_id": execution_id},
             )
             return
-        running = _TASKS.get(execution_id)
-        if running is not None and not running.done():
-            if mode == "resume":
-                # Never drop a resume just because the worker has not stopped
-                # yet (pause commit or task teardown in flight). The task's
-                # done callback re-checks the paused state and schedules it.
-                _DEFERRED_RESUMES[execution_id] = _DeferredResume(
-                    actor=actor,
-                    decision=dict(decision) if decision is not None else None,
-                    interrupt_id=interrupt_id,
-                    extra_iterations=extra_iterations,
-                    extra_tokens=extra_tokens,
-                )
-                logger.info(
-                    "execution resume deferred until worker stops",
-                    extra={"execution_id": execution_id},
-                )
-            return
-        task = asyncio.create_task(
-            self._execute_task(
-                execution_id,
-                actor,
-                mode=mode,
-                decision=decision,
+
+        def _defer() -> None:
+            # Never drop a resume just because the worker has not stopped yet
+            # (pause commit or task teardown in flight). The task's done
+            # callback re-checks the paused state and schedules it.
+            _DEFERRED_RESUMES[execution_id] = _DeferredResume(
+                actor=actor,
+                decision=dict(decision) if decision is not None else None,
                 interrupt_id=interrupt_id,
                 extra_iterations=extra_iterations,
                 extra_tokens=extra_tokens,
             )
+            logger.info(
+                "execution resume deferred until worker stops",
+                extra={"execution_id": execution_id},
+            )
+
+        running = _TASKS.get(execution_id)
+        if running is not None and not running.done():
+            if mode == "resume":
+                _defer()
+            return
+        scheduler = get_scheduler()
+        if execution_id in scheduler.active_ids() or execution_id in scheduler.queued_ids():
+            if mode == "resume":
+                _defer()
+            return
+
+        async with self.session_factory() as db:
+            execution = await ExecutionRepository(db).get_execution(execution_id)
+            if execution is None:
+                return
+            user_id = execution.user_id
+            if execution.agent_id:
+                scheduler_agent_id = execution.agent_id
+            elif execution.workflow_id:
+                scheduler_agent_id = f"workflow:{execution.workflow_id}"
+            else:
+                scheduler_agent_id = execution_id
+            max_concurrency, max_queue_size = await _agent_limits(
+                db, execution.agent_id
+            )
+
+        async def runner() -> None:
+            task = asyncio.current_task()
+            if task is not None:
+                _TASKS[execution_id] = task
+                task.add_done_callback(
+                    lambda done: self._finish_worker(execution_id, done)
+                )
+            try:
+                await self._execute_task(
+                    execution_id,
+                    actor,
+                    mode=mode,
+                    decision=decision,
+                    interrupt_id=interrupt_id,
+                    extra_iterations=extra_iterations,
+                    extra_tokens=extra_tokens,
+                )
+            finally:
+                _drop_queue_timer(execution_id)
+
+        async def on_queued() -> None:
+            await self._mark_queued(execution_id)
+
+        async def on_started() -> None:
+            _drop_queue_timer(execution_id)
+
+        submitted = await scheduler.submit(
+            execution_id,
+            agent_id=scheduler_agent_id,
+            user_id=user_id,
+            runner=runner,
+            max_concurrency=max_concurrency,
+            max_queue_size=max_queue_size,
+            on_queued=on_queued,
+            on_started=on_started,
         )
-        _TASKS[execution_id] = task
+        if not submitted:
+            await self._fail_queue_rejected(execution_id)
+            raise ConflictError("该 Agent 队列已满，请稍后重试")
+        if scheduler.queue_position(execution_id) is not None:
+            _start_queue_timer(execution_id, self.session_factory, self.broker)
 
-        def _cleanup(done: asyncio.Task[Any]) -> None:
-            if _TASKS.get(execution_id) is not done:
-                return
-            _TASKS.pop(execution_id, None)
-            deferred = _DEFERRED_RESUMES.pop(execution_id, None)
-            if deferred is None or _SHUTTING_DOWN:
-                return
-            drain = asyncio.create_task(self._resume_deferred(execution_id, deferred))
-            _RESUME_DRAINS.add(drain)
-            drain.add_done_callback(_resume_drain_done)
+    def _finish_worker(self, execution_id: str, done: asyncio.Task[Any]) -> None:
+        if _TASKS.get(execution_id) is not done:
+            return
+        _TASKS.pop(execution_id, None)
+        _drop_queue_timer(execution_id)
+        deferred = _DEFERRED_RESUMES.pop(execution_id, None)
+        if deferred is None or _SHUTTING_DOWN:
+            return
+        drain = asyncio.create_task(self._resume_deferred(execution_id, deferred))
+        _RESUME_DRAINS.add(drain)
+        drain.add_done_callback(_resume_drain_done)
 
-        task.add_done_callback(_cleanup)
+    async def _mark_queued(self, execution_id: str) -> None:
+        position = get_scheduler().queue_position(execution_id)
+        if position is None:
+            return
+        async with self.session_factory() as db:
+            execution = await db.get(AgentExecution, execution_id)
+            if execution is None or execution.status not in {
+                ExecutionStatus.PENDING.value,
+                ExecutionStatus.RUNNING.value,
+            }:
+                return
+            if get_scheduler().queue_position(execution_id) is None:
+                return
+            execution.status = ExecutionStatus.QUEUED.value
+            await db.commit()
+            payload = {
+                "position": position,
+                "agent_id": execution.agent_id,
+                "user_id": execution.user_id,
+            }
+        await ExecutionEventSink(
+            self.session_factory, execution_id, broker=self.broker
+        ).emit("execution_queued", payload)
+
+    async def _fail_queue_rejected(self, execution_id: str) -> None:
+        async with self.session_factory() as db:
+            execution = await db.get(AgentExecution, execution_id)
+            if execution is None:
+                return
+            if execution.status in {
+                status.value for status in TERMINAL_EXECUTION_STATUSES
+            }:
+                return
+            execution.status = ExecutionStatus.FAILED.value
+            execution.error = "queue rejected"
+            execution.finished_at = _now()
+            await db.commit()
+        await ExecutionEventSink(
+            self.session_factory, execution_id, broker=self.broker
+        ).emit("execution_failed", {"error": "queue rejected"})
 
     async def _resume_deferred(
         self, execution_id: str, deferred: _DeferredResume
@@ -977,7 +1255,7 @@ class ExecutionService:
                 owner = await _load_owner_context(
                     db, execution.user_id, fallback=deferred.actor
                 )
-                self._schedule(
+                await self._schedule(
                     execution_id,
                     owner,
                     mode="resume",
@@ -1042,7 +1320,23 @@ class ExecutionService:
             ExecutionStatus.CANCELLED.value,
         }:
             return
-        if mode == "start" and execution.status != ExecutionStatus.PENDING.value:
+        if mode == "start" and execution.status not in {
+            ExecutionStatus.PENDING.value,
+            ExecutionStatus.QUEUED.value,
+        }:
+            return
+
+        sink = ExecutionEventSink(self.session_factory, execution_id, broker=self.broker)
+        try:
+            await self._revalidate_agent_access(execution, actor)
+        except Exception as exc:  # noqa: BLE001 - revoked access must not run
+            logger.warning(
+                "execution blocked by agent access revalidation",
+                extra={"execution_id": execution_id, "error": str(exc)},
+            )
+            await self._ensure_failed(
+                execution_id, f"agent access revoked: {exc}", sink
+            )
             return
 
         execution.status = ExecutionStatus.RUNNING.value
@@ -1051,7 +1345,6 @@ class ExecutionService:
             execution.started_at = _now()
         await self.db.commit()
 
-        sink = ExecutionEventSink(self.session_factory, execution_id, broker=self.broker)
         result: RuntimeResult | None = None
         try:
             if mode == "start":
@@ -1161,6 +1454,7 @@ class ExecutionService:
                     execution_id=execution_id,
                     conversation_id=execution.conversation_id,
                     user_id=execution.user_id,
+                    agent_id=execution.agent_id,
                     user_text=execution.input_text,
                     assistant_text=result.output_text or "",
                     model_gateway=self._model_gateway,
@@ -1319,6 +1613,7 @@ class ExecutionService:
         execution_id: str,
         conversation_id: str,
         user_id: str,
+        agent_id: str,
         user_text: str,
         assistant_text: str,
         model_gateway: ModelGateway | None,
@@ -1330,6 +1625,7 @@ class ExecutionService:
             self._extract_conversation_memory(
                 conversation_id=conversation_id,
                 user_id=user_id,
+                agent_id=agent_id,
                 user_text=user_text,
                 assistant_text=assistant_text,
                 model_gateway=model_gateway,
@@ -1344,6 +1640,7 @@ class ExecutionService:
         *,
         conversation_id: str,
         user_id: str,
+        agent_id: str,
         user_text: str,
         assistant_text: str,
         model_gateway: ModelGateway | None,
@@ -1354,6 +1651,7 @@ class ExecutionService:
                 gateway = model_gateway or _model_service(db)
                 await MemoryService(self.session_factory).extract_and_store(
                     user_id=user_id,
+                    agent_id=agent_id,
                     conversation_id=conversation_id,
                     user_text=user_text,
                     assistant_text=assistant_text,
@@ -1552,12 +1850,15 @@ class ExecutionService:
             execution.status = ExecutionStatus.COMPLETED.value
             execution.finished_at = _now()
             if execution.conversation_id:
-                await self.repo.add_message(
+                assistant_message = await self.repo.add_message(
                     conversation_id=execution.conversation_id,
                     role="assistant",
                     content=result.output_text or "",
                     tool_calls=(result.output_payload or {}).get("tool_calls") or None,
                     execution_id=execution.id,
+                )
+                await self.repo.attach_artifacts_to_message(
+                    execution.id, assistant_message.id
                 )
             await self.db.commit()
             await self._sync_workflow_execution(
@@ -1663,6 +1964,8 @@ def start_executions() -> None:
 
     global _SHUTTING_DOWN
     _SHUTTING_DOWN = False
+    configure_scheduler(None)
+    _cancel_all_queue_timers()
     _DEFERRED_RESUMES.clear()
 
 
@@ -1677,6 +1980,8 @@ async def shutdown_executions(timeout: float = 5.0) -> None:
 
     global _SHUTTING_DOWN
     _SHUTTING_DOWN = True
+    await get_scheduler().cancel_all()
+    _cancel_all_queue_timers()
     best_effort = [
         task
         for task in (*_TITLE_TASKS, *_MEMORY_TASKS)

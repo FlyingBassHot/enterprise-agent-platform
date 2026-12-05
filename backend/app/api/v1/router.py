@@ -8,6 +8,7 @@ from app.domain_plugins.audit.router import router as audit_router
 from app.modules.agent.router import router as agent_router
 from app.modules.audit_log.router import router as audit_log_router
 from app.modules.execution.router import router as execution_router
+from app.modules.files.router import router as files_router
 from app.modules.knowledge.router import router as knowledge_router
 from app.modules.model.router import router as model_router
 from app.modules.permission.router import auth_router, users_router
@@ -37,5 +38,6 @@ api_router.include_router(workflow_router)
 api_router.include_router(workflow_execute_router)
 api_router.include_router(workspace_router)
 api_router.include_router(file_roots_router)
+api_router.include_router(files_router)
 
 __all__ = ["api_router"]

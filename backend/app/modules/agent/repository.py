@@ -3,7 +3,7 @@ from __future__ import annotations
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.modules.agent.models import Agent, AgentVersion
+from app.modules.agent.models import Agent, AgentVersion, UserAgentPermission
 
 
 class AgentRepository:
@@ -38,3 +38,33 @@ class AgentRepository:
             select(func.max(AgentVersion.version)).where(AgentVersion.agent_id == agent_id)
         )
         return int(current or 0) + 1
+
+    async def list_grants(self, agent_id: str) -> list[UserAgentPermission]:
+        return list(
+            (
+                await self.db.scalars(
+                    select(UserAgentPermission)
+                    .where(UserAgentPermission.agent_id == agent_id)
+                    .order_by(UserAgentPermission.created_at)
+                )
+            ).all()
+        )
+
+    async def get_grant(self, agent_id: str, user_id: str) -> UserAgentPermission | None:
+        return await self.db.scalar(
+            select(UserAgentPermission).where(
+                UserAgentPermission.agent_id == agent_id,
+                UserAgentPermission.user_id == user_id,
+            )
+        )
+
+    async def granted_agent_ids(self, user_id: str) -> set[str]:
+        return set(
+            (
+                await self.db.scalars(
+                    select(UserAgentPermission.agent_id).where(
+                        UserAgentPermission.user_id == user_id
+                    )
+                )
+            ).all()
+        )

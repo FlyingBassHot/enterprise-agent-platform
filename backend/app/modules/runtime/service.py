@@ -163,7 +163,7 @@ class RuntimeService:
         if self.memory_gateway is not None:
             try:
                 memory_context = await self.memory_gateway.context_for(
-                    user.user_id, user_text
+                    user.user_id, snapshot.agent_id, user_text
                 )
             except Exception:  # noqa: BLE001 - memory must not block a run
                 logger.exception("failed to load long-term memory")

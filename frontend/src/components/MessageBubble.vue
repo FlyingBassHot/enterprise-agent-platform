@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import MarkdownRenderer from '@/components/renderers/MarkdownRenderer.vue'
 import { formatDate } from '@/utils/format'
 
 const props = withDefaults(
@@ -39,11 +40,18 @@ const showPlaceholder = computed(
         <span class="role">{{ meta.label }}</span>
         <span v-if="createdAt" class="time">{{ formatDate(createdAt) }}</span>
       </div>
-      <div v-if="content" class="content">{{ content }}</div>
+      <MarkdownRenderer
+        v-if="content && role === 'assistant'"
+        class="content markdown"
+        :content="content"
+        :streaming="streaming"
+      />
+      <div v-else-if="content" class="content">{{ content }}</div>
       <div v-else-if="showPlaceholder" class="content placeholder">
         正在生成<span class="cursor" />
       </div>
       <div v-else class="content placeholder">（空消息）</div>
+      <slot name="artifacts" />
       <div v-if="streaming && content" class="streaming-foot">
         <span class="dot" /> 生成中
       </div>
@@ -133,6 +141,10 @@ const showPlaceholder = computed(
   line-height: 1.7;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.content.markdown {
+  white-space: normal;
 }
 
 .placeholder {

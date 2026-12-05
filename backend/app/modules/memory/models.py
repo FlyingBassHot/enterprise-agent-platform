@@ -14,10 +14,18 @@ class UserMemory(UUIDMixin, TimestampMixin, Base):
 
     __tablename__ = "user_memories"
     __table_args__ = (
-        UniqueConstraint("user_id", "fingerprint", name="uq_user_memory_fingerprint"),
+        UniqueConstraint(
+            "user_id",
+            "agent_id",
+            "fingerprint",
+            name="uq_user_memory_agent_fingerprint",
+        ),
     )
 
     user_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
+    # NULL marks legacy rows written before memories were agent-scoped; they are
+    # only visible through the legacy (agent_id=None) read path.
+    agent_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     kind: Mapped[str] = mapped_column(String(24), default="fact", nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)

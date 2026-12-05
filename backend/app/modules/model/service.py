@@ -85,6 +85,7 @@ class ModelService(ModelGateway):
             raise ModelError(f"Model provider {provider.name} is disabled")
         params = config.params or {}
         extra = {**(provider.extra or {}), **(config.extra or {})}
+        capabilities = config.capabilities or {}
         return ModelConfigResolver(
             config_id=config.id,
             provider_type=provider.provider_type,
@@ -94,6 +95,8 @@ class ModelService(ModelGateway):
             temperature=float(params.get("temperature", 0.2)),
             max_tokens=int(params.get("max_tokens", 2048)),
             top_p=float(params.get("top_p", 1.0)),
+            supports_tools=bool(capabilities.get("supports_tools", True)),
+            supports_streaming=bool(capabilities.get("supports_streaming", True)),
             extra=extra,
         )
 

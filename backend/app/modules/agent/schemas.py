@@ -70,13 +70,30 @@ class AgentConfig(BaseModel):
 class AgentCreate(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     description: str = ""
+    display_name: str = Field(default="", max_length=120)
+    avatar: str = Field(default="", max_length=255)
     config: AgentConfig
 
 
 class AgentUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=120)
     description: str | None = None
+    display_name: str | None = Field(default=None, max_length=120)
+    avatar: str | None = Field(default=None, max_length=255)
     config: AgentConfig | None = None
+
+
+class AgentLimits(BaseModel):
+    max_concurrency: int = Field(default=4, ge=1, le=64)
+    max_queue_size: int = Field(default=20, ge=0, le=1000)
+
+
+class AgentPublishOptions(BaseModel):
+    """Optional publish-time body; omitted fields keep their stored values."""
+
+    visibility: Literal["all", "selected"] | None = None
+    max_concurrency: int | None = Field(default=None, ge=1, le=64)
+    max_queue_size: int | None = Field(default=None, ge=0, le=1000)
 
 
 class AgentOut(BaseModel):
@@ -85,14 +102,44 @@ class AgentOut(BaseModel):
     id: str
     name: str
     description: str
+    display_name: str = ""
+    avatar: str = ""
     status: str
     owner_id: str
+    visibility: str = "all"
+    max_concurrency: int = 4
+    max_queue_size: int = 20
     draft_config: AgentConfig
     current_version_id: str | None = None
     current_version: int | None = None
     published_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class AvailableAgentOut(BaseModel):
+    """Published agent visible to the current user, without runtime config."""
+
+    id: str
+    display_name: str
+    name: str
+    description: str
+    avatar: str
+    status: str
+    max_concurrency: int
+    max_queue_size: int
+    published_at: datetime | None = None
+    current_version: int | None = None
+
+
+class AgentAccessOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    agent_id: str
+    user_id: str
+    granted_by: str | None = None
+    created_at: datetime
 
 
 class AgentVersionOut(BaseModel):

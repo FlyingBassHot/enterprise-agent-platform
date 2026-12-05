@@ -60,7 +60,7 @@ Agent 执行链路：
 | Execution | execution_id、状态机（含 `incomplete` 未完成态）、事件序号、SSE 断线重连、取消、失败恢复、预算追加续跑；首轮完成后自动生成对话摘要标题；长期记忆自动抽取、去重并动态注入 |
 | Task | 任务实体（目标/约束/成功标准）、计划步骤持久化、跨执行续跑（`task_id`） |
 | Approval | 高风险工具人工审批、拒绝回传、批准后恢复、禁止非管理员自批 |
-| Artifacts | 文件上传/下载、类型与大小校验、会话归属校验、工具按 artifact_id 读取 |
+| Artifacts | 文件上传/下载、类型与大小校验、会话归属校验、工具按 artifact_id 读取；内置 `create_artifact` 真实生成 MD/HTML/DOCX/PDF/XLSX，会话成果列表、预览/下载鉴权、右侧工作台按原格式预览（详见 [docs/artifacts.md](docs/artifacts.md)） |
 | Observability | 执行事件、LLM 调用、Tool 调用、Token 用量、Dashboard 聚合 |
 | Audit Pack | Excel/CSV 解析、字段识别、重复付款/大额/短期重复/数据质量、行号定位、报告导出 |
 
@@ -88,7 +88,9 @@ docker compose exec backend cat /data/initial_admin_password.txt
 
 打开 <http://localhost:8080>，使用 `admin` + 上述密码登录。审计演示 Agent、审计规则知识库、Audit Skill、审计工作流与样例数据会自动 seed；同时会 seed 内置通用助手 `general-assistant`（绑定平台基础工具），用于验证平台基础能力。
 
-如 8080 端口已被占用，在项目根目录 `.env` 中设置 `FRONTEND_PORT=8081`，再启动并访问 <http://localhost:8081>。
+普通用户入口为 <http://localhost:8081>，使用管理员在「用户与角色」中创建并启用的账户登录；两个入口共用 `/data/platform.db` 与服务端文件存储（详见[多用户模式](#多用户模式)）。
+
+如 8080 端口已被占用，在项目根目录 `.env` 中设置 `FRONTEND_PORT=8090`（不要与 `FRONTEND_USER_PORT` 默认的 8081 冲突），再启动并访问 <http://localhost:8090>。
 
 > 生产环境必须设置 `APP_SECRET_KEY`；`APP_ENV=prod` 时不足 32 位或默认值会拒绝启动。
 
@@ -115,6 +117,57 @@ npm run dev
 
 前端开发地址 <http://localhost:5173>，通过 Vite 代理访问 `/api/v1`。API 文档：<http://localhost:8000/docs>。
 
+## 多用户模式
+
+同一后端同时服务两类入口，两个前端独立构建、独立部署：
+
+| 入口 | 服务 | 端口变量 | 默认端口 | 用途 |
+|---|---|---|---|---|
+| 管理端 | `frontend` | `FRONTEND_PORT` | 8080 | 用户/角色、Agent 配置与发布、授权、模型与工具管理 |
+| 用户端 | `frontend-user` | `FRONTEND_USER_PORT` | 8081 | 普通用户工作台：对话、会话、文件、配额 |
+
+端口隔离不是安全边界：用户端 Nginx 只反代 `/api/`，所有权限仍由后端按 JWT 与资源级鉴权强制校验。后端 CORS 必须同时包含两个前端来源（Compose 已按 `FRONTEND_PORT` / `FRONTEND_USER_PORT` 生成）。
+
+**角色**：仅 `admin` 与 `user`。管理员管理账户、配额、Agent 发布与授权；普通用户只能看到并调用已发布且被授权的 Agent，不能修改角色、配额或账户状态。
+
+**发布与授权**：管理员在「Agent 管理」中发布，发布时选择可见范围（`all` 全部普通用户 / `selected` 指定用户）以及 `max_concurrency`、`max_queue_size`；已发布 Agent 可下架（`unpublish`），下架后禁止提交新任务。「授权」抽屉按 `user_id` 授予或撤销使用权限（`PUT/DELETE /agents/{id}/access/{user_id}`）。`all` 可见时无需逐人授权。
+
+**并发与队列**：调度由单进程有界队列 + 信号量控制，限制项为全局、单用户、单 Agent 三层：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `APP_EXECUTION_GLOBAL_MAX_CONCURRENCY` | 8 | 进程内同时运行的任务总数（含管理员调试） |
+| `APP_EXECUTION_USER_MAX_CONCURRENCY` | 2 | 单用户同时运行数，防止占满槽位 |
+| `APP_EXECUTION_AGENT_DEFAULT_MAX_CONCURRENCY` | 4 | 新发布 Agent 的默认并发上限，可被发布配置覆盖 |
+| `APP_EXECUTION_AGENT_DEFAULT_QUEUE_SIZE` | 20 | 新发布 Agent 的默认队列上限 |
+| `APP_EXECUTION_QUEUE_TIMEOUT_SECONDS` | 1800 | 排队等待超时 |
+| `APP_EXECUTION_METRICS_WINDOW_MINUTES` | 60 | 负载/成功率统计窗口 |
+
+队列满时创建执行返回明确错误；排队中的任务通过 `GET /executions/{id}/queue` 查询 1-based 排队位置，用户端显示位置并轮询。指标接口没有数据时返回 `null`，前端显示“未知”，不补零。取消、失败、超时都会释放槽位。
+
+**文件 ACL 与配额**：每个用户拥有独立服务端空间，位于 `APP_STORAGE_DIR` 下的 `users/<userId>/`（本地默认 `./data/files/users/<userId>/`，Compose 内为 `/data/files/users/<userId>/`，含 `profile/`、`data/`、`agents/<agentId>/{memory,sessions}`），用户端只展示虚拟路径。配额 `APP_USER_STORAGE_QUOTA_MB`（默认 200）统计个人文件 + 生成产物；超配额时拒绝新增，仍允许读取、下载和删除。用户可在自己的 `data/` 内把任意目录授权给其他用户，权限为 `READ`/`WRITE`/`CREATE`/`DELETE`/`DOWNLOAD`，默认私有、继承可显式拒绝，撤销立即生效；授权目录中的文件计入目录所有者配额，访问者只操作原文件。运行期临时文件使用系统临时目录，不持久保留。
+
+**数据库迁移**：迁移保持单头。升级前先确认：
+
+```bash
+cd backend
+uv run alembic heads        # 只应输出一行；多条分支需先合并为一个 head
+uv run alembic upgrade head
+```
+
+若 `alembic heads` 输出多行，`alembic upgrade head` 无法确定目标，必须先合并分支。容器内启动使用 `APP_AUTO_CREATE_TABLES=false`，必须显式执行迁移。
+
+**普通用户 API 前缀**：统一 `/api/v1`，用户资源挂在 `/user/` 下：
+
+- `GET /user/files`、`POST /user/files/upload`、`POST /user/files/directories`、`PATCH /user/files`（移动/重命名）、`DELETE /user/files`、`GET /user/files/download`
+- `GET /user/storage/quota`、`GET /user/authorized-directories`、`GET|PUT /user/directories/{id}/permissions`、`DELETE /user/directories/{id}/permissions/{granteeId}`
+- `GET /agents/available`、`GET /agents/{id}/metrics`
+- `GET|POST /workspaces/agents/{id}/conversations`、`GET /workspaces/agents/{id}/conversations/{cid}/messages`
+- `POST /executions`、`GET /executions/{id}/stream`、`POST /executions/{id}/cancel`、`GET /executions/{id}/queue`
+- `POST /artifacts`、`GET /artifacts/{id}/preview|download`、`GET /conversations/{id}/artifacts`
+
+管理接口（`/users`、`/roles`、`/agents` 的写操作、`/agents/{id}/publish|access`）要求管理权限，普通用户角色不具备。
+
 常用 `make` 目标：
 
 ```bash
@@ -122,7 +175,8 @@ make install     # 安装前后端依赖
 make migrate     # Alembic 升级
 make seed        # 初始化管理员 + Mock 模型 + Audit 演示
 make test        # 后端测试
-make build       # 前端生产构建
+make build       # 管理端生产构建
+make build-user  # 用户端生产构建
 ```
 
 ### 内置基础工具
@@ -133,6 +187,7 @@ make build       # 前端生产构建
 |---|---|---|---|
 | `platform_current_time` | low | 否 | 返回当前时间、日期、星期、时区偏移与时间戳，支持 IANA 时区；运行上下文也会注入当前时间 |
 | `platform_update_plan` | low | 是 | 维护本次任务的计划清单；计划作为 loop 状态每轮重新注入，不写入消息历史 |
+| `create_artifact` | low | 是 | 生成并持久化真实文件（md/html/docx/pdf/xlsx）；content 按格式 JSON Schema 校验，不执行模型代码 |
 | `platform_read_artifact` | low | 是 | 读取当前用户有权访问的上传附件；文本类附件返回正文摘录，PDF/Office 等受支持文档解析为正文与分节元数据，不支持的二进制附件只返回元数据 |
 | `platform_parse_artifact` | low | 否 | 解析 PDF、DOCX、XLSX、TXT、MD、CSV 等附件，按页/章节/工作表返回定位片段与续读偏移 |
 | `platform_http_request` | medium | 是 | 向管理员白名单内的服务发起 GET/POST；白名单为空时禁止出网，内网/保留地址一律拒绝，不自动跟随重定向 |
@@ -222,6 +277,11 @@ frontend/
 │                               # Model / Tool(MCP) / Workspace / Executions / Audit
 ├── src/components/             # 通用组件与执行时间线
 └── src/composables/            # fetch + SSE（Authorization / 断线重连 / 重放）
+
+frontend-user/                  # 普通用户独立前端（端口 8081）
+├── Dockerfile                  # 以仓库根为构建上下文，复用 frontend/src 渲染组件
+├── nginx.conf                  # SPA fallback + /api 反代 backend:8000（SSE 不缓冲）
+└── src/                        # 登录 / 对话 / 文件 / 账户，只调用用户端 API
 ```
 
 ---

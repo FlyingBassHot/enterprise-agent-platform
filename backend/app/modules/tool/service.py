@@ -499,6 +499,7 @@ class ToolService(ToolGateway):
                     execution_id,
                     agent_id,
                     timeout_seconds,
+                    tool_call_id,
                 ),
                 timeout=timeout_seconds,
             )
@@ -668,6 +669,7 @@ class ToolService(ToolGateway):
         execution_id: str | None,
         agent_id: str | None,
         timeout_seconds: float,
+        tool_call_id: str | None = None,
     ) -> Any:
         if tool.name == SEARCH_TOOL_NAME:
             return await self._search_tools(arguments, user)
@@ -688,6 +690,7 @@ class ToolService(ToolGateway):
                 tool_name=tool.name,
                 execution_id=execution_id,
                 agent_id=agent_id,
+                tool_call_id=tool_call_id,
                 workspace_path=workspace_path,
                 workspace_writable=workspace_writable,
             )
@@ -789,6 +792,13 @@ class ToolService(ToolGateway):
     def _validate_arguments(self, tool: Tool, arguments: dict[str, Any]) -> str | None:
         if not isinstance(arguments, dict):
             return "Invalid arguments: expected a JSON object"
+        if "_raw" in arguments:
+            raw = str(arguments.get("_raw") or "")
+            return (
+                "模型返回的工具参数不是完整 JSON，通常是输出达到模型的 max_tokens "
+                "上限后被截断。请提高 Agent 的模型 max_tokens，或缩小本次文件内容后重试。"
+                f"（收到 {len(raw)} 字符，开头：{raw[:200]!r}）"
+            )
         schema = tool.input_schema or {}
         if not schema:
             return None

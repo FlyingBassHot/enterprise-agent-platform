@@ -834,3 +834,25 @@ async def test_tool_search_is_global_and_respects_access(clean_db) -> None:
         "native_bound",
     }
     assert "scoped_tool" not in names
+
+
+def test_truncated_tool_arguments_error_mentions_output_limit(db) -> None:
+    from app.modules.tool.models import Tool
+    from app.modules.tool.service import ToolService
+
+    tool = Tool(
+        name="create_artifact",
+        display_name="create_artifact",
+        input_schema={
+            "type": "object",
+            "properties": {"filename": {"type": "string"}},
+            "required": ["filename"],
+        },
+        source_type="native",
+    )
+    error = ToolService(db)._validate_arguments(
+        tool, {"_raw": '{"filename":"x.docx","content":'}
+    )
+    assert error is not None
+    assert "max_tokens" in error
+    assert "截断" in error

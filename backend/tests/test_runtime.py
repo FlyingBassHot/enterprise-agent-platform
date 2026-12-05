@@ -117,9 +117,18 @@ class FakeSink:
 class FakeModel:
     """Deterministic scripted model. Consumes steps by assistant-message count."""
 
-    def __init__(self, script: Sequence[dict[str, Any]], *, delay: float = 0.0) -> None:
+    def __init__(
+        self,
+        script: Sequence[dict[str, Any]],
+        *,
+        delay: float = 0.0,
+        finish_reason: str | None = None,
+        completion_tokens: int = 3,
+    ) -> None:
         self.script = list(script)
         self.delay = delay
+        self.finish_reason = finish_reason
+        self.completion_tokens = completion_tokens
         self.calls: list[dict[str, Any]] = []
 
     async def resolve(self, model_config_id: str | None) -> ModelConfigResolver:
@@ -172,8 +181,13 @@ class FakeModel:
                 yield ModelStreamEvent(kind="tool_call", tool_call=call)
             yield ModelStreamEvent(
                 kind="done",
-                finish_reason="tool_calls" if message.tool_calls else "stop",
-                usage=Usage(prompt_tokens=7, completion_tokens=3, total_tokens=10),
+                finish_reason=self.finish_reason
+                or ("tool_calls" if message.tool_calls else "stop"),
+                usage=Usage(
+                    prompt_tokens=7,
+                    completion_tokens=self.completion_tokens,
+                    total_tokens=7 + self.completion_tokens,
+                ),
             )
 
         return generator()
@@ -742,3 +756,58 @@ async def test_literal_braces_in_prompt_do_not_crash(checkpointer) -> None:
     )
     assert result.status == "completed"
     assert '{"a.b": 1, "n": 2}' in model.calls[0]["messages"][0].content
+
+
+async def test_output_limit_emits_actionable_truncation_event(checkpointer) -> None:
+    sink = FakeSink()
+    tools = FakeTools(
+        [
+            make_tool(
+                "create_artifact",
+                "low",
+                input_schema={
+                    "type": "object",
+                    "properties": {"filename": {"type": "string"}},
+                    "required": ["filename"],
+                },
+            )
+        ]
+    )
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "name": "create_artifact",
+                        "arguments": {"_raw": '{"filename":"x.docx","content":'},
+                    }
+                ]
+            },
+            {"content": "retried"},
+        ],
+        finish_reason="length",
+        completion_tokens=2048,
+    )
+    runtime = RuntimeService(
+        model_gateway=model, tool_gateway=tools, sink=sink, checkpointer=checkpointer
+    )
+    result = await runtime.run(
+        execution_id="exec-truncated",
+        snapshot=make_snapshot(
+            tool_names=["create_artifact"],
+            model={"config_id": None, "max_tokens": 2048},
+        ),
+        user=USER,
+        user_text="generate a large word file",
+    )
+    assert result.status == "completed"
+    event = next(
+        item for item in sink.events if item["type"] == "model_output_truncated"
+    )
+    assert event["payload"]["max_tokens"] == 2048
+    assert event["payload"]["tool_names"] == ["create_artifact"]
+    assert "max_tokens" in event["payload"]["hint"]
+    completed = next(
+        item for item in sink.events if item["type"] == "message_completed"
+    )
+    assert completed["payload"]["provider_finish_reason"] == "length"

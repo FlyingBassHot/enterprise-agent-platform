@@ -23,27 +23,52 @@ const TERMINAL_EVENTS: Record<string, true> = {
 /**
  * SSE over fetch: EventSource cannot send the Authorization header.
  * Reconnects with the last seen sequence, so missed events are replayed.
+ * At most one reader exists at any time: a new connection aborts the previous
+ * one, and the pending retry timer is cleared whenever the stream is restarted.
  */
 export function useExecutionStream(options: StreamOptions = {}) {
   const events = ref<ExecutionEventDto[]>([])
   const connected = ref(false)
   const error = ref('')
   let controller: AbortController | null = null
+  let retryTimer: number | null = null
   let stopped = false
   let lastSeq = 0
   let executionId = ''
+  let generation = 0
 
-  async function connect(afterSeq = lastSeq) {
-    controller = new AbortController()
+  function clearRetry(): void {
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer)
+      retryTimer = null
+    }
+  }
+
+  function scheduleRetry(run: number): void {
+    clearRetry()
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null
+      if (stopped || run !== generation) return
+      void connect(lastSeq)
+    }, 1500)
+  }
+
+  async function connect(afterSeq = lastSeq): Promise<void> {
+    const run = generation
+    clearRetry()
+    controller?.abort()
+    const local = new AbortController()
+    controller = local
     const token = localStorage.getItem('access_token') || ''
     try {
       const response = await fetch(
         `/api/v1/executions/${executionId}/stream?after=${afterSeq}`,
         {
           headers: token ? { Authorization: `Bearer ${token}` } : {},
-          signal: controller.signal,
+          signal: local.signal,
         },
       )
+      if (run !== generation || local.signal.aborted) return
       if (!response.ok || !response.body) {
         throw new Error(`stream failed: HTTP ${response.status}`)
       }
@@ -52,49 +77,59 @@ export function useExecutionStream(options: StreamOptions = {}) {
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
-      while (!stopped) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        const blocks = buffer.split('\n\n')
-        buffer = blocks.pop() || ''
-        for (const block of blocks) {
-          const parsed = parseEventBlock(block)
-          if (!parsed) continue
-          if (parsed.seq <= lastSeq) continue
-          lastSeq = parsed.seq
-          events.value.push(parsed)
-          options.onEvent?.(parsed)
-          if (TERMINAL_EVENTS[parsed.type]) {
-            connected.value = false
-            options.onClose?.(parsed.type)
-            return
+      try {
+        while (!stopped && run === generation) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          const blocks = buffer.split('\n\n')
+          buffer = blocks.pop() || ''
+          for (const block of blocks) {
+            const parsed = parseEventBlock(block)
+            if (!parsed) continue
+            if (parsed.seq <= lastSeq) continue
+            lastSeq = parsed.seq
+            events.value.push(parsed)
+            options.onEvent?.(parsed)
+            if (TERMINAL_EVENTS[parsed.type]) {
+              connected.value = false
+              options.onClose?.(parsed.type)
+              return
+            }
           }
         }
+        connected.value = false
+      } finally {
+        void reader.cancel().catch(() => undefined)
       }
-      connected.value = false
     } catch (err) {
+      if (stopped || run !== generation || local.signal.aborted) return
       connected.value = false
-      if (stopped) return
       error.value = err instanceof Error ? err.message : String(err)
-      window.setTimeout(() => {
-        if (!stopped) void connect(lastSeq)
-      }, 1500)
+      scheduleRetry(run)
+    } finally {
+      if (controller === local) controller = null
     }
   }
 
   function start(id: string, afterSeq = 0) {
+    stop()
+    generation += 1
     executionId = id
     lastSeq = afterSeq
     stopped = false
+    error.value = ''
     events.value = []
     void connect(afterSeq)
   }
 
   function stop() {
     stopped = true
+    generation += 1
+    clearRetry()
     connected.value = false
     controller?.abort()
+    controller = null
   }
 
   onBeforeUnmount(stop)

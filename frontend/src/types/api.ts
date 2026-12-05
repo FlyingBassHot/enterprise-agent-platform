@@ -22,6 +22,10 @@ export interface UserInfo {
   display_name: string
   is_active: boolean
   is_superuser: boolean
+  role: string
+  status: string
+  avatar: string
+  storage_quota_bytes: number | null
   department_id: string | null
   roles: string[]
   created_at: string
@@ -155,14 +159,35 @@ export interface AgentInfo {
   id: string
   name: string
   description: string
+  display_name: string
+  avatar: string
   status: string
   owner_id: string
+  visibility: AgentVisibility
+  max_concurrency: number
+  max_queue_size: number
   draft_config: AgentConfig
   current_version_id: string | null
   current_version: number | null
   published_at: string | null
   created_at: string
   updated_at: string
+}
+
+export type AgentVisibility = 'all' | 'selected'
+
+export interface AgentPublishOptions {
+  visibility?: AgentVisibility
+  max_concurrency?: number
+  max_queue_size?: number
+}
+
+export interface AgentAccessInfo {
+  id: string
+  agent_id: string
+  user_id: string
+  granted_by: string | null
+  created_at: string
 }
 
 export interface WorkspaceAgentInfo {
@@ -397,6 +422,16 @@ export interface ArtifactInfo {
   storage_key: string
   owner_id: string
   conversation_id: string | null
+  format: string
+  status: 'pending' | 'generating' | 'ready' | 'failed' | string
+  version: number
+  execution_id: string | null
+  message_id: string | null
+  checksum: string | null
+  error: string | null
+  mime_type: string
+  preview_url: string
+  download_url: string
   created_at: string
 }
 

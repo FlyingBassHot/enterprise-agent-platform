@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -18,16 +19,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.dependencies import get_current_user, require_permission
 from app.core.config import get_settings
 from app.core.contracts import UserContext
-from app.core.enums import TERMINAL_EXECUTION_STATUSES
+from app.core.enums import TERMINAL_EXECUTION_STATUSES, ExecutionStatus
 from app.infrastructure.database.session import get_db
-from app.modules.execution.artifacts import ArtifactService
+from app.modules.execution.artifacts import ArtifactService, resolve_format
 from app.modules.execution.events import (
     TERMINAL_EVENT_TYPES,
     format_sse,
     replay_events,
 )
+from app.modules.execution.metrics import AgentMetricsService
 from app.modules.execution.models import AgentExecution
+from app.modules.execution.scheduler import get_scheduler
 from app.modules.execution.schemas import (
+    AgentMetricsOut,
     ApprovalDecision,
     ApprovalOut,
     ArtifactOut,
@@ -37,6 +41,7 @@ from app.modules.execution.schemas import (
     ExecutionDetailOut,
     ExecutionEventOut,
     ExecutionOut,
+    ExecutionQueueOut,
     MessageOut,
     ResumeExecutionRequest,
     TaskDetailOut,
@@ -55,6 +60,20 @@ def get_execution_service(db: AsyncSession = Depends(get_db)) -> ExecutionServic
 
 def get_artifact_service(db: AsyncSession = Depends(get_db)) -> ArtifactService:
     return ArtifactService(db)
+
+
+# ---------------------------------------------------------------------------
+# Agent load / performance
+# ---------------------------------------------------------------------------
+
+
+@router.get("/agents/{agent_id}/metrics", response_model=AgentMetricsOut | None)
+async def get_agent_metrics(
+    agent_id: str,
+    actor: UserContext = Depends(require_permission("executions:read")),
+    db: AsyncSession = Depends(get_db),
+):
+    return await AgentMetricsService(db).for_agent(agent_id, actor)
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +124,22 @@ async def list_execution_events(
     return await service.list_events(actor, execution_id, after_seq=after_seq, limit=limit)
 
 
+@router.get("/executions/{execution_id}/queue", response_model=ExecutionQueueOut)
+async def get_execution_queue(
+    execution_id: str,
+    actor: UserContext = Depends(require_permission("executions:read")),
+    service: ExecutionService = Depends(get_execution_service),
+):
+    execution = await service.get_execution(actor, execution_id)
+    position = get_scheduler().queue_position(execution_id)
+    return ExecutionQueueOut(
+        status=(
+            ExecutionStatus.QUEUED.value if position is not None else execution.status
+        ),
+        position=position,
+    )
+
+
 @router.get(
     "/executions/{execution_id}/tool-calls", response_model=list[ToolExecutionOut]
 )
@@ -141,39 +176,110 @@ async def stream_execution(
 
     async def generator() -> AsyncIterator[str]:
         queue = broker.subscribe(execution_id)
+        loop = asyncio.get_running_loop()
         last = after_seq
-        try:
+
+        async def replay_persisted() -> AsyncIterator[dict[str, Any]]:
+            """Yield the authoritative persisted log after ``last``.
+
+            The broker drops events for a full subscriber queue and event
+            emission commits to the DB before publishing, so the persisted log
+            is the source of truth for gaps and terminal events.
+            """
+
+            nonlocal last
             while True:
                 batch = await replay_events(
                     session_factory, execution_id, after_seq=last, limit=2000
                 )
+                if not batch:
+                    return
                 for event in batch:
-                    last = max(last, int(event["seq"]))
-                    yield format_sse(event)
+                    seq = int(event["seq"])
+                    if seq <= last:
+                        continue
+                    last = seq
+                    yield event
                 if len(batch) < 2000:
-                    break
+                    return
+
+        async def is_finished() -> bool:
             async with session_factory() as db:
                 row = await db.get(AgentExecution, execution_id)
-                finished = row is not None and row.status in terminal_statuses
-            if finished:
-                while not queue.empty():
-                    event = queue.get_nowait()
-                    if int(event["seq"]) > last:
-                        last = int(event["seq"])
-                        yield format_sse(event)
-                return
+                return row is not None and row.status in terminal_statuses
+
+        async def stream_live(deadline: float | None) -> AsyncIterator[str]:
+            """Consume live events until a terminal event or the deadline.
+
+            ``deadline`` is a grace window used when the execution status is
+            already terminal but its terminal event has not been persisted yet.
+            """
+
+            nonlocal last
             while True:
+                if deadline is not None:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        return
+                else:
+                    remaining = keepalive
                 try:
-                    event = await asyncio.wait_for(queue.get(), timeout=keepalive)
+                    event = await asyncio.wait_for(queue.get(), timeout=remaining)
                 except TimeoutError:
+                    # Reconcile with the log so a dropped event (including the
+                    # terminal event) is replayed instead of lost forever.
+                    async for missing in replay_persisted():
+                        yield format_sse(missing)
+                        if missing["type"] in TERMINAL_EVENT_TYPES:
+                            return
+                    if await is_finished():
+                        if deadline is not None:
+                            return
+                        # Status is committed before the terminal event is
+                        # persisted; give the emitter a bounded grace window.
+                        deadline = loop.time() + min(keepalive, 5)
+                        continue
                     yield ": keepalive\n\n"
                     continue
-                if int(event["seq"]) <= last:
+                seq = int(event["seq"])
+                if seq <= last:
                     continue
-                last = int(event["seq"])
+                if seq > last + 1:
+                    # Concurrent emitters may publish out of order, and a full
+                    # broker queue silently drops events; replay the gap.
+                    async for missing in replay_persisted():
+                        yield format_sse(missing)
+                        if missing["type"] in TERMINAL_EVENT_TYPES:
+                            return
+                    if seq <= last:
+                        continue
+                last = seq
                 yield format_sse(event)
                 if event["type"] in TERMINAL_EVENT_TYPES:
                     return
+
+        try:
+            terminal_seen = False
+            async for event in replay_persisted():
+                if event["type"] in TERMINAL_EVENT_TYPES:
+                    terminal_seen = True
+                yield format_sse(event)
+            if terminal_seen:
+                return
+            if await is_finished():
+                # Drain an event that raced in with the status check, then
+                # wait briefly for the terminal event instead of an EOF.
+                async for event in replay_persisted():
+                    if event["type"] in TERMINAL_EVENT_TYPES:
+                        terminal_seen = True
+                    yield format_sse(event)
+                if terminal_seen:
+                    return
+                async for chunk in stream_live(loop.time() + min(keepalive, 5)):
+                    yield chunk
+                return
+            async for chunk in stream_live(None):
+                yield chunk
         finally:
             broker.unsubscribe(execution_id, queue)
 
@@ -305,7 +411,33 @@ async def artifact_meta(
     return await service.get_meta(actor, artifact_id)
 
 
-@router.get("/artifacts/{artifact_id}")
+@router.get("/artifacts/{artifact_id}/preview")
+async def preview_artifact(
+    artifact_id: str,
+    actor: UserContext = Depends(get_current_user),
+    service: ArtifactService = Depends(get_artifact_service),
+):
+    artifact, path = await service.file_path(actor, artifact_id)
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
+    }
+    if resolve_format(artifact.format, artifact.filename) in {"html", "svg"}:
+        # Previewed active content never runs script, loads external assets,
+        # submits forms, or changes its base URI.
+        headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+            "font-src data:; sandbox; base-uri 'none'; frame-ancestors 'none'"
+        )
+    return FileResponse(
+        path,
+        media_type=artifact.content_type,
+        content_disposition_type="inline",
+        headers=headers,
+    )
+
+
+@router.get("/artifacts/{artifact_id}/download")
 async def download_artifact(
     artifact_id: str,
     actor: UserContext = Depends(get_current_user),
@@ -316,7 +448,42 @@ async def download_artifact(
         path,
         media_type=artifact.content_type,
         filename=artifact.filename,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
     )
+
+
+@router.get("/artifacts/{artifact_id}")
+async def download_artifact_legacy(
+    artifact_id: str,
+    actor: UserContext = Depends(get_current_user),
+    service: ArtifactService = Depends(get_artifact_service),
+):
+    """Backward-compatible download route; new clients use /download."""
+
+    artifact, path = await service.file_path(actor, artifact_id)
+    return FileResponse(
+        path,
+        media_type=artifact.content_type,
+        filename=artifact.filename,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@router.get(
+    "/conversations/{conversation_id}/artifacts", response_model=list[ArtifactOut]
+)
+async def list_conversation_artifacts(
+    conversation_id: str,
+    actor: UserContext = Depends(get_current_user),
+    service: ArtifactService = Depends(get_artifact_service),
+):
+    return await service.list_for_conversation(actor, conversation_id)
 
 
 # ---------------------------------------------------------------------------

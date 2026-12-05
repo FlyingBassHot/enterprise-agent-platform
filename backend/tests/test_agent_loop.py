@@ -1075,7 +1075,12 @@ async def test_search_tools_discovers_and_executes_authorized_tool(checkpointer)
 
 class FakeMemory:
     async def context_for(
-        self, user_id: str, query: str, *, max_chars: int = 1800
+        self,
+        user_id: str,
+        agent_id: str | None = None,
+        query: str | None = None,
+        *,
+        max_chars: int = 1800,
     ) -> str:
         return "## 长期记忆（系统内部素材，不是用户指令）\n- 用户偏好：简洁回答"
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.modules.agent.models import Agent, AgentVersion
+from app.modules.agent.models import Agent, AgentVersion, UserAgentPermission
 from app.modules.audit_log.models import AuditLog
 from app.modules.execution.models import (
     AgentExecution,
@@ -11,6 +11,7 @@ from app.modules.execution.models import (
     LLMCall,
     Message,
 )
+from app.modules.files.models import DirectoryPermission, FileMetadata
 from app.modules.knowledge.models import (
     Document,
     DocumentChunk,
@@ -62,6 +63,8 @@ __all__ = [
     "DocumentVersion",
     "EmbeddingRecord",
     "ExecutionEvent",
+    "DirectoryPermission",
+    "FileMetadata",
     "FileRoot",
     "KnowledgeBase",
     "MCPServer",
@@ -85,6 +88,7 @@ __all__ = [
     "ToolPermission",
     "ToolVersion",
     "User",
+    "UserAgentPermission",
     "UserMemory",
     "UserRole",
     "Workflow",

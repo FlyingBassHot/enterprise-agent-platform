@@ -71,6 +71,11 @@ def _bootstrap_lock() -> asyncio.Lock:
 
 ROLE_PERMISSIONS: dict[str, set[str] | None] = {
     "admin": None,  # all
+    "user": {
+        "executions:read",
+        "executions:write",
+        "approvals:read",
+    },
     "developer": {
         "agents:read",
         "agents:write",
@@ -149,6 +154,7 @@ class PermissionService:
                     name=role_name,
                     description={
                         "admin": "平台管理员",
+                        "user": "普通用户",
                         "developer": "Agent 开发者",
                         "viewer": "只读用户",
                         "operator": "业务操作员（运行 Agent）",
@@ -196,6 +202,7 @@ class PermissionService:
                 display_name=display_name or username,
                 email=email,
                 is_superuser=True,
+                role="admin",
             )
             self.db.add(user)
             await self.db.flush()
@@ -233,6 +240,8 @@ class PermissionService:
             is_superuser=user.is_superuser,
             roles=role_names,
             permissions=permissions,
+            role="admin" if user.is_superuser else (user.role or "user"),
+            storage_quota_bytes=user.storage_quota_bytes,
             department_id=user.department_id,
             tenant_id=user.tenant_id,
         )
@@ -249,11 +258,21 @@ class PermissionService:
             display_name=user.display_name,
             is_active=user.is_active,
             is_superuser=user.is_superuser,
+            role="admin" if user.is_superuser else (user.role or "user"),
+            status="active" if user.is_active else "disabled",
+            avatar=user.avatar or "",
+            storage_quota_bytes=user.storage_quota_bytes,
             department_id=user.department_id,
             roles=role_names,
             permissions=sorted(await self.repo.user_permission_codes(user.id)),
             created_at=user.created_at,
         )
+
+    async def get_user(self, user_id: str) -> UserOut:
+        user = await self.repo.get_user(user_id)
+        if user is None:
+            raise NotFoundError("User not found")
+        return await self._user_out(user)
 
     async def list_users(self) -> list[UserOut]:
         return [await self._user_out(user) for user in await self.repo.list_users()]
@@ -261,11 +280,15 @@ class PermissionService:
     async def create_user(
         self, payload: UserCreate, actor: UserContext | None = None
     ) -> UserOut:
-        if payload.is_superuser and (actor is None or not actor.is_superuser):
-            raise PermissionDeniedError("Only a superuser can create a superuser")
+        actor_is_superuser = actor is not None and actor.is_superuser
+        role_names = list(payload.role_names)
+        if (payload.is_superuser or "admin" in role_names) and not actor_is_superuser:
+            raise PermissionDeniedError("Only a superuser can create an administrator")
+        if payload.storage_quota_bytes is not None and not actor_is_superuser:
+            raise PermissionDeniedError("Only a superuser can set a storage quota")
         if await self.repo.get_user_by_username(payload.username):
             raise ConflictError("Username already exists")
-        role_ids = await self._resolve_role_ids(payload.role_names)
+        role_ids = await self._resolve_role_ids(role_names)
         user = User(
             username=payload.username,
             password_hash=hash_password(payload.password),
@@ -273,6 +296,9 @@ class PermissionService:
             email=payload.email,
             department_id=payload.department_id,
             is_superuser=payload.is_superuser,
+            role="admin" if payload.is_superuser or "admin" in role_names else "user",
+            avatar=payload.avatar,
+            storage_quota_bytes=payload.storage_quota_bytes,
         )
         self.db.add(user)
         await self.db.flush()
@@ -286,23 +312,47 @@ class PermissionService:
         user = await self.repo.get_user(user_id)
         if user is None:
             raise NotFoundError("User not found")
-        if user.is_superuser and (actor is None or not actor.is_superuser):
+        actor_is_superuser = actor is not None and actor.is_superuser
+        is_self = actor is not None and actor.user_id == user_id
+        if user.is_superuser and not actor_is_superuser:
             raise PermissionDeniedError("Only a superuser can modify a superuser")
-        if user_id == (actor.user_id if actor else None) and payload.is_active is False:
+        if payload.is_superuser is not None and not actor_is_superuser:
+            raise PermissionDeniedError("Only a superuser can change superuser status")
+        if payload.role_names is not None and not actor_is_superuser:
+            raise PermissionDeniedError("Only a superuser can change roles")
+        if payload.storage_quota_bytes is not None and not actor_is_superuser:
+            raise PermissionDeniedError("Only a superuser can change a storage quota")
+        if payload.is_active is not None and not actor_is_superuser:
+            raise PermissionDeniedError("Only a superuser can change account status")
+        if is_self and payload.is_active is False:
             raise PermissionDeniedError("You cannot deactivate your own account")
+        role_names: list[str] | None = None
         if payload.display_name is not None:
             user.display_name = payload.display_name
         if payload.email is not None:
             user.email = payload.email
+        if payload.avatar is not None:
+            user.avatar = payload.avatar
+        if payload.storage_quota_bytes is not None:
+            user.storage_quota_bytes = payload.storage_quota_bytes
         if payload.is_active is not None:
             user.is_active = payload.is_active
+        if payload.is_superuser is not None:
+            user.is_superuser = payload.is_superuser
         if payload.department_id is not None:
             user.department_id = payload.department_id
         if payload.password:
             user.password_hash = hash_password(payload.password)
         if payload.role_names is not None:
-            role_ids = await self._resolve_role_ids(payload.role_names)
+            role_names = list(payload.role_names)
+            role_ids = await self._resolve_role_ids(role_names)
             await self.repo.set_user_roles(user.id, role_ids)
+        if role_names is not None or payload.is_superuser is not None:
+            if role_names is None:
+                role_names = await self.repo.user_role_names(user.id)
+            user.role = (
+                "admin" if user.is_superuser or "admin" in role_names else "user"
+            )
         await self.db.commit()
         return await self._user_out(user)
 

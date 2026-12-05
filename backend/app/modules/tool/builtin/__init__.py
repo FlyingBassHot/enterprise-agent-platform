@@ -14,6 +14,7 @@ from app.core.contracts import AgentSnapshot, ToolDescriptor
 from app.core.plan import PLAN_STATUSES, PLAN_TOOL_NAME
 from app.modules.tool.builtin.artifacts import parse_artifact_tool, read_artifact_tool
 from app.modules.tool.builtin.calculator import calculator_tool
+from app.modules.tool.builtin.create_artifact import create_artifact_tool
 from app.modules.tool.builtin.files import (
     delete_file_tool,
     list_files_tool,
@@ -43,6 +44,7 @@ TOOL_NAMES = (
     "platform_web_search",
     "platform_web_fetch",
     "platform_search_tools",
+    "create_artifact",
 )
 
 SEARCH_TOOL_NAME = "platform_search_tools"
@@ -57,6 +59,7 @@ BASELINE_TOOL_NAMES = (
     "platform_web_fetch",
     "platform_calculator",
     SEARCH_TOOL_NAME,
+    "create_artifact",
 )
 
 _CALLABLE = Callable[[dict[str, Any], Any], Awaitable[Any]]
@@ -251,6 +254,101 @@ _SEARCH_TOOLS_OUTPUT: dict[str, Any] = {
     },
     "required": ["query", "count", "tools"],
 }
+
+
+_CREATE_ARTIFACT_OUTPUT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "string"},
+        "artifact_id": {"type": "string"},
+        "conversation_id": {"type": ["string", "null"]},
+        "execution_id": {"type": ["string", "null"]},
+        "filename": {"type": "string"},
+        "format": {"type": "string"},
+        "mime_type": {"type": "string"},
+        "size": {"type": "integer"},
+        "version": {"type": "integer"},
+        "status": {"type": "string"},
+        "checksum": {"type": ["string", "null"]},
+        "preview_url": {"type": "string"},
+        "download_url": {"type": "string"},
+        "note": {"type": "string"},
+    },
+    "required": [
+        "id",
+        "filename",
+        "format",
+        "status",
+        "preview_url",
+        "download_url",
+    ],
+}
+
+_CREATE_ARTIFACT_CONTENT: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Format-specific content. md: {text}. html: {html}. "
+        "docx/pdf: {title, subtitle?, author?, sections:[{heading?, body?, "
+        "bullets?, table?:{headers, rows}, image?:{data(base64), mime?, "
+        "caption?, width_inches?}}], footer?}. "
+        "xlsx: {title?, sheets:[{name, columns?:[{header, width?}], "
+        "rows:[[cell]], freeze_header?}]}. "
+        "xlsx cells are string/number/boolean or {value, type: text|number|"
+        "boolean|formula, bold?, italic?, fill?, number_format?}; formulas are "
+        "validated and must start with =."
+    ),
+    "properties": {
+        "text": {"type": "string"},
+        "html": {"type": "string"},
+        "title": {"type": "string"},
+        "subtitle": {"type": "string"},
+        "author": {"type": "string"},
+        "sections": {"type": "array"},
+        "sheets": {"type": "array"},
+        "footer": {"type": "string"},
+    },
+    "additionalProperties": True,
+}
+
+
+def _create_artifact_descriptor() -> ToolDescriptor:
+    return ToolDescriptor(
+        name="create_artifact",
+        description=(
+            "生成并持久化一个真实文件（md/html/docx/pdf/xlsx），供用户在右侧工作台预览"
+            "和下载。需要独立成果文件时必须调用本工具；普通回复不要生成 .md 文件。"
+            "filename 使用中文或英文文件名并带正确扩展名；content 必须是该格式的结构化"
+            " JSON（不是 Markdown 代码围栏，也不要传 Python/Shell 代码）。工具返回成功后"
+            "才能向用户声明文件已生成。"
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "filename": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 180,
+                    "description": "展示用文件名，例如 项目分析报告.docx；服务端只保留文件名部分",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["md", "html", "docx", "pdf", "xlsx"],
+                    "description": "目标文件格式；扩展名必须与格式一致",
+                },
+                "content": _CREATE_ARTIFACT_CONTENT,
+            },
+            "required": ["filename", "format", "content"],
+            "additionalProperties": False,
+        },
+        output_schema=_CREATE_ARTIFACT_OUTPUT,
+        version="1.0.0",
+        source_type="native",
+        risk_level="low",
+        timeout_seconds=120,
+        permission_scope=[],
+        requires_approval=False,
+        enabled=True,
+    )
 
 
 class _ToolRegistry(Protocol):
@@ -737,6 +835,7 @@ def build_descriptors() -> list[ToolDescriptor]:
             requires_approval=False,
             enabled=True,
         ),
+        _create_artifact_descriptor(),
     ]
 
 
@@ -756,6 +855,7 @@ def tool_handlers() -> dict[str, _CALLABLE]:
         "platform_web_search": web_search_tool,
         "platform_web_fetch": web_fetch_tool,
         SEARCH_TOOL_NAME: search_tools_tool,
+        "create_artifact": create_artifact_tool,
     }
 
 

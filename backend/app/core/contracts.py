@@ -108,6 +108,8 @@ class ModelConfigResolver(BaseModel):
     provider_name: str = "mock"
     model: str = "mock-agent"
     base_url: str | None = None
+    supports_tools: bool = True
+    supports_streaming: bool = True
     temperature: float = 0.2
     max_tokens: int = 2048
     top_p: float = 1.0
@@ -154,6 +156,8 @@ class UserContext(BaseModel):
     is_superuser: bool = False
     roles: list[str] = Field(default_factory=list)
     permissions: set[str] = Field(default_factory=set)
+    role: str = "user"
+    storage_quota_bytes: int | None = None
     department_id: str | None = None
     tenant_id: str = "default"
 
@@ -255,6 +259,7 @@ class ToolContext(BaseModel):
     tool_name: str
     execution_id: str | None = None
     agent_id: str | None = None
+    tool_call_id: str | None = None
     workspace_path: str | None = None
     workspace_writable: bool = False
 

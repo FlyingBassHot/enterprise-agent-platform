@@ -3,9 +3,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.enums import ExecutionStatus
 from app.core.ids import new_id
 from app.modules.execution.models import (
     AgentExecution,
@@ -141,6 +142,19 @@ class ExecutionRepository:
 
     async def list_running_executions(self) -> list[AgentExecution]:
         stmt = select(AgentExecution).where(AgentExecution.status == "running")
+        return list((await self.db.execute(stmt)).scalars().all())
+
+    async def list_interrupted_executions(self) -> list[AgentExecution]:
+        """Runs a restart cannot safely resume: running or queued work."""
+
+        stmt = select(AgentExecution).where(
+            AgentExecution.status.in_(
+                (
+                    ExecutionStatus.RUNNING.value,
+                    ExecutionStatus.QUEUED.value,
+                )
+            )
+        )
         return list((await self.db.execute(stmt)).scalars().all())
 
     # ------------------------------------------------------------------- events
@@ -292,6 +306,32 @@ class ExecutionRepository:
             return []
         stmt = select(Artifact).where(Artifact.id.in_(list(ids)))
         return list((await self.db.execute(stmt)).scalars().all())
+
+    async def find_generated_artifact(
+        self, execution_id: str, tool_call_id: str
+    ) -> Artifact | None:
+        stmt = (
+            select(Artifact)
+            .where(
+                Artifact.execution_id == execution_id,
+                Artifact.tool_call_id == tool_call_id,
+            )
+            .order_by(
+                case((Artifact.status == "ready", 0), else_=1),
+                Artifact.created_at.desc(),
+            )
+        )
+        return (await self.db.execute(stmt)).scalars().first()
+
+    async def attach_artifacts_to_message(
+        self, execution_id: str, message_id: str
+    ) -> None:
+        stmt = select(Artifact).where(
+            Artifact.execution_id == execution_id,
+            Artifact.message_id.is_(None),
+        )
+        for artifact in (await self.db.execute(stmt)).scalars().all():
+            artifact.message_id = message_id
 
     # -------------------------------------------------------------------- tasks
 

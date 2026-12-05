@@ -12,6 +12,8 @@ async def test_bootstrap_login_and_me(client: AsyncClient) -> None:
     body = response.json()
     assert body["username"] == "admin"
     assert body["is_superuser"] is True
+    assert body["role"] == "admin"
+    assert body["status"] == "active"
     assert "admin" in body["roles"]
     assert "agents:read" in body["permissions"]
 
@@ -30,6 +32,9 @@ async def test_user_management_and_rbac(client: AsyncClient, admin: dict[str, st
     assert response.status_code == 201, response.text
     created = response.json()
     assert created["roles"] == ["viewer"]
+    assert created["role"] == "user"
+    assert created["status"] == "active"
+    assert "password_hash" not in created
 
     login = await client.post(
         "/api/v1/auth/login",

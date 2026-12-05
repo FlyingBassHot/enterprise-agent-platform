@@ -1,17 +1,20 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Body, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import require_permission
 from app.core.contracts import UserContext
 from app.infrastructure.database.session import get_db
 from app.modules.agent.schemas import (
+    AgentAccessOut,
     AgentCreate,
     AgentOut,
+    AgentPublishOptions,
     AgentUpdate,
     AgentValidationResult,
     AgentVersionOut,
+    AvailableAgentOut,
 )
 from app.modules.agent.service import AgentService
 
@@ -24,6 +27,15 @@ async def list_agents(
     db: AsyncSession = Depends(get_db),
 ):
     return await AgentService(db).list_agents(user)
+
+
+# Declared before "/agents/{agent_id}" so the literal path wins.
+@router.get("/agents/available", response_model=list[AvailableAgentOut])
+async def list_available_agents(
+    user: UserContext = Depends(require_permission("executions:read")),
+    db: AsyncSession = Depends(get_db),
+):
+    return await AgentService(db).list_available(user)
 
 
 @router.post("/agents", response_model=AgentOut, status_code=201)
@@ -75,10 +87,20 @@ async def validate_agent(
 @router.post("/agents/{agent_id}/publish", response_model=AgentOut)
 async def publish_agent(
     agent_id: str,
+    payload: AgentPublishOptions | None = Body(default=None),
     user: UserContext = Depends(require_permission("agents:publish")),
     db: AsyncSession = Depends(get_db),
 ):
-    return await AgentService(db).publish(agent_id, user)
+    return await AgentService(db).publish_options(agent_id, user, payload)
+
+
+@router.post("/agents/{agent_id}/unpublish", response_model=AgentOut)
+async def unpublish_agent(
+    agent_id: str,
+    user: UserContext = Depends(require_permission("agents:publish")),
+    db: AsyncSession = Depends(get_db),
+):
+    return await AgentService(db).unpublish(agent_id, user)
 
 
 @router.post("/agents/{agent_id}/disable", response_model=AgentOut)
@@ -97,3 +119,32 @@ async def list_agent_versions(
     db: AsyncSession = Depends(get_db),
 ):
     return await AgentService(db).list_versions(agent_id, user)
+
+
+@router.get("/agents/{agent_id}/access", response_model=list[AgentAccessOut])
+async def list_agent_access(
+    agent_id: str,
+    user: UserContext = Depends(require_permission("agents:publish")),
+    db: AsyncSession = Depends(get_db),
+):
+    return await AgentService(db).list_access(agent_id, user)
+
+
+@router.put("/agents/{agent_id}/access/{user_id}", response_model=AgentAccessOut)
+async def grant_agent_access(
+    agent_id: str,
+    user_id: str,
+    user: UserContext = Depends(require_permission("agents:publish")),
+    db: AsyncSession = Depends(get_db),
+):
+    return await AgentService(db).grant_access(agent_id, user_id, user)
+
+
+@router.delete("/agents/{agent_id}/access/{user_id}", status_code=204)
+async def revoke_agent_access(
+    agent_id: str,
+    user_id: str,
+    user: UserContext = Depends(require_permission("agents:publish")),
+    db: AsyncSession = Depends(get_db),
+):
+    await AgentService(db).revoke_access(agent_id, user_id, user)
