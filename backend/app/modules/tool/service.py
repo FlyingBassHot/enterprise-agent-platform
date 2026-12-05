@@ -36,7 +36,11 @@ from app.core.policy import (
     decide_tool_call,
 )
 from app.modules.tool.adapters.http import execute_http_tool
-from app.modules.tool.builtin import BASELINE_TOOL_NAMES, SEARCH_TOOL_NAME
+from app.modules.tool.builtin import (
+    BASELINE_TOOL_NAMES,
+    CAPABILITIES_TOOL_NAME,
+    SEARCH_TOOL_NAME,
+)
 from app.modules.tool.exceptions import (
     ToolDefinitionError,
     ToolExecutionError,
@@ -569,45 +573,12 @@ class ToolService(ToolGateway):
     ) -> tuple[str | None, bool]:
         if not execution_id:
             return None, False
-        from app.modules.execution.models import AgentExecution, Conversation
-        from app.modules.permission.service import PermissionService
         from app.modules.workspace.service import WorkspaceService
 
-        execution = await self.db.get(AgentExecution, execution_id)
-        if execution is None or not execution.conversation_id:
-            return None, False
-        conversation = await self.db.get(Conversation, execution.conversation_id)
-        if conversation is None or not conversation.root_id:
-            return None, False
-        service = WorkspaceService(self.db)
-        root = await service.repo.get_root(conversation.root_id)
-        if root is None:
-            return None, False
-        effective_agent_id = agent_id or execution.agent_id
-        grant = await service.repo.get_agent_root(effective_agent_id, root.id)
-        if grant is None:
-            return None, False
-        permissions = PermissionService(self.db)
-        readable = await permissions.can_access_resource(
-            user,
-            resource_type="file_root",
-            resource_id=root.id,
-            action="read",
-            owner_id=root.owner_id,
+        facts = await WorkspaceService(self.db).resolve_execution_workspace(
+            user, execution_id, agent_id=agent_id
         )
-        if not readable:
-            return None, False
-        writable = grant.permission == "write" and await permissions.can_access_resource(
-            user,
-            resource_type="file_root",
-            resource_id=root.id,
-            action="write",
-            owner_id=root.owner_id,
-        )
-        try:
-            return str(service.root_path(root)), writable
-        except AppError:
-            return None, False
+        return facts.path, facts.writable
 
     async def _search_tools(
         self,
@@ -673,6 +644,23 @@ class ToolService(ToolGateway):
     ) -> Any:
         if tool.name == SEARCH_TOOL_NAME:
             return await self._search_tools(arguments, user)
+        if tool.name == CAPABILITIES_TOOL_NAME:
+            from app.modules.capability.service import CapabilityService
+
+            workspace_path, workspace_writable = await self._workspace_context(
+                execution_id, agent_id, user
+            )
+            return await CapabilityService(self.db).query(
+                user=user,
+                execution_id=execution_id,
+                agent_id=agent_id,
+                workspace_path=workspace_path,
+                workspace_writable=workspace_writable,
+                category=arguments.get("category"),
+                query=arguments.get("query"),
+                include_unavailable=bool(arguments.get("include_unavailable", True)),
+                limit=int(arguments.get("limit", 20)),
+            )
         if tool.source_type == ToolSourceType.NATIVE.value:
             entry = native_registry.get(tool.name)
             if entry is None:

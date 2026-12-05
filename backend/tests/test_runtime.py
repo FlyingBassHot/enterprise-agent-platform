@@ -811,3 +811,76 @@ async def test_output_limit_emits_actionable_truncation_event(checkpointer) -> N
         item for item in sink.events if item["type"] == "message_completed"
     )
     assert completed["payload"]["provider_finish_reason"] == "length"
+
+
+class _EmptyFirstModel(FakeModel):
+    """First model call is intentionally blank; the retry must recover."""
+
+    def _compose(self, messages: Sequence[ChatMessage]) -> ChatMessage:
+        if len(self.calls) == 1:
+            return ChatMessage(role="assistant", content="")
+        return super()._compose(messages)
+
+
+class _AlwaysEmptyModel(FakeModel):
+    def _compose(self, messages: Sequence[ChatMessage]) -> ChatMessage:
+        return ChatMessage(role="assistant", content="")
+
+
+async def test_empty_model_response_retries_once_then_completes(checkpointer) -> None:
+    sink = FakeSink()
+    model = _EmptyFirstModel([{"content": "recovered answer"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-empty-retry",
+        snapshot=make_snapshot(system_prompt="short system prompt"),
+        user=USER,
+        user_text="please answer",
+        variables={},
+    )
+
+    assert result.status == "completed"
+    assert result.output_text == "recovered answer"
+    empty_events = [item for item in sink.events if item["type"] == "model_empty_response"]
+    assert len(empty_events) == 1
+    assert empty_events[0]["payload"]["retry"] is True
+    assert len(model.calls) == 2
+    retry_messages = model.calls[1]["messages"]
+    assert any(
+        message.role == "system" and "没有产生最终回答" in message.content
+        for message in retry_messages
+    )
+
+
+async def test_empty_model_response_ends_incomplete_without_verification_loop(
+    checkpointer,
+) -> None:
+    sink = FakeSink()
+    model = _AlwaysEmptyModel([{"content": ""}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-empty-final",
+        snapshot=make_snapshot(system_prompt="short system prompt"),
+        user=USER,
+        user_text="please answer",
+        variables={},
+    )
+
+    assert result.status == "incomplete"
+    assert result.output_text is None
+    assert result.output_payload["stop_reason"] == "empty_response"
+    assert result.error and "未返回有效回答" in result.error
+    assert sink.types().count("model_empty_response") == 2
+    assert "verification_started" not in sink.types()

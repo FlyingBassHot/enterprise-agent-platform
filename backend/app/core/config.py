@@ -67,6 +67,12 @@ class Settings(BaseSettings):
     # routable on the public internet; allow them when the host uses such a proxy.
     web_fetch_allow_benchmark_ips: bool = True
 
+    # Headless Chromium automation for platform_browser. High risk: the policy
+    # layer requires approval. Requires Chromium and a matching chromedriver.
+    browser_enabled: bool = True
+    browser_timeout_seconds: int = 30
+    browser_max_text_chars: int = 12000
+
     # Scanned-PDF OCR. Requires pdftoppm/tesseract and the configured language
     # data (install chi_sim for Chinese).
     ocr_enabled: bool = True
@@ -141,6 +147,15 @@ class Settings(BaseSettings):
     context_keep_recent_messages: int = 6
     # Per-resource cap for workspace reads (bytes); protects the runner.
     environment_max_resource_bytes: int = 10 * 1024 * 1024
+    # Docker-backed code sandbox for platform_run_code. Code never runs on the host.
+    sandbox_enabled: bool = True
+    sandbox_image: str = "python:3.12-slim"
+    sandbox_node_image: str = ""
+    sandbox_timeout_seconds: int = 10
+    sandbox_max_output_chars: int = 20_000
+    sandbox_memory_mb: int = 512
+    sandbox_cpus: float = 1.0
+
     tool_default_timeout_seconds: int = 60
     tool_secret_env_prefix: str = "TOOL_SECRET_"
     worker_inline: bool = True

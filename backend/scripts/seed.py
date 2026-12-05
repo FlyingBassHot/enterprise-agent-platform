@@ -38,6 +38,7 @@ from app.modules.prompt.service import PromptService  # noqa: E402
 from app.modules.skill.service import SkillService  # noqa: E402
 from app.modules.tool.builtin import register as register_builtin_tools  # noqa: E402
 from app.modules.tool.service import ToolService  # noqa: E402
+from app.modules.workflow.seed import seed_deep_research_template  # noqa: E402
 from app.modules.workflow.service import WorkflowService  # noqa: E402
 
 
@@ -128,6 +129,9 @@ async def main() -> None:
         register_audit()
         tools = ToolService(db)
         synced = await tools.sync_native()
+        deep_research_workflow = await seed_deep_research_template(
+            WorkflowService(db)
+        )
 
         general_agent = await seed_general_assistant(
             AgentService(db),
@@ -153,6 +157,7 @@ async def main() -> None:
         "admin_password_file": str(password_file) if password_file else None,
         "model_config_id": model_config_id,
         "native_tools_synced": synced,
+        "deep_research_workflow": deep_research_workflow,
         "general_agent": general_agent,
         **result,
         "next": "uv run uvicorn app.main:app --reload --port 8000",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import case, func, select
@@ -35,6 +36,8 @@ class ExecutionRepository:
         root_id: str | None = None,
         title: str = "",
         conversation_id: str | None = None,
+        parent_conversation_id: str | None = None,
+        branch_from_message_id: str | None = None,
     ) -> Conversation:
         row = Conversation(
             id=conversation_id or new_id(),
@@ -42,6 +45,8 @@ class ExecutionRepository:
             user_id=user_id,
             root_id=root_id,
             title=title,
+            parent_conversation_id=parent_conversation_id,
+            branch_from_message_id=branch_from_message_id,
         )
         self.db.add(row)
         await self.db.flush()
@@ -76,6 +81,7 @@ class ExecutionRepository:
         content: str,
         tool_calls: list[Any] | None = None,
         execution_id: str | None = None,
+        created_at: datetime | None = None,
     ) -> Message:
         row = Message(
             conversation_id=conversation_id,
@@ -84,9 +90,21 @@ class ExecutionRepository:
             tool_calls=tool_calls,
             execution_id=execution_id,
         )
+        if created_at is not None:
+            row.created_at = created_at
         self.db.add(row)
         await self.db.flush()
         return row
+
+    async def list_messages_chronological(self, conversation_id: str) -> list[Message]:
+        """Every message in display order; used when copying a branch prefix."""
+
+        stmt = (
+            select(Message)
+            .where(Message.conversation_id == conversation_id)
+            .order_by(Message.created_at.asc(), Message.id.asc())
+        )
+        return list((await self.db.execute(stmt)).scalars().all())
 
     async def list_messages(
         self,

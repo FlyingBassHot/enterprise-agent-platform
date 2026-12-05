@@ -85,6 +85,7 @@ class WorkflowRuntime:
             "last_condition": None,
             "citations": [],
             "node_outputs": {},
+            "node_payloads": {},
             "last_step_output": None,
         }
         try:
@@ -187,9 +188,15 @@ class WorkflowRuntime:
             "workflow_id": snapshot.workflow_id,
             "workflow_version": snapshot.version,
             "node_outputs": state.get("node_outputs") or {},
+            "node_payloads": state.get("node_payloads") or {},
             "citations": state.get("citations") or [],
             "steps": state.get("steps") or [],
         }
+        node_payloads = state.get("node_payloads") or {}
+        if isinstance(node_payloads, dict):
+            for item in node_payloads.values():
+                if isinstance(item, dict) and "citation_check" in item:
+                    payload["citation_check"] = item["citation_check"]
         if interrupts:
             approval_ids: list[str] = []
             interrupt_map: dict[str, str] = {}

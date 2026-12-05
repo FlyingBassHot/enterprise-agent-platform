@@ -341,9 +341,9 @@ onMounted(loadPrompts)
 
         <el-skeleton v-if="versionsLoading" :rows="6" animated />
 
-        <template v-else-if="versions.length">
-          <div class="section-label">版本</div>
-          <div class="version-list">
+        <template v-else>
+          <div v-if="versions.length" class="section-label">版本</div>
+          <div v-if="versions.length" class="version-list">
             <button
               v-for="version in versions"
               :key="version.id"
@@ -471,13 +471,12 @@ onMounted(loadPrompts)
               </div>
             </div>
           </template>
+          <el-empty
+            v-else-if="!versionsError && !versions.length"
+            description="暂无版本，点击「新建版本」创建"
+            :image-size="80"
+          />
         </template>
-
-        <el-empty
-          v-else-if="!versionsError"
-          description="暂无版本，点击「新建版本」创建"
-          :image-size="80"
-        />
       </div>
     </el-drawer>
   </div>

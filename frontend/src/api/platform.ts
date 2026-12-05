@@ -5,6 +5,7 @@ import type {
   AgentConfig,
   AgentInfo,
   AgentPublishOptions,
+  AgentSystemPreview,
   AgentValidation,
   AgentVersion,
   ModelConfig,
@@ -22,6 +23,7 @@ import type {
   ExecutionDetail,
   ExecutionEventInfo,
   ConversationInfo,
+  ConversationBranchInfo,
   MessageInfo,
   ApprovalInfo,
   ArtifactInfo,
@@ -55,6 +57,11 @@ import type {
   FileRootPermission,
   DirectoryListing,
   TaskInfo,
+  SandboxRunResult,
+  MemoryInfo,
+  CapabilityCategory,
+  CapabilityKernel,
+  CapabilityResponse,
 } from '@/types/api'
 
 export const agentsApi = {
@@ -80,6 +87,8 @@ export const agentsApi = {
     client.delete(`/agents/${id}/access/${userId}`),
   versions: (id: string) =>
     client.get<AgentVersion[]>(`/agents/${id}/versions`).then((r) => r.data),
+  systemPreview: (id: string) =>
+    client.get<AgentSystemPreview>(`/agents/${id}/system-preview`).then((r) => r.data),
 }
 
 export const promptsApi = {
@@ -243,6 +252,17 @@ export const workspaceApi = {
     client
       .get<MessageInfo[]>(
         `/workspaces/agents/${agentId}/conversations/${conversationId}/messages`,
+      )
+      .then((r) => r.data),
+  branchConversation: (
+    agentId: string,
+    conversationId: string,
+    payload: { message_id?: string; title?: string } = {},
+  ) =>
+    client
+      .post<ConversationBranchInfo>(
+        `/workspaces/agents/${agentId}/conversations/${conversationId}/branches`,
+        payload,
       )
       .then((r) => r.data),
   fileRoots: (agentId: string) =>
@@ -474,4 +494,29 @@ export const accessPoliciesApi = {
   update: (id: string, payload: Record<string, unknown>) =>
     client.patch<AccessPolicyInfo>(`/access-policies/${id}`, payload).then((r) => r.data),
   remove: (id: string) => client.delete(`/access-policies/${id}`),
+}
+
+export const sandboxApi = {
+  run: (payload: {
+    code: string
+    language: 'python' | 'javascript'
+    timeout_seconds?: number
+  }) => client.post<SandboxRunResult>('/sandbox/run', payload).then((r) => r.data),
+}
+
+export const capabilitiesApi = {
+  query: (params?: {
+    category?: CapabilityCategory | ''
+    query?: string
+    agent_id?: string
+    include_unavailable?: boolean
+    limit?: number
+  }) => client.get<CapabilityResponse>('/capabilities', { params }).then((r) => r.data),
+  kernel: () => client.get<CapabilityKernel>('/capabilities/kernel').then((r) => r.data),
+}
+
+export const memoriesApi = {
+  list: () => client.get<MemoryInfo[]>('/memories').then((r) => r.data),
+  remove: (id: string) => client.delete(`/memories/${id}`),
+  clear: () => client.delete('/memories'),
 }

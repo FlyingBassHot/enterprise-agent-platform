@@ -19,7 +19,8 @@ from app.core.contracts import (
     UserContext,
 )
 from app.core.plan import PLAN_TOOL_NAME, normalize_plan
-from app.modules.runtime.context import render_platform_context
+from app.modules.runtime.context import build_system_prompt, render_platform_context
+from app.modules.runtime.platform_prompt import PLATFORM_KERNEL_PROMPT
 from app.modules.runtime.service import RuntimeService
 from app.modules.tool.builtin import SEARCH_TOOL_NAME
 from tests.test_runtime import (
@@ -285,6 +286,51 @@ async def test_resume_extends_the_iteration_budget(checkpointer) -> None:  # noq
     assert second.status == "completed"
     assert second.output_text == "finished after resume"
     assert second.output_payload.get("partial") is not True
+
+
+async def test_workspace_facts_flow_into_platform_context_on_resume(
+    checkpointer,  # noqa: F811 - pytest fixture
+) -> None:
+    sink = FakeSink()
+    model = FakeModel(
+        [
+            {
+                "content": "partial",
+                "tool_calls": [{"name": "echo", "arguments": {"value": 1}}],
+            },
+            {"content": "finished after resume"},
+        ]
+    )
+    tools = FakeTools([make_tool("echo", "low")])
+    snapshot = make_snapshot(tool_names=["echo"], max_iterations=1)
+    runtime = _runtime(model, tools, sink, checkpointer)
+
+    first = await runtime.run(
+        execution_id="exec-workspace-facts",
+        snapshot=snapshot,
+        user=USER,
+        user_text="go",
+        workspace_path="/tmp/agent-workspace",
+        workspace_writable=True,
+    )
+    assert first.status == "incomplete"
+    first_l0 = model.calls[0]["messages"][-1].content
+    assert "工作区=/tmp/agent-workspace" in first_l0
+    assert "可写=是" in first_l0
+
+    second = await runtime.resume(
+        execution_id="exec-workspace-facts",
+        user=USER,
+        snapshot=snapshot,
+        extra_iterations=2,
+        workspace_path=None,
+        workspace_writable=False,
+    )
+    assert second.status == "completed"
+    second_l0 = model.calls[1]["messages"][-1].content
+    assert "工作区=未采集" in second_l0
+    assert "可写=否" in second_l0
+    assert "/tmp/agent-workspace" not in second_l0
 
 
 async def test_plan_survives_tool_rounds_and_is_reinjected(checkpointer) -> None:  # noqa: F811
@@ -867,6 +913,27 @@ async def test_cross_turn_reused_call_id_is_renamed(checkpointer) -> None:  # no
     replies = [message.tool_call_id for message in transcript if message.role == "tool"]
     assert len(ids) == 2 and len(set(ids)) == 2
     assert sorted(ids) == sorted(replies)
+
+
+def test_build_system_prompt_prepends_platform_kernel() -> None:
+    prompt = build_system_prompt(
+        make_snapshot(system_prompt="DOMAIN ROLE: finance analyst")
+    )
+
+    assert prompt.startswith(PLATFORM_KERNEL_PROMPT.strip())
+    assert "DOMAIN ROLE: finance analyst" in prompt
+    assert prompt.index(PLATFORM_KERNEL_PROMPT.strip()) < prompt.index(
+        "DOMAIN ROLE: finance analyst"
+    )
+    assert "platform_capabilities" in prompt
+    assert "不可被 Agent Prompt 覆盖" in prompt
+
+
+def test_initial_prompt_does_not_claim_an_unbound_workspace() -> None:
+    prompt = build_system_prompt(make_snapshot())
+
+    assert "工作区=" not in prompt
+    assert "File workspace" not in prompt
 
 
 def test_render_platform_context_formats_fixed_time() -> None:

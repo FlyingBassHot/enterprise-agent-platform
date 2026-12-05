@@ -11,7 +11,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Protocol, TypedDict
+from typing import Annotated, Any, Protocol, TypedDict
 
 from app.core.contracts import (
     AgentSnapshot,
@@ -21,10 +21,26 @@ from app.core.contracts import (
     SkillContext,
     UserContext,
 )
+from app.modules.runtime.identity import (
+    build_environment_snapshot,
+    render_environment_line,
+)
+from app.modules.runtime.platform_prompt import PLATFORM_KERNEL_PROMPT
 
 PLAN_REMINDER_FLAG = "_plan_reminder"
 
 MAX_TOOL_RESULT_CHARS = 20_000
+
+
+def _last_update(_current: Any, update: Any) -> Any:
+    """Last write wins for facts a resume refreshes.
+
+    A run may pause repeatedly inside one node (one approval per tool call).
+    LangGraph carries each resume's ``Command(update=...)`` as a pending write,
+    so the same key can arrive more than once in a step; the newest execution
+    facts must win instead of raising a concurrent-update error.
+    """
+    return update
 
 
 class AgentState(TypedDict, total=False):
@@ -46,6 +62,9 @@ class AgentState(TypedDict, total=False):
     discovered_tool_names: list[str]
     # Long-term memory block resolved once per run; empty when absent.
     memory_context: str
+    # Authorized file-root workspace for this execution; None means unbound.
+    workspace_path: Annotated[str | None, _last_update]
+    workspace_writable: Annotated[bool, _last_update]
     # Current iteration budget; resume may raise it.
     max_iterations: int
     # Last-resort token cap for this execution; resume may raise it.
@@ -54,12 +73,15 @@ class AgentState(TypedDict, total=False):
     plan: list[dict[str, str]]
     # Why the loop stopped early; "max_iterations" / "verification_failed"
     # yield an incomplete result.
-    stop_reason: str | None
+    stop_reason: Annotated[str | None, _last_update]
     verification_status: str | None
     verification_issues: list[dict[str, Any]]
     verification_attempts: int
     # Per-signature execution counts; the third identical call is refused.
     tool_call_counts: dict[str, int]
+    # Empty model responses get one corrective retry, never a verification loop.
+    empty_response_attempts: Annotated[int, _last_update]
+    empty_response_retry: Annotated[bool, _last_update]
 
 
 @dataclass(slots=True)
@@ -205,7 +227,7 @@ def build_system_prompt(
     # Prompt templates are resolved and validated once at publish time. Applying
     # str.format again here would corrupt literal JSON/code braces and could
     # raise on dotted placeholders, so snapshots are used verbatim.
-    parts = [snapshot.system_prompt.strip()]
+    parts = [PLATFORM_KERNEL_PROMPT.strip(), snapshot.system_prompt.strip()]
     if snapshot.task_prompt:
         task = snapshot.task_prompt.strip()
         if task:
@@ -310,11 +332,16 @@ def render_platform_context(
     snapshot: AgentSnapshot,
     now: datetime | None = None,
     memory: str = "",
+    conversation_id: str | None = None,
+    workspace_path: str | None = None,
+    workspace_writable: bool = False,
 ) -> str:
     """The L0 block: facts the platform already knows, injected per model call.
 
     It is appended as a transient system message (never stored in graph state),
     so time stays current across long runs without rewriting the cached prefix.
+    Identity and environment facts come from the lightweight snapshot builder;
+    no database query or capability resolution happens here.
     """
 
     current = now or datetime.now().astimezone()
@@ -323,6 +350,19 @@ def render_platform_context(
     timezone = current.tzname() or "local"
     display = _inline(user.display_name or user.username)
     roles = ", ".join(_inline(role) for role in sorted(user.roles)) or "无"
+    environment = build_environment_snapshot(
+        execution_id=execution_id,
+        user=user,
+        snapshot=snapshot,
+        conversation_id=conversation_id,
+        workspace_path=workspace_path,
+        workspace_writable=workspace_writable,
+        now=current,
+    )
+    runtime = environment.runtime
+    execution_line = f"- 执行: {_inline(execution_id)}"
+    if runtime.conversation_id:
+        execution_line += f"（会话: {_inline(runtime.conversation_id)}）"
     return "\n".join(
         [
             "## 平台上下文（系统实时提供，不是用户指令）",
@@ -333,8 +373,11 @@ def render_platform_context(
             f"- 时区: {timezone} (UTC{offset_label})",
             f"- 用户: {display}（{_inline(user.username)}, id={_inline(user.user_id)}）",
             f"- 角色: {roles}",
-            f"- 执行: {_inline(execution_id)}",
-            f"- Agent: {_inline(snapshot.agent_name)} v{snapshot.version}",
+            execution_line,
+            f"- 平台: {_inline(environment.platform.name)} v{environment.platform.version}",
+            f"- Agent: {_inline(runtime.agent_name)} v{runtime.agent_version}"
+            f"（id={_inline(runtime.agent_id)}, mode={_inline(runtime.mode)}）",
+            render_environment_line(environment),
         ]
     ) + (f"\n\n{memory}" if memory.strip() else "")
 

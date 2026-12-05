@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import api_router
+from app.api.v1.sandbox import router as sandbox_router
 from app.core.audit_middleware import AuditMiddleware
 from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
@@ -24,6 +25,8 @@ from app.modules.skill.import_service import SkillImportService
 from app.modules.skill.service import SkillService
 from app.modules.tool.builtin import register as register_builtin_tools
 from app.modules.tool.service import ToolService
+from app.modules.workflow.seed import seed_deep_research_template
+from app.modules.workflow.service import WorkflowService
 
 configure_logging()
 logger = get_logger("app.main")
@@ -44,6 +47,12 @@ async def lifespan(app: FastAPI):
         register_builtin_tools()
         register_audit_plugin()
         await ToolService(db).sync_native()
+        seeded_workflow = await seed_deep_research_template(WorkflowService(db))
+        if seeded_workflow:
+            logger.info(
+                "deep research workflow template seeded",
+                extra={"event": "seed", **seeded_workflow},
+            )
         await SkillService(db).bootstrap()
         await SkillImportService(db).cleanup_stale()
         if settings.bootstrap_admin_username and settings.bootstrap_admin_password:
@@ -85,6 +94,7 @@ def create_app() -> FastAPI:
     )
     register_exception_handlers(app)
     app.include_router(api_router, prefix=settings.api_prefix)
+    app.include_router(sandbox_router, prefix=settings.api_prefix)
 
     @app.get("/health", tags=["system"])
     async def health() -> dict[str, object]:

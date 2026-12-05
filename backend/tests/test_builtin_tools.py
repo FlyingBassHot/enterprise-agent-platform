@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import io
 import ipaddress
+import os
+import shutil
 import uuid
 from datetime import datetime
 from typing import Any
@@ -19,16 +21,21 @@ from app.modules.execution.service import _TASKS
 from app.modules.runtime.checkpoint import close_checkpointer
 from app.modules.tool.builtin import (
     BASELINE_TOOL_NAMES,
+    CAPABILITIES_TOOL_NAME,
     SEARCH_TOOL_NAME,
     TOOL_NAMES,
     effective_tool_names,
     register_builtin_tools,
 )
+from app.modules.tool.builtin import browser as builtin_browser
 from app.modules.tool.builtin import http as builtin_http
+from app.modules.tool.builtin import sandbox as builtin_sandbox
 from app.modules.tool.builtin import web_fetch as builtin_web_fetch
 from app.modules.tool.builtin.artifacts import parse_artifact_tool, read_artifact_tool
+from app.modules.tool.builtin.browser import browser_tool
 from app.modules.tool.builtin.calculator import calculator_tool
 from app.modules.tool.builtin.plan import update_plan_tool
+from app.modules.tool.builtin.sandbox import run_code_tool
 from app.modules.tool.builtin.search import web_search_tool
 from app.modules.tool.builtin.time import current_time_tool
 from app.modules.tool.builtin.web_fetch import web_fetch_tool
@@ -37,6 +44,7 @@ from app.modules.tool.registry import NativeToolRegistry
 from app.modules.tool.service import ToolService
 
 API = "/api/v1"
+RUN_EXTERNAL_SMOKE = os.getenv("APP_RUN_EXTERNAL_SMOKE") == "1"
 
 
 def _ctx(user: UserContext | None = None, tool_name: str = "platform_current_time") -> ToolContext:
@@ -77,6 +85,36 @@ async def test_builtin_descriptors_register() -> None:
     plan_schema = by_name[PLAN_TOOL_NAME].input_schema
     assert plan_schema["required"] == ["plan"]
     assert by_name[PLAN_TOOL_NAME].risk_level == "low"
+    run_code = by_name["platform_run_code"]
+    assert run_code.risk_level == "high"
+    assert run_code.input_schema["required"] == ["code"]
+    assert run_code.input_schema["properties"]["language"]["enum"] == [
+        "python",
+        "javascript",
+    ]
+    assert set(run_code.output_schema["required"]) == {
+        "stdout",
+        "stderr",
+        "exit_code",
+        "duration_ms",
+        "timed_out",
+        "truncated",
+    }
+    browser = by_name["platform_browser"]
+    assert browser.risk_level == "high"
+    assert browser.input_schema["required"] == ["url"]
+    assert browser.input_schema["properties"]["actions"]["items"]["properties"]["type"][
+        "enum"
+    ] == ["click", "type", "wait", "press"]
+    assert set(browser.output_schema["required"]) == {
+        "url",
+        "final_url",
+        "title",
+        "text",
+        "truncated",
+        "total_chars",
+        "action_errors",
+    }
 
 
 async def test_current_time_defaults_to_utc() -> None:
@@ -633,9 +671,12 @@ def test_baseline_names_exclude_time_and_preserve_order() -> None:
         "platform_http_request",
         "platform_web_search",
         "platform_web_fetch",
+        "platform_browser",
         "platform_calculator",
+        "platform_run_code",
         SEARCH_TOOL_NAME,
         "create_artifact",
+        CAPABILITIES_TOOL_NAME,
     ]
     assert effective_tool_names(["echo", PLAN_TOOL_NAME]) == [
         *BASELINE_TOOL_NAMES,
@@ -762,3 +803,552 @@ async def test_web_fetch_blocks_private_addresses(
 
     with pytest.raises(ToolError, match="non-public"):
         await web_fetch_tool({"url": "https://example.test"}, _ctx())
+
+
+def _sandbox_ctx() -> ToolContext:
+    return _ctx(tool_name="platform_run_code")
+
+
+def _fake_docker(calls: list[list[str]], *, stdout: bytes = b"", stderr: bytes = b"", code: int = 0, timed_out: bool = False):
+    async def fake(args, *, timeout):
+        calls.append(list(args))
+        if list(args[:2]) == ["image", "inspect"]:
+            return builtin_sandbox._DockerResult(0, b"", b"", False)
+        if args and args[0] == "rm":
+            return builtin_sandbox._DockerResult(0, b"", b"", False)
+        return builtin_sandbox._DockerResult(code, stdout, stderr, timed_out)
+
+    return fake
+
+
+async def test_run_code_uses_locked_down_docker_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        builtin_sandbox,
+        "_docker",
+        _fake_docker(calls, stdout=b"hello\n"),
+    )
+
+    output = await run_code_tool(
+        {"code": "print('hi')", "timeout_seconds": 5}, _sandbox_ctx()
+    )
+
+    assert output["stdout"] == "hello\n"
+    assert output["stderr"] == ""
+    assert output["exit_code"] == 0
+    assert output["timed_out"] is False
+    assert output["truncated"] is False
+    assert output["duration_ms"] >= 0
+
+    run_args = next(args for args in calls if args and args[0] == "run")
+    assert "--rm" in run_args
+    assert run_args[run_args.index("--network") + 1] == "none"
+    assert "--read-only" in run_args
+    assert run_args[run_args.index("--tmpfs") + 1].startswith("/tmp")
+    assert run_args[run_args.index("--cap-drop") + 1] == "ALL"
+    assert run_args[run_args.index("--security-opt") + 1] == "no-new-privileges"
+    assert run_args[run_args.index("--pids-limit") + 1] == str(
+        builtin_sandbox.PIDS_LIMIT
+    )
+    assert run_args[run_args.index("--memory") + 1].endswith("m")
+    assert run_args[run_args.index("--cpus") + 1]
+    assert run_args[run_args.index("--user") + 1] not in {"0", "0:0", "root"}
+    assert "--pull=never" in run_args
+    mount = run_args[run_args.index("-v") + 1]
+    assert mount.endswith(":/workspace:rw")
+    workspace = mount.split(":", 1)[0]
+    assert not os.path.exists(workspace)
+    image_index = run_args.index(get_settings().sandbox_image)
+    assert run_args[image_index + 1 :] == ["python", "/workspace/main.py"]
+
+
+async def test_run_code_timeout_removes_named_container(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        builtin_sandbox,
+        "_docker",
+        _fake_docker(calls, timed_out=True),
+    )
+
+    output = await run_code_tool(
+        {"code": "while True: pass", "timeout_seconds": 1}, _sandbox_ctx()
+    )
+
+    assert output["timed_out"] is True
+    assert output["exit_code"] == -1
+    run_args = next(args for args in calls if args and args[0] == "run")
+    name = run_args[run_args.index("--name") + 1]
+    assert [args for args in calls if args and args[0] == "rm"] == [
+        ["rm", "-f", name]
+    ]
+    workspace = run_args[run_args.index("-v") + 1].split(":", 1)[0]
+    assert not os.path.exists(workspace)
+
+
+async def test_run_code_caps_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sandbox_max_output_chars", 10)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        builtin_sandbox,
+        "_docker",
+        _fake_docker(calls, stdout=b"a" * 50, stderr=b"b" * 50),
+    )
+
+    output = await run_code_tool({"code": "print('x')"}, _sandbox_ctx())
+
+    assert output["stdout"] == "a" * 10
+    assert output["stderr"] == "b" * 10
+    assert output["truncated"] is True
+
+
+async def test_run_code_fails_when_docker_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def missing(args, *, timeout):
+        raise FileNotFoundError("docker")
+
+    monkeypatch.setattr(builtin_sandbox, "_docker", missing)
+
+    with pytest.raises(ToolError, match="Docker is not installed"):
+        await run_code_tool({"code": "print(1)"}, _sandbox_ctx())
+
+
+async def test_run_code_fails_when_image_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def missing(args, *, timeout):
+        return builtin_sandbox._DockerResult(
+            1, b"", b"No such image: python:3.12-slim", False
+        )
+
+    monkeypatch.setattr(builtin_sandbox, "_docker", missing)
+
+    with pytest.raises(ToolError, match="not available"):
+        await run_code_tool({"code": "print(1)"}, _sandbox_ctx())
+
+
+async def test_run_code_javascript_requires_node_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(get_settings(), "sandbox_node_image", "")
+
+    with pytest.raises(ToolError, match="JavaScript sandbox is not configured"):
+        await run_code_tool(
+            {"code": "console.log(1)", "language": "javascript"}, _sandbox_ctx()
+        )
+
+
+async def test_run_code_javascript_uses_node_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sandbox_node_image", "node:20-slim")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        builtin_sandbox,
+        "_docker",
+        _fake_docker(calls, stdout=b"node ok\n"),
+    )
+
+    output = await run_code_tool(
+        {"code": "console.log('ok')", "language": "javascript"}, _sandbox_ctx()
+    )
+
+    assert output["stdout"] == "node ok\n"
+    run_args = next(args for args in calls if args and args[0] == "run")
+    image_index = run_args.index("node:20-slim")
+    assert run_args[image_index + 1 :] == ["node", "/workspace/main.js"]
+
+
+async def test_run_code_disabled_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(get_settings(), "sandbox_enabled", False)
+
+    with pytest.raises(ToolError, match="disabled"):
+        await run_code_tool({"code": "print(1)"}, _sandbox_ctx())
+
+
+@pytest.mark.skipif(
+    not RUN_EXTERNAL_SMOKE, reason="set APP_RUN_EXTERNAL_SMOKE=1 for real Docker smoke"
+)
+async def test_run_code_real_docker_smoke() -> None:
+    if not get_settings().sandbox_enabled:
+        pytest.skip("sandbox is disabled")
+    if shutil.which("docker") is None:
+        pytest.skip("docker is not installed")
+    image = get_settings().sandbox_image
+    try:
+        probe = await builtin_sandbox._docker(
+            ["image", "inspect", image], timeout=5
+        )
+    except (FileNotFoundError, OSError):
+        pytest.skip("docker is not reachable")
+    if probe.timed_out or probe.exit_code != 0:
+        pytest.skip(f"sandbox image {image!r} is not available")
+
+    output = await run_code_tool(
+        {"code": "print(6 * 7)", "timeout_seconds": 10}, _sandbox_ctx()
+    )
+
+    assert output["exit_code"] == 0
+    assert output["stdout"].strip() == "42"
+    assert output["timed_out"] is False
+
+
+# ---------------------------------------------------------------------------
+# platform_browser
+# ---------------------------------------------------------------------------
+
+
+class _FakeBrowserElement:
+    def __init__(self, driver: FakeBrowserDriver, selector: str) -> None:
+        self.driver = driver
+        self.selector = selector
+
+    def is_displayed(self) -> bool:
+        return True
+
+    def is_enabled(self) -> bool:
+        return True
+
+    @property
+    def text(self) -> str:
+        return self.driver.page_text
+
+    def click(self) -> None:
+        self.driver.calls.append(("click", self.selector))
+
+    def clear(self) -> None:
+        self.driver.calls.append(("clear", self.selector))
+
+    def send_keys(self, value: str) -> None:
+        self.driver.calls.append(("send_keys", self.selector, value))
+
+
+class _FakeSwitchTo:
+    def __init__(self, driver: FakeBrowserDriver) -> None:
+        self.driver = driver
+
+    @property
+    def active_element(self) -> _FakeBrowserElement:
+        return _FakeBrowserElement(self.driver, "<active>")
+
+
+class FakeBrowserDriver:
+    def __init__(
+        self,
+        *,
+        page_text: str = "Visible page text",
+        title: str = "Fake title",
+        final_url: str | None = None,
+        get_error: Exception | None = None,
+        fail_selectors: dict[str, Exception] | None = None,
+    ) -> None:
+        self.page_text = page_text
+        self.title = title
+        self._final_url = final_url
+        self.get_error = get_error
+        self.fail_selectors = dict(fail_selectors or {})
+        self.current_url = ""
+        self.calls: list[tuple[Any, ...]] = []
+        self.quit_called = False
+        self.switch_to = _FakeSwitchTo(self)
+
+    def set_page_load_timeout(self, value: int) -> None:
+        self.calls.append(("page_load_timeout", value))
+
+    def set_script_timeout(self, value: int) -> None:
+        self.calls.append(("script_timeout", value))
+
+    def get(self, url: str) -> None:
+        self.calls.append(("get", url))
+        if self.get_error is not None:
+            raise self.get_error
+        self.current_url = self._final_url or url
+
+    def execute_cdp_cmd(self, command: str, params: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append(("cdp", command, params))
+        return {}
+
+    def execute_script(self, script: str) -> str:
+        self.calls.append(("script", script))
+        return self.page_text
+
+    def find_element(self, by: str, selector: str) -> _FakeBrowserElement:
+        self.calls.append(("find", by, selector))
+        error = self.fail_selectors.get(selector)
+        if error is not None:
+            raise error
+        return _FakeBrowserElement(self, selector)
+
+    def quit(self) -> None:
+        self.quit_called = True
+        self.calls.append(("quit",))
+
+
+def _browser_ctx() -> ToolContext:
+    return _ctx(tool_name="platform_browser")
+
+
+def _install_fake_browser(
+    monkeypatch: pytest.MonkeyPatch, driver: FakeBrowserDriver
+) -> dict[str, Any]:
+    state: dict[str, Any] = {}
+
+    def create(profile_dir: str, timeout: int) -> FakeBrowserDriver:
+        state["profile_dir"] = profile_dir
+        state["timeout"] = timeout
+        assert os.path.isdir(profile_dir)
+        return driver
+
+    monkeypatch.setattr(builtin_browser, "_create_driver", create)
+    return state
+
+
+async def test_browser_runs_action_sequence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from selenium.webdriver.common.keys import Keys
+
+    driver = FakeBrowserDriver(
+        page_text="Hello visible page",
+        title="Example",
+        final_url="https://example.test/final",
+    )
+    state = _install_fake_browser(monkeypatch, driver)
+    monkeypatch.setattr(get_settings(), "browser_timeout_seconds", 5)
+    monkeypatch.setattr(get_settings(), "browser_max_text_chars", 1000)
+
+    output = await browser_tool(
+        {
+            "url": "https://example.test/start",
+            "actions": [
+                {"type": "click", "selector": "#submit"},
+                {"type": "type", "selector": "#q", "text": "hello"},
+                {"type": "wait", "selector": "#ready"},
+                {"type": "press", "selector": "#q", "key": "Enter"},
+            ],
+            "max_chars": 1000,
+        },
+        _browser_ctx(),
+    )
+
+    assert output["url"] == "https://example.test/final"
+    assert output["final_url"] == "https://example.test/final"
+    assert output["title"] == "Example"
+    assert output["text"] == "Hello visible page"
+    assert output["truncated"] is False
+    assert output["total_chars"] == len("Hello visible page")
+    assert output["action_errors"] == []
+    assert ("get", "https://example.test/start") in driver.calls
+    assert ("click", "#submit") in driver.calls
+    assert ("clear", "#q") in driver.calls
+    assert ("send_keys", "#q", "hello") in driver.calls
+    assert ("send_keys", "#q", Keys.ENTER) in driver.calls
+    assert ("cdp", "Page.setDownloadBehavior", {"behavior": "deny"}) in driver.calls
+    assert driver.quit_called is True
+    assert state["timeout"] == 5
+    assert not os.path.exists(state["profile_dir"])
+
+
+async def test_browser_collects_action_errors_and_continues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = FakeBrowserDriver(
+        page_text="Still readable",
+        fail_selectors={"#bad": RuntimeError("boom")},
+    )
+    _install_fake_browser(monkeypatch, driver)
+
+    output = await browser_tool(
+        {
+            "url": "https://example.test",
+            "actions": [
+                {"type": "click", "selector": "#bad"},
+                {"type": "click", "selector": "#good"},
+            ],
+        },
+        _browser_ctx(),
+    )
+
+    assert len(output["action_errors"]) == 1
+    assert output["action_errors"][0]["index"] == 0
+    assert output["action_errors"][0]["type"] == "click"
+    assert "boom" in output["action_errors"][0]["error"]
+    assert ("click", "#good") in driver.calls
+    assert output["text"] == "Still readable"
+    assert driver.quit_called is True
+
+
+async def test_browser_navigation_timeout_cleans_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from selenium.common.exceptions import TimeoutException
+
+    driver = FakeBrowserDriver(get_error=TimeoutException("loading took too long"))
+    state = _install_fake_browser(monkeypatch, driver)
+    monkeypatch.setattr(get_settings(), "browser_timeout_seconds", 2)
+
+    with pytest.raises(ToolError, match="did not finish loading"):
+        await browser_tool({"url": "https://example.test/slow"}, _browser_ctx())
+
+    assert driver.quit_called is True
+    assert not os.path.exists(state["profile_dir"])
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///etc/passwd",
+        "chrome://settings",
+        "javascript:alert(1)",
+        "ftp://example.test/file",
+    ],
+)
+async def test_browser_rejects_non_http_urls(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    created: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(
+        builtin_browser,
+        "_create_driver",
+        lambda *args: created.append(args) or FakeBrowserDriver(),
+    )
+
+    with pytest.raises(ToolError, match="http"):
+        await browser_tool({"url": url}, _browser_ctx())
+
+    assert created == []
+
+
+async def test_browser_disabled_by_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    created: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(get_settings(), "browser_enabled", False)
+    monkeypatch.setattr(
+        builtin_browser,
+        "_create_driver",
+        lambda *args: created.append(args) or FakeBrowserDriver(),
+    )
+
+    with pytest.raises(ToolError, match="disabled"):
+        await browser_tool({"url": "https://example.test"}, _browser_ctx())
+
+    assert created == []
+
+
+async def test_browser_bounds_visible_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = FakeBrowserDriver(page_text="x" * 5000)
+    _install_fake_browser(monkeypatch, driver)
+    monkeypatch.setattr(get_settings(), "browser_max_text_chars", 1200)
+
+    output = await browser_tool(
+        {"url": "https://example.test", "max_chars": 5000}, _browser_ctx()
+    )
+
+    assert output["total_chars"] == 5000
+    assert len(output["text"]) == 1200
+    assert output["truncated"] is True
+
+    small = await browser_tool(
+        {"url": "https://example.test", "max_chars": 500}, _browser_ctx()
+    )
+    assert len(small["text"]) == 500
+    assert small["truncated"] is True
+
+
+def _browser_available() -> bool:
+    has_driver = shutil.which("chromedriver") is not None
+    has_browser = any(
+        shutil.which(name)
+        for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable")
+    )
+    return has_driver and has_browser
+
+
+@pytest.mark.skipif(
+    not RUN_EXTERNAL_SMOKE, reason="set APP_RUN_EXTERNAL_SMOKE=1 for real browser/network smoke"
+)
+@pytest.mark.skipif(
+    not _browser_available(), reason="Chromium and ChromeDriver are not installed"
+)
+async def test_browser_real_smoke_example_com() -> None:
+    if not get_settings().browser_enabled:
+        pytest.skip("browser automation is disabled")
+    output = await browser_tool(
+        {"url": "https://example.com", "max_chars": 2000}, _browser_ctx()
+    )
+    assert output["title"]
+    assert output["final_url"].startswith("https://example.com")
+    assert "documentation examples" in output["text"] or "Example Domain" in output["text"]
+    assert output["action_errors"] == []
+
+
+async def test_browser_action_timeout_is_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from selenium.common.exceptions import NoSuchElementException
+
+    driver = FakeBrowserDriver(
+        fail_selectors={"#never": NoSuchElementException("not found")}
+    )
+    _install_fake_browser(monkeypatch, driver)
+    monkeypatch.setattr(get_settings(), "browser_timeout_seconds", 1)
+
+    output = await browser_tool(
+        {
+            "url": "https://example.test",
+            "actions": [{"type": "wait", "selector": "#never"}],
+        },
+        _browser_ctx(),
+    )
+
+    assert output["action_errors"]
+    assert output["action_errors"][0]["type"] == "wait"
+    assert output["action_errors"][0]["error"]
+    assert driver.quit_called is True
+
+
+@pytest.mark.skipif(
+    shutil.which("tesseract") is None or shutil.which("pdftoppm") is None,
+    reason="real OCR requires tesseract and pdftoppm",
+)
+async def test_read_artifact_ocrs_scanned_pdf_through_tool(
+    client: AsyncClient,
+    admin: dict[str, str],
+    db,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pathlib import Path
+
+    from app.modules.permission.service import PermissionService
+
+    monkeypatch.setattr(get_settings(), "ocr_languages", "eng")
+    data = (Path(__file__).parent / "fixtures" / "scanned_ocr.pdf").read_bytes()
+    upload = await client.post(
+        f"{API}/artifacts",
+        headers=admin,
+        files={"file": ("scanned.pdf", data, "application/pdf")},
+    )
+    assert upload.status_code == 201, upload.text
+    artifact = upload.json()
+
+    permissions = PermissionService(db)
+    user = await permissions.repo.get_user_by_username("admin")
+    assert user is not None
+    actor = await permissions.load_context(user.id)
+    output = await read_artifact_tool(
+        {"artifact_id": artifact["id"]}, _ctx(actor, tool_name="platform_read_artifact")
+    )
+
+    assert output["metadata"].get("ocr") is True
+    assert output["content"].strip()
+    assert output["sections"]
+    assert output["sections"][0]["metadata"].get("ocr") is True

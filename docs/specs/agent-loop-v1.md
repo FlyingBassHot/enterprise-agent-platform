@@ -105,7 +105,7 @@ START → agent(decide) ──有 tool_calls──→ tools(act) → agent …
 
 **Provider 响应守卫**：非 JSON 的 chat 响应、非 `text/event-stream` 的流式响应、完全没有 `data:` 事件或不含 choices 的流，一律以 `ModelError` 失败，禁止把错误中间层解释为“空答案成功”。
 
-**L1 基线工具**：每次执行的有效工具集 = `BASELINE_TOOL_NAMES` ∪ `discovered_tool_names`。基线为 `update_plan` / `read_artifact` / `http_request` / `web_search` / `web_fetch` / `calculator`，所有 Agent 默认可用，不需要逐条绑定；旧快照中的 `tool_names` 仅作为兼容预加载，不再构成授权边界。基线 descriptor 不参与 `snapshot.tool_versions` 的版本过滤（版本随平台代码）。基线调用同样经过权限、审批、超时与审计。
+**L1 基线工具**：每次执行的有效工具集 = `BASELINE_TOOL_NAMES` ∪ `discovered_tool_names`。基线为 `update_plan` / `read_artifact` / `http_request` / `web_search` / `web_fetch` / `calculator` / `run_code`，所有 Agent 默认可用，不需要逐条绑定；旧快照中的 `tool_names` 仅作为兼容预加载，不再构成授权边界。基线 descriptor 不参与 `snapshot.tool_versions` 的版本过滤（版本随平台代码）。基线调用同样经过权限、审批、超时与审计。
 
 基线不提供 per-Agent 开关：它是平台标准库，而不是可选插件。工具管理页只展示扩展工具（MCP、HTTP、领域插件）；Agent 编辑器不提供基线勾选。
 
@@ -115,7 +115,19 @@ START → agent(decide) ──有 tool_calls──→ tools(act) → agent …
 
 **扫描 PDF OCR**：文本提取为空时，使用 `pdftoppm` + `tesseract` 对前 N 页 OCR（`APP_OCR_*` 配置）。默认语言 `eng`；中文扫描件需安装 `chi_sim` 语言包并设置 `APP_OCR_LANGUAGES=chi_sim+eng`。
 
+**Canvas / 代码实时运行**：聊天右侧 Canvas 通过鉴权的 `/api/v1/sandbox/run` 调用同一 Docker 沙箱，支持 Python/JavaScript 编辑运行和 HTML sandboxed iframe 预览；不引入宿主机执行路径。
+
+**浏览器自动化**：`platform_browser` 使用 headless Chromium + chromedriver，支持导航、点击、输入、等待、按键；每次调用独立临时 profile、无下载、仅 http(s)，高风险动作走审批。Docker 部署需额外安装 Chromium/chromedriver。
+
+**代码沙箱**：`platform_run_code` 只通过 Docker 执行一次性容器（无网络、只读根、非 root、cap-drop ALL、no-new-privileges、pids/memory/cpu/timeout 限制）；代码不落宿主机执行。Docker 或镜像不可用时显式失败。代码执行风险为 high，按平台审批策略可能需要人工审批。
+
+**Deep Research 模板**：启动与离线 seed 会幂等创建并发布 “Deep Research” 工作流；同名工作流（包括草稿）不会被覆盖或自动发布。
+
+**Deep Research v2**：工作流节点支持多轮研究（默认 2 轮）：首轮搜索/读取后，用已获取来源做缺口分析并生成补充查询；按跨查询命中、抓取成功、域名多样性和内容丰富度做确定性来源排序；最终报告检查 `[n]` 引用，零有效引用时重试一次，并在 `citation_check` 中返回覆盖/越界结果。
+
 **工具发现（`platform_search_tools`）**：这是控制面工具，不是业务工具。候选范围是平台所有启用扩展工具，按用户权限过滤；基线工具不参与检索，也不再要求 Agent 逐个绑定。检索在进程内用轻量词法打分（名称/描述，中英文 token），返回 top-k 精简结果；命中的工具写入本次执行的 `discovered_tool_names`，下一轮模型调用才注入完整 schema。整个过程不额外调用 LLM，也不遍历全量工具目录。
+
+**记忆评测**：`backend/scripts/memory_eval.py` 在临时 SQLite 上评测抽取 precision/recall/F1、指纹去重、检索 recall/precision、画像主题覆盖、跨用户隔离和上下文字符/Token 成本；不触碰生产库。
 
 **长期记忆 v2**：每次执行开始时读取两类记忆并注入 L0：① `user_memories` 中自动抽取的稳定事实/偏好/目标（按用户隔离、指纹去重）；② 最近的会话记忆（标题、首条用户消息、最近助手回答），按当前问题轻量排序。用户询问“我的画像/我是谁/关于我”等时扩大召回并附带常见主题。抽取在每轮完成后异步进行，不阻塞执行；无用户 CRUD，也不提供记忆管理接口。
 
@@ -397,3 +409,6 @@ Verifier 通过 `VerifierGateway` 注入，runtime 不 import 领域模块；实
 | 2026-12-03 | 长期记忆 v2：异步抽取事实/偏好/目标存入 `user_memories`，指纹去重，与情景记忆一起注入 L0（不变量 I23） |
 | 2026-12-03 | 新增 L1 网页读取 `platform_web_fetch`；扫描 PDF OCR 回退（pdftoppm + tesseract）；后台任务关闭等待有界 |
 | 2026-12-03 | 网页引用聚合与前端可点击引用；新增 `deep_research` 工作流节点（规划→搜索→读取→带引用报告） |
+| 2026-12-04 | Deep Research v2（多轮补搜、质量排序、引用校验）；新增 Docker 代码沙箱 `platform_run_code` |
+| 2026-12-04 | 聊天 Canvas 代码运行/HTML 预览；新增 `platform_browser` 浏览器自动化（Chromium + chromedriver） |
+| 2026-12-04 | 记忆质量离线评测 harness；Deep Research 工作流模板幂等 seed（启动 + 脚本） |

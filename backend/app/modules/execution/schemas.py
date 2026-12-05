@@ -27,8 +27,16 @@ class ConversationOut(_ORMModel):
     user_id: str
     root_id: str | None = None
     title: str
+    parent_conversation_id: str | None = None
+    branch_from_message_id: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class ConversationBranchOut(ConversationOut):
+    """A newly created branch conversation plus its copied history size."""
+
+    copied_message_count: int
 
 
 class MessageOut(_ORMModel):
@@ -81,6 +89,11 @@ class TaskDetailOut(TaskOut):
 class ExecutionCreate(BaseModel):
     agent_id: str | None = None
     workflow_id: str | None = None
+    # Optional per-execution model binding. Only agent-mode executions accept
+    # it: the published AgentVersion snapshot stays immutable, so the override
+    # is persisted on the execution and applied to a runtime copy only.
+    # Workflow and hybrid executions resolve models per node and are rejected.
+    model_config_id: str | None = None
     root_id: str | None = None
     input: str = ""
     conversation_id: str | None = None
@@ -239,6 +252,7 @@ __all__ = [
     "ApprovalOut",
     "ArtifactOut",
     "CancelResult",
+    "ConversationBranchOut",
     "ConversationCreate",
     "ConversationOut",
     "ExecutionCreate",

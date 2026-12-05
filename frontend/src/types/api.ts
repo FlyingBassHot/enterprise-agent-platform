@@ -190,6 +190,31 @@ export interface AgentAccessInfo {
   created_at: string
 }
 
+export interface AgentSkillPreview {
+  name: string
+  version: number | null
+  declared_version: string | null
+  available: boolean
+}
+
+export interface AgentSystemPreview {
+  agent_id: string
+  preview_kind: 'composition'
+  notice: string
+  kernel_version: string
+  kernel_prompt: string
+  prompt_available: boolean
+  prompt_error: string | null
+  prompt_id: string | null
+  prompt_version_id: string | null
+  prompt_version: number | null
+  system_prompt: string
+  task_prompt: string
+  tool_instructions: string
+  skills: AgentSkillPreview[]
+  compiled_preview: string
+}
+
 export interface WorkspaceAgentInfo {
   id: string
   name: string
@@ -321,8 +346,14 @@ export interface ConversationInfo {
   user_id: string
   root_id: string | null
   title: string
+  parent_conversation_id: string | null
+  branch_from_message_id: string | null
   created_at: string
   updated_at: string
+}
+
+export interface ConversationBranchInfo extends ConversationInfo {
+  copied_message_count: number
 }
 
 export interface MessageInfo {
@@ -778,4 +809,70 @@ export interface AccessPolicyInfo {
   priority: number
   enabled: boolean
   created_at: string
+}
+
+export interface SandboxRunResult {
+  stdout: string
+  stderr: string
+  exit_code: number
+  duration_ms: number
+  timed_out: boolean
+  truncated: boolean
+}
+
+export type CapabilityCategory =
+  | 'document'
+  | 'tool'
+  | 'skill'
+  | 'knowledge'
+  | 'workspace'
+  | 'runtime'
+  | 'model'
+  | 'memory'
+
+export type CapabilityStatus = 'available' | 'degraded' | 'unavailable'
+
+export interface CapabilityDescriptor {
+  id: string
+  category: CapabilityCategory
+  title: string
+  description: string
+  status: CapabilityStatus
+  scope: string
+  constraints: Record<string, unknown>
+  reason: string
+  usage: string
+  source: string
+}
+
+export interface CapabilityCategorySummary {
+  category: CapabilityCategory
+  count: number
+  available: number
+  degraded: number
+  unavailable: number
+}
+
+export interface CapabilityResponse {
+  observed_at: string
+  category: CapabilityCategory | null
+  query: string | null
+  capabilities: CapabilityDescriptor[]
+  categories: CapabilityCategorySummary[]
+  provider_errors: Record<string, string>
+  truncated: boolean
+}
+
+export interface CapabilityKernel {
+  version: string
+  prompt: string
+}
+
+export interface MemoryInfo {
+  id: string
+  kind: string
+  content: string
+  confidence: number
+  conversation_id: string | null
+  updated_at: string
 }

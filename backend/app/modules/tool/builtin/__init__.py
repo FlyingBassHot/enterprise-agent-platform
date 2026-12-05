@@ -10,10 +10,13 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 
+from app.core.config import get_settings
 from app.core.contracts import AgentSnapshot, ToolDescriptor
 from app.core.plan import PLAN_STATUSES, PLAN_TOOL_NAME
 from app.modules.tool.builtin.artifacts import parse_artifact_tool, read_artifact_tool
+from app.modules.tool.builtin.browser import browser_tool
 from app.modules.tool.builtin.calculator import calculator_tool
+from app.modules.tool.builtin.capabilities import capabilities_tool
 from app.modules.tool.builtin.create_artifact import create_artifact_tool
 from app.modules.tool.builtin.files import (
     delete_file_tool,
@@ -24,6 +27,7 @@ from app.modules.tool.builtin.files import (
 )
 from app.modules.tool.builtin.http import http_request_tool
 from app.modules.tool.builtin.plan import update_plan_tool
+from app.modules.tool.builtin.sandbox import run_code_tool
 from app.modules.tool.builtin.search import web_search_tool
 from app.modules.tool.builtin.time import current_time_tool
 from app.modules.tool.builtin.tool_search import search_tools_tool
@@ -41,13 +45,17 @@ TOOL_NAMES = (
     "platform_replace_in_file",
     "platform_delete_file",
     "platform_calculator",
+    "platform_run_code",
     "platform_web_search",
     "platform_web_fetch",
+    "platform_browser",
     "platform_search_tools",
     "create_artifact",
+    "platform_capabilities",
 )
 
 SEARCH_TOOL_NAME = "platform_search_tools"
+CAPABILITIES_TOOL_NAME = "platform_capabilities"
 
 # L1 baseline: code-owned capabilities every Agent gets unless the platform
 # disables the descriptor. Time is deliberately absent: it is L0 context.
@@ -57,9 +65,12 @@ BASELINE_TOOL_NAMES = (
     "platform_http_request",
     "platform_web_search",
     "platform_web_fetch",
+    "platform_browser",
     "platform_calculator",
+    "platform_run_code",
     SEARCH_TOOL_NAME,
     "create_artifact",
+    CAPABILITIES_TOOL_NAME,
 )
 
 _CALLABLE = Callable[[dict[str, Any], Any], Awaitable[Any]]
@@ -183,6 +194,26 @@ _CALCULATOR_OUTPUT: dict[str, Any] = {
     "required": ["expression", "result"],
 }
 
+_RUN_CODE_OUTPUT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "stdout": {"type": "string"},
+        "stderr": {"type": "string"},
+        "exit_code": {"type": "integer"},
+        "duration_ms": {"type": "integer"},
+        "timed_out": {"type": "boolean"},
+        "truncated": {"type": "boolean"},
+    },
+    "required": [
+        "stdout",
+        "stderr",
+        "exit_code",
+        "duration_ms",
+        "timed_out",
+        "truncated",
+    ],
+}
+
 _SEARCH_OUTPUT: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -224,6 +255,71 @@ _WEB_FETCH_OUTPUT: dict[str, Any] = {
         "links",
         "truncated",
     ],
+}
+
+_BROWSER_OUTPUT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "url": {"type": "string"},
+        "final_url": {"type": "string"},
+        "title": {"type": "string"},
+        "text": {"type": "string"},
+        "truncated": {"type": "boolean"},
+        "total_chars": {"type": "integer"},
+        "action_errors": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer"},
+                    "type": {"type": "string"},
+                    "error": {"type": "string"},
+                },
+                "required": ["index", "type", "error"],
+            },
+        },
+    },
+    "required": [
+        "url",
+        "final_url",
+        "title",
+        "text",
+        "truncated",
+        "total_chars",
+        "action_errors",
+    ],
+}
+
+_CAPABILITIES_OUTPUT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "observed_at": {"type": "string"},
+        "category": {"type": ["string", "null"]},
+        "query": {"type": ["string", "null"]},
+        "capabilities": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "category": {"type": "string"},
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "status": {"type": "string"},
+                    "scope": {"type": "string"},
+                    "constraints": {"type": "object"},
+                    "reason": {"type": "string"},
+                    "usage": {"type": "string"},
+                    "source": {"type": "string"},
+                },
+                "required": ["id", "category", "title", "status"],
+            },
+        },
+        "categories": {"type": "array"},
+        "provider_errors": {"type": "object"},
+        "truncated": {"type": "boolean"},
+    },
+    "required": ["observed_at"],
 }
 
 _SEARCH_TOOLS_OUTPUT: dict[str, Any] = {
@@ -449,7 +545,8 @@ def build_descriptors() -> list[ToolDescriptor]:
                 "读取用户上传的附件内容。文本类附件（txt/md/csv 等）返回正文摘录；"
                 "PDF 与 Office 文档（doc/docx/xls/xlsx/ppt/pptx/odt/ods/odp/rtf 等）"
                 "解析为正文，并返回按页/表/幻灯片/章节划分的 sections 与 metadata，"
-                "正文受 max_chars 限制；不支持的二进制附件只返回元数据。"
+                "正文受 max_chars 限制；扫描/图片型 PDF 在启用 OCR 且安装 tesseract "
+                "语言包时会自动识别（受 OCR 页数上限约束）；不支持的二进制附件只返回元数据。"
                 "只能读取当前用户有权访问的附件。"
             ),
             input_schema={
@@ -733,6 +830,48 @@ def build_descriptors() -> list[ToolDescriptor]:
             enabled=True,
         ),
         ToolDescriptor(
+            name="platform_run_code",
+            description=(
+                "在平台 Docker 沙箱中运行 Python（或已配置的 Node.js）代码，"
+                "返回 stdout、stderr 与退出码。容器无网络、只读根文件系统、非 root、"
+                "丢弃全部 capabilities，并受内存/CPU/进程数与超时限制；代码不会在"
+                "宿主机执行。Docker 或镜像不可用时会直接报错，不回退到宿主机。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 100_000,
+                        "description": "要执行的完整代码",
+                    },
+                    "language": {
+                        "type": "string",
+                        "enum": ["python", "javascript"],
+                        "default": "python",
+                        "description": "默认 python；javascript 需要配置 APP_SANDBOX_NODE_IMAGE",
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 30,
+                        "description": "宿主侧超时；实际值不超过 APP_SANDBOX_TIMEOUT_SECONDS",
+                    },
+                },
+                "required": ["code"],
+                "additionalProperties": False,
+            },
+            output_schema=_RUN_CODE_OUTPUT,
+            version="1.0.0",
+            source_type="native",
+            risk_level="high",
+            timeout_seconds=60,
+            permission_scope=[],
+            requires_approval=False,
+            enabled=get_settings().sandbox_enabled,
+        ),
+        ToolDescriptor(
             name="platform_web_search",
             description=(
                 "通过平台配置的搜索服务检索网页，返回标题、链接和摘要。"
@@ -801,6 +940,73 @@ def build_descriptors() -> list[ToolDescriptor]:
             enabled=True,
         ),
         ToolDescriptor(
+            name="platform_browser",
+            description=(
+                "使用无头 Chromium 打开 http/https 页面，并按顺序执行点击、输入、"
+                "等待元素和按键操作，返回页面标题、最终 URL 与可见文本。"
+                "高风险操作，需要人工审批；禁止 file://、chrome:// 等非 http(s) 地址，"
+                "每次调用使用独立临时浏览器会话且不下载文件。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "minLength": 8,
+                        "maxLength": 2048,
+                        "description": "要打开的 http/https 页面地址",
+                    },
+                    "actions": {
+                        "type": "array",
+                        "maxItems": 20,
+                        "description": "按顺序执行的操作；失败的操作会记录在 action_errors 中",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": ["click", "type", "wait", "press"],
+                                },
+                                "selector": {
+                                    "type": "string",
+                                    "maxLength": 500,
+                                    "description": "CSS selector；click/type/wait 必填，press 可选",
+                                },
+                                "text": {
+                                    "type": "string",
+                                    "maxLength": 4000,
+                                    "description": "type 操作要输入的文本",
+                                },
+                                "key": {
+                                    "type": "string",
+                                    "maxLength": 50,
+                                    "description": "press 操作的按键，如 Enter、Tab、Escape",
+                                },
+                            },
+                            "required": ["type"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "minimum": 500,
+                        "maximum": 30000,
+                        "description": "返回可见文本的最大字符数，不超过平台配置上限",
+                    },
+                },
+                "required": ["url"],
+                "additionalProperties": False,
+            },
+            output_schema=_BROWSER_OUTPUT,
+            version="1.0.0",
+            source_type="native",
+            risk_level="high",
+            timeout_seconds=max(60, int(get_settings().browser_timeout_seconds) * 2 + 10),
+            permission_scope=[],
+            requires_approval=False,
+            enabled=get_settings().browser_enabled,
+        ),
+        ToolDescriptor(
             name=SEARCH_TOOL_NAME,
             description=(
                 "在平台已启用的扩展工具中检索。需要某项外部能力但工具列表里没有时，"
@@ -836,6 +1042,52 @@ def build_descriptors() -> list[ToolDescriptor]:
             enabled=True,
         ),
         _create_artifact_descriptor(),
+        ToolDescriptor(
+            name=CAPABILITIES_TOOL_NAME,
+            description=(
+                "查询当前执行真实可用的平台能力、状态和限制。仅当用户询问平台是否"
+                "支持某项能力，或执行前不确定时调用；不要凭记忆判断平台能力。"
+                "不传参数返回分类索引；传 category 或 query 返回匹配详情。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": [
+                            "document", "tool", "skill", "knowledge",
+                            "workspace", "runtime", "model", "memory",
+                        ],
+                        "description": "只查询指定能力域",
+                    },
+                    "query": {
+                        "type": "string",
+                        "maxLength": 200,
+                        "description": "自然语言能力问题或关键词，例如：扫描 PDF OCR",
+                    },
+                    "include_unavailable": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "是否返回明确不可用的能力及原因",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "default": 20,
+                    },
+                },
+                "additionalProperties": False,
+            },
+            output_schema=_CAPABILITIES_OUTPUT,
+            version="1.0.0",
+            source_type="native",
+            risk_level="low",
+            timeout_seconds=10,
+            permission_scope=[],
+            requires_approval=False,
+            enabled=True,
+        ),
     ]
 
 
@@ -854,8 +1106,11 @@ def tool_handlers() -> dict[str, _CALLABLE]:
         "platform_calculator": calculator_tool,
         "platform_web_search": web_search_tool,
         "platform_web_fetch": web_fetch_tool,
+        "platform_browser": browser_tool,
+        "platform_run_code": run_code_tool,
         SEARCH_TOOL_NAME: search_tools_tool,
         "create_artifact": create_artifact_tool,
+        CAPABILITIES_TOOL_NAME: capabilities_tool,
     }
 
 
@@ -896,6 +1151,7 @@ def register(registry: Any = None) -> list[ToolDescriptor]:
 
 __all__ = [
     "BASELINE_TOOL_NAMES",
+    "CAPABILITIES_TOOL_NAME",
     "TOOL_NAMES",
     "build_descriptors",
     "effective_tool_names",

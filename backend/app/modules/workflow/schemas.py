@@ -217,6 +217,8 @@ def validate_definition(definition: WorkflowDefinition) -> WorkflowValidationRes
                 errors.append(f"deep_research node {node.id} has an invalid output_key")
             for key, minimum, maximum in (
                 ("max_queries", 2, 4),
+                ("max_rounds", 1, 3),
+                ("followup_queries", 1, 2),
                 ("results_per_query", 1, 10),
                 ("max_sources", 1, 8),
                 ("max_source_chars", 500, 20000),

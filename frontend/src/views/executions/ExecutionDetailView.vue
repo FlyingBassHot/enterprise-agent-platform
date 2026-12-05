@@ -35,11 +35,42 @@ import { useAuthStore } from '@/stores/auth'
 import type {
   AgentInfo,
   ApprovalInfo,
+  CapabilityCategorySummary,
+  CapabilityDescriptor,
   ExecutionDetail,
   ExecutionEventInfo,
   ToolCallRecord,
 } from '@/types/api'
 import { formatDate, formatDuration, shortId } from '@/utils/format'
+
+interface CapabilityQueryCard {
+  key: string
+  createdAt: string
+  status: string
+  ok: boolean
+  query: string
+  category: string
+  observedAt: string
+  total: number
+  counts: { available: number; degraded: number; unavailable: number }
+  categories: CapabilityCategorySummary[]
+  issues: CapabilityDescriptor[]
+  providerErrors: Array<[string, string]>
+  truncated: boolean
+  summaryOnly: boolean
+  error: string
+}
+
+const CAPABILITY_CATEGORY_LABELS: Record<string, string> = {
+  document: '文档',
+  tool: '工具',
+  skill: 'Skill',
+  knowledge: '知识库',
+  workspace: '工作区',
+  runtime: '运行时',
+  model: '模型',
+  memory: '记忆',
+}
 
 const TERMINAL_STATUSES = ['completed', 'incomplete', 'failed', 'cancelled']
 const CANCELLABLE_STATUSES = ['pending', 'running', 'waiting_approval']
@@ -162,6 +193,87 @@ const streamLabel = computed(() => {
   if (isTerminal.value) return '执行已结束'
   return streamError.value ? '事件流连接中断' : '事件流连接中'
 })
+
+function capabilityCategoryLabel(value: string): string {
+  return CAPABILITY_CATEGORY_LABELS[value] || value || '-'
+}
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value)
+      return asObject(parsed)
+    } catch {
+      return null
+    }
+  }
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : null
+}
+
+function toCapabilityQuery(call: ToolCallRecord): CapabilityQueryCard | null {
+  if (call.tool_name !== 'platform_capabilities') return null
+  const args = call.arguments_masked || {}
+  let payload = asObject(call.result)
+  if (payload && !('capabilities' in payload) && !('categories' in payload)) {
+    payload = asObject(payload.output)
+  }
+  const rawCapabilities = payload?.capabilities
+  const capabilities = Array.isArray(rawCapabilities)
+    ? (rawCapabilities as CapabilityDescriptor[])
+    : []
+  const rawCategories = payload?.categories
+  const categories = Array.isArray(rawCategories)
+    ? (rawCategories as CapabilityCategorySummary[])
+    : []
+  const counts = { available: 0, degraded: 0, unavailable: 0 }
+  for (const item of capabilities) {
+    if (item.status in counts) counts[item.status] += 1
+  }
+  if (!capabilities.length) {
+    for (const item of categories) {
+      counts.available += Number(item.available) || 0
+      counts.degraded += Number(item.degraded) || 0
+      counts.unavailable += Number(item.unavailable) || 0
+    }
+  }
+  const total = capabilities.length
+    ? capabilities.length
+    : counts.available + counts.degraded + counts.unavailable
+  const rawErrors = asObject(payload?.provider_errors) || {}
+  const providerErrors = Object.entries(rawErrors).map(
+    ([name, message]) => [name, String(message)] as [string, string],
+  )
+  const rawQuery = payload?.query
+  const rawCategory = payload?.category
+  const rawObservedAt = payload?.observed_at
+  const issues = capabilities.filter(
+    (item) => item.status !== 'available' || Boolean(item.reason),
+  )
+  return {
+    key: call.id,
+    createdAt: call.created_at,
+    status: call.status,
+    ok: call.status === 'success' && !call.error,
+    query: typeof rawQuery === 'string' ? rawQuery : String(args.query || ''),
+    category:
+      typeof rawCategory === 'string' ? rawCategory : String(args.category || ''),
+    observedAt: typeof rawObservedAt === 'string' ? rawObservedAt : '',
+    total,
+    counts,
+    categories,
+    issues,
+    providerErrors,
+    truncated: Boolean(payload?.truncated),
+    summaryOnly: !capabilities.length && categories.length > 0,
+    error: call.error || '',
+  }
+}
+
+const capabilityQueries = computed(() =>
+  toolCalls.value
+    .map((call) => toCapabilityQuery(call))
+    .filter((item): item is CapabilityQueryCard => Boolean(item)),
+)
 
 function describeError(value: unknown): string {
   if (typeof value === 'object' && value !== null && 'response' in value) {
@@ -770,6 +882,104 @@ onBeforeUnmount(() => {
         title="网页引用"
       />
 
+      <div v-if="capabilityQueries.length" class="card capability-query-card">
+        <div class="card-head">
+          <h3>能力查询</h3>
+          <span class="muted">
+            platform_capabilities 工具事件 · 原始事件仍保留在时间线中
+          </span>
+        </div>
+        <div
+          v-for="item in capabilityQueries"
+          :key="item.key"
+          class="cap-query"
+        >
+          <div class="cap-query-head">
+            <div class="cap-query-title">
+              <strong>
+                <template v-if="item.query">查询「{{ item.query }}」</template>
+                <template v-else-if="item.category">
+                  类别：{{ capabilityCategoryLabel(item.category) }}
+                </template>
+                <template v-else>全平台能力概览</template>
+              </strong>
+              <span class="muted cap-time">{{ formatDate(item.createdAt) }}</span>
+            </div>
+            <div class="cap-counts">
+              <span class="cap-count available">可用 {{ item.counts.available }}</span>
+              <span class="cap-count degraded">降级 {{ item.counts.degraded }}</span>
+              <span class="cap-count unavailable">不可用 {{ item.counts.unavailable }}</span>
+              <span class="muted">共 {{ item.total }} 项</span>
+              <el-tag v-if="item.truncated" size="small" type="warning" effect="light">
+                已截断
+              </el-tag>
+            </div>
+          </div>
+
+          <div class="cap-query-meta muted">
+            <span v-if="item.category">类别 {{ capabilityCategoryLabel(item.category) }}</span>
+            <span v-if="item.query">关键词 {{ item.query }}</span>
+            <span v-if="item.observedAt">观测 {{ formatDate(item.observedAt) }}</span>
+            <span>工具状态 {{ item.status }}</span>
+          </div>
+
+          <el-alert
+            v-if="item.error"
+            type="error"
+            :closable="false"
+            show-icon
+            :title="item.error"
+          />
+
+          <div v-if="item.providerErrors.length" class="cap-provider-errors">
+            <div class="sub-label">提供方查询失败</div>
+            <div
+              v-for="[name, message] in item.providerErrors"
+              :key="name"
+              class="cap-provider-error"
+            >
+              <span class="mono">{{ capabilityCategoryLabel(name) }}</span>
+              <span>{{ message }}</span>
+            </div>
+          </div>
+
+          <div v-if="item.issues.length" class="cap-issue-list">
+            <div v-for="cap in item.issues" :key="`${cap.category}:${cap.id}`" class="cap-issue">
+              <div class="cap-issue-head">
+                <el-tag
+                  size="small"
+                  :type="cap.status === 'degraded' ? 'warning' : 'danger'"
+                  effect="light"
+                  round
+                >
+                  {{ cap.status === 'degraded' ? '降级' : '不可用' }}
+                </el-tag>
+                <span class="mono">{{ cap.id }}</span>
+                <span>{{ cap.title || cap.description }}</span>
+              </div>
+              <div v-if="cap.reason" class="cap-reason">{{ cap.reason }}</div>
+            </div>
+          </div>
+
+          <div v-else-if="item.summaryOnly" class="cap-category-summary">
+            <span
+              v-for="cat in item.categories"
+              :key="cat.category"
+              class="cap-cat-chip"
+            >
+              {{ capabilityCategoryLabel(cat.category) }} · {{ cat.count }}
+              <span v-if="cat.degraded" class="degraded">降级 {{ cat.degraded }}</span>
+              <span v-if="cat.unavailable" class="unavailable">不可用 {{ cat.unavailable }}</span>
+            </span>
+            <span class="muted">本次查询仅返回类别摘要，选择类别可查看具体原因</span>
+          </div>
+
+          <div v-else class="muted cap-empty-note">
+            未报告降级或不可用能力
+          </div>
+        </div>
+      </div>
+
       <div class="card">
         <el-tabs v-model="activeTab">
           <el-tab-pane :label="`事件时间线 (${events.length})`" name="events">
@@ -931,6 +1141,143 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.capability-query-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cap-query {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 14px;
+  border: 1px solid var(--app-border);
+  border-radius: 10px;
+  background: #fbfcfe;
+}
+
+.cap-query-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cap-query-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cap-time {
+  font-size: 11px;
+}
+
+.cap-counts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.cap-count {
+  padding: 1px 8px;
+  border-radius: 999px;
+  line-height: 18px;
+}
+
+.cap-count.available {
+  color: var(--el-color-success);
+  background: var(--el-color-success-light-9);
+}
+
+.cap-count.degraded {
+  color: var(--el-color-warning);
+  background: var(--el-color-warning-light-9);
+}
+
+.cap-count.unavailable {
+  color: var(--el-color-danger);
+  background: var(--el-color-danger-light-9);
+}
+
+.cap-query-meta {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.cap-provider-errors {
+  font-size: 12px;
+}
+
+.cap-provider-error {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  color: var(--el-color-warning-dark-2);
+}
+
+.cap-issue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cap-issue {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--el-color-warning-light-9);
+}
+
+.cap-issue-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.cap-reason {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+  line-height: 1.6;
+}
+
+.cap-category-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.cap-cat-chip {
+  display: inline-flex;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--el-fill-color-light);
+}
+
+.cap-cat-chip .degraded {
+  color: var(--el-color-warning);
+}
+
+.cap-cat-chip .unavailable {
+  color: var(--el-color-danger);
+}
+
+.cap-empty-note {
+  font-size: 12px;
+}
+
 .summary-card {
   display: flex;
   flex-direction: column;

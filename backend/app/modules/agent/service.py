@@ -26,12 +26,18 @@ from app.modules.agent.schemas import (
     AgentLimits,
     AgentOut,
     AgentPublishOptions,
+    AgentSkillPreview,
+    AgentSystemPreview,
     AgentUpdate,
     AgentValidationResult,
     AgentVersionOut,
     AvailableAgentOut,
 )
 from app.modules.permission.service import PermissionService
+from app.modules.runtime.platform_prompt import (
+    PLATFORM_KERNEL_PROMPT,
+    PLATFORM_KERNEL_VERSION,
+)
 
 ToolCatalog = Callable[[Sequence[str], UserContext], Awaitable[Sequence[ToolDescriptor]]]
 
@@ -278,6 +284,101 @@ class AgentService:
             AgentVersionOut.model_validate(version)
             for version in await self.repo.list_versions(agent_id)
         ]
+
+    async def system_preview(self, agent_id: str, actor: UserContext) -> AgentSystemPreview:
+        """Compose the S0 + developer system message preview from the draft config.
+
+        This is a composition preview only: it does not execute the agent, call
+        tools, or resolve runtime capabilities.
+        """
+
+        agent = await self._get_authorized(agent_id, actor, "agents:read", "read")
+        prompt_error: str | None = None
+        config: AgentConfig | None
+        try:
+            config = AgentConfig.model_validate(agent.draft_config)
+        except PydanticValidationError as exc:
+            config = None
+            prompt_error = "Agent draft config is invalid: " + "; ".join(
+                f"{'.'.join(str(part) for part in item['loc'])}: {item['msg']}"
+                for item in exc.errors()
+            )
+
+        resolved = None
+        if config is not None:
+            try:
+                resolved = await self._prompt_service().resolve(
+                    config.prompt.prompt_id,
+                    config.prompt.version_id,
+                    config.prompt.variables,
+                )
+            except AppError as exc:
+                prompt_error = exc.message
+
+        skills: list[AgentSkillPreview] = []
+        if config is not None and config.skill_names:
+            by_name = {}
+            try:
+                by_name = {
+                    skill.name: skill
+                    for skill in await self._skill_service().list_skills(actor)
+                }
+            except AppError:
+                by_name = {}
+            for name in config.skill_names:
+                found = by_name.get(name)
+                skills.append(
+                    AgentSkillPreview(
+                        name=name,
+                        version=found.current_version if found is not None else None,
+                        declared_version=found.version if found is not None else None,
+                        available=found is not None,
+                    )
+                )
+
+        return AgentSystemPreview(
+            agent_id=agent.id,
+            notice=(
+                "组成预览：按当前已保存的草稿配置拼接平台内核 S0 与开发者 Prompt 层，"
+                "不代表一次实时执行，也不包含运行时按需发现的能力、工具结果或审批状态。"
+            ),
+            kernel_version=PLATFORM_KERNEL_VERSION,
+            kernel_prompt=PLATFORM_KERNEL_PROMPT,
+            prompt_available=resolved is not None,
+            prompt_error=prompt_error,
+            prompt_id=config.prompt.prompt_id if config is not None else None,
+            prompt_version_id=resolved.version_id if resolved is not None else None,
+            prompt_version=resolved.version if resolved is not None else None,
+            system_prompt=resolved.system_prompt if resolved is not None else "",
+            task_prompt=resolved.task_prompt if resolved is not None else "",
+            tool_instructions=resolved.tool_instructions if resolved is not None else "",
+            skills=skills,
+            compiled_preview=self._compose_system_preview(
+                resolved.system_prompt if resolved is not None else None,
+                resolved.task_prompt if resolved is not None else None,
+                resolved.tool_instructions if resolved is not None else None,
+            ),
+        )
+
+    @staticmethod
+    def _compose_system_preview(
+        system_prompt: str | None,
+        task_prompt: str | None,
+        tool_instructions: str | None,
+    ) -> str:
+        preview = PLATFORM_KERNEL_PROMPT
+        if system_prompt is None:
+            return preview
+        sections = (
+            ("## 开发者系统指令（System Prompt）", system_prompt),
+            ("## 当前任务指令（Task Prompt）", task_prompt or ""),
+            ("## 工具使用说明（Tool Instructions）", tool_instructions or ""),
+        )
+        body = "\n\n".join(
+            f"{heading}\n\n{content if content else '（未配置）'}"
+            for heading, content in sections
+        )
+        return f"{preview}\n{body}\n"
 
     # ------------------------------------------------------------------- loader
 

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import os
-from datetime import UTC, datetime
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 
 from fastapi import UploadFile
@@ -13,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.contracts import UserContext
 from app.core.exceptions import (
+    AppError,
     ConflictError,
     NotFoundError,
     PermissionDeniedError,
@@ -23,8 +26,15 @@ from app.modules.agent.models import Agent
 from app.modules.agent.repository import AgentRepository
 from app.modules.agent.service import AgentService
 from app.modules.audit_log.service import AuditService
+from app.modules.execution.models import Artifact
 from app.modules.execution.repository import ExecutionRepository
-from app.modules.execution.schemas import ConversationOut, ExecutionOut, MessageOut, TaskOut
+from app.modules.execution.schemas import (
+    ConversationBranchOut,
+    ConversationOut,
+    ExecutionOut,
+    MessageOut,
+    TaskOut,
+)
 from app.modules.files.paths import normalize_relative, safe_entry, safe_target
 from app.modules.permission.service import PermissionService
 from app.modules.workspace.models import AgentFileRoot, FileRoot
@@ -43,6 +53,25 @@ from app.modules.workspace.schemas import (
 )
 
 _CHUNK_SIZE = 1024 * 1024
+# Attachment markers rendered into user messages by the runtime context.
+_ARTIFACT_MARKER = re.compile(r"artifact_id=([0-9A-Za-z-]+)")
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceFacts:
+    """The file-root workspace visible to one execution, if any.
+
+    ``path`` stays ``None`` whenever the execution, conversation, agent grant
+    or user ACL does not authorize a workspace. Callers must treat that as
+    "unbound" and never fall back to a default directory.
+    """
+
+    path: str | None = None
+    writable: bool = False
+
+    @property
+    def bound(self) -> bool:
+        return self.path is not None
 
 
 class WorkspaceService:
@@ -116,6 +145,65 @@ class WorkspaceService:
         await self._require_agent_root(actor, agent, root, "read")
         return root
 
+    async def resolve_execution_workspace(
+        self,
+        actor: UserContext,
+        execution_id: str,
+        *,
+        agent_id: str | None = None,
+    ) -> WorkspaceFacts:
+        """Resolve the file-root workspace for an execution, fail closed.
+
+        This is the single authorized lookup used by the file tools, the
+        execution runtime and the capability provider: the execution must
+        belong to the caller, its conversation must bind a root, the agent must
+        hold a grant on that root, and the caller must pass the root's ACL.
+        Any missing or revoked link yields an unbound result, never a path.
+        """
+
+        from app.modules.execution.models import AgentExecution, Conversation
+        from app.modules.permission.service import PermissionService
+
+        execution = await self.db.get(AgentExecution, execution_id)
+        if execution is None or not execution.conversation_id:
+            return WorkspaceFacts()
+        if not actor.is_superuser and execution.user_id != actor.user_id:
+            return WorkspaceFacts()
+        conversation = await self.db.get(Conversation, execution.conversation_id)
+        if conversation is None or not conversation.root_id:
+            return WorkspaceFacts()
+        if not actor.is_superuser and conversation.user_id != actor.user_id:
+            return WorkspaceFacts()
+        root = await self.repo.get_root(conversation.root_id)
+        if root is None:
+            return WorkspaceFacts()
+        effective_agent_id = agent_id or execution.agent_id
+        if not effective_agent_id:
+            return WorkspaceFacts()
+        grant = await self.repo.get_agent_root(effective_agent_id, root.id)
+        if grant is None:
+            return WorkspaceFacts()
+        permissions = PermissionService(self.db)
+        if not await permissions.can_access_resource(
+            actor,
+            resource_type="file_root",
+            resource_id=root.id,
+            action="read",
+            owner_id=root.owner_id,
+        ):
+            return WorkspaceFacts()
+        writable = grant.permission == "write" and await permissions.can_access_resource(
+            actor,
+            resource_type="file_root",
+            resource_id=root.id,
+            action="write",
+            owner_id=root.owner_id,
+        )
+        try:
+            return WorkspaceFacts(path=str(self.root_path(root)), writable=writable)
+        except AppError:
+            return WorkspaceFacts()
+
     async def _conversation_for_agent(
         self, actor: UserContext, agent_id: str, conversation_id: str
     ):
@@ -151,6 +239,101 @@ class WorkspaceService:
         conversation = await self._conversation_for_agent(actor, agent_id, conversation_id)
         rows = await self.executions.list_messages(conversation.id, limit=limit)
         return [MessageOut.model_validate(row) for row in rows]
+
+    async def branch_conversation(
+        self,
+        actor: UserContext,
+        agent_id: str,
+        conversation_id: str,
+        *,
+        message_id: str | None = None,
+        title: str | None = None,
+    ) -> ConversationBranchOut:
+        """Fork a conversation's history into a new independently usable chat.
+
+        The source conversation, its messages and its artifacts stay untouched:
+        message rows are recreated with fresh IDs and artifact metadata is
+        duplicated with the same storage key but the branch's conversation ID.
+        """
+
+        source = await self._conversation_for_agent(actor, agent_id, conversation_id)
+        agent = await self._usable_agent(agent_id, actor)
+        if source.root_id:
+            root = await self._root_or_404(source.root_id)
+            await self._require_agent_root(actor, agent, root, "read")
+
+        rows = await self.executions.list_messages_chronological(source.id)
+        if message_id is not None:
+            index = next(
+                (position for position, row in enumerate(rows) if row.id == message_id),
+                None,
+            )
+            if index is None:
+                raise NotFoundError("Message not found in this conversation")
+            prefix = rows[: index + 1]
+        else:
+            prefix = rows
+
+        branch_title = (title or "").strip() or f"{source.title} 分支"[:255]
+        branch = await self.executions.create_conversation(
+            agent_id=source.agent_id,
+            user_id=source.user_id,
+            root_id=source.root_id,
+            title=branch_title,
+            parent_conversation_id=source.id,
+            branch_from_message_id=message_id,
+        )
+
+        # Copy attachment metadata referenced by the prefix so the branch's
+        # markers resolve to artifacts it owns rather than borrowing the source.
+        artifact_ids = {
+            marker
+            for row in prefix
+            for marker in _ARTIFACT_MARKER.findall(row.content)
+        }
+        artifact_map: dict[str, str] = {}
+        if artifact_ids:
+            artifacts = await self.executions.list_artifacts(sorted(artifact_ids))
+            for artifact in artifacts:
+                copy = Artifact(
+                    id=new_id(),
+                    owner_id=artifact.owner_id,
+                    filename=artifact.filename,
+                    content_type=artifact.content_type,
+                    size=artifact.size,
+                    storage_key=artifact.storage_key,
+                    conversation_id=branch.id,
+                )
+                await self.executions.create_artifact(copy)
+                artifact_map[artifact.id] = copy.id
+
+        last_created_at: datetime | None = None
+        for row in prefix:
+            content = row.content
+            if artifact_map:
+                content = _ARTIFACT_MARKER.sub(
+                    lambda match: (
+                        f"artifact_id={artifact_map.get(match.group(1), match.group(1))}"
+                    ),
+                    content,
+                )
+            created_at = row.created_at
+            if last_created_at is not None and created_at <= last_created_at:
+                created_at = last_created_at + timedelta(microseconds=1)
+            last_created_at = created_at
+            await self.executions.add_message(
+                conversation_id=branch.id,
+                role=row.role,
+                content=content,
+                tool_calls=list(row.tool_calls) if row.tool_calls else None,
+                created_at=created_at,
+            )
+
+        await self.db.commit()
+        return ConversationBranchOut(
+            **ConversationOut.model_validate(branch).model_dump(),
+            copied_message_count=len(prefix),
+        )
 
     # ----------------------------------------------------------- executions/tasks
 
@@ -664,4 +847,4 @@ class WorkspaceService:
         await self.db.commit()
 
 
-__all__ = ["WorkspaceService"]
+__all__ = ["WorkspaceFacts", "WorkspaceService"]

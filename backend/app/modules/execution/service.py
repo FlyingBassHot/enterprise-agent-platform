@@ -27,6 +27,7 @@ from app.core.enums import TERMINAL_EXECUTION_STATUSES, ExecutionStatus
 from app.core.exceptions import (
     ConflictError,
     ExecutionError,
+    ModelError,
     NotFoundError,
     PermissionDeniedError,
     ValidationError,
@@ -149,6 +150,23 @@ _RESULT_TO_EXECUTION_STATUS: dict[str, str] = {
 
 def _execution_lock(execution_id: str) -> asyncio.Lock:
     return _EXECUTION_LOCKS.setdefault(execution_id, asyncio.Lock())
+
+
+def _apply_model_override(
+    snapshot: AgentSnapshot, model_config_id: object
+) -> AgentSnapshot:
+    """Return a runtime copy with this execution's model binding applied.
+
+    The published AgentVersion snapshot is immutable: only the in-memory copy
+    handed to the runtime changes, so the pinned version stays reproducible.
+    """
+
+    if not isinstance(model_config_id, str) or not model_config_id:
+        return snapshot
+    if snapshot.model.config_id == model_config_id:
+        return snapshot
+    model = snapshot.model.model_copy(update={"config_id": model_config_id})
+    return snapshot.model_copy(update={"model": model})
 
 
 def _resume_lock(execution_id: str) -> asyncio.Lock:
@@ -560,6 +578,25 @@ class ExecutionService:
 
     # ---------------------------------------------------------------- create run
 
+    async def _validate_model_override(self, model_config_id: str) -> None:
+        """Reject an override the gateway could not resolve at runtime.
+
+        ``ModelService.resolve`` is the same check the runtime performs, so a
+        successful call here means the execution cannot fail later because the
+        config was deleted, disabled, or lost its provider.
+        """
+
+        from app.modules.model.service import ModelService
+
+        model_service = ModelService(self.db)
+        try:
+            await model_service.resolve(model_config_id)
+        except ModelError as exc:
+            # Disabled config/provider is a bad request, not a gateway outage.
+            raise ValidationError(str(exc)) from exc
+        if not await model_service.supports_tools(model_config_id):
+            raise ValidationError("Selected model does not support tool calls")
+
     async def create_execution(
         self, actor: UserContext, payload: ExecutionCreate
     ) -> ExecutionOut:
@@ -586,6 +623,15 @@ class ExecutionService:
                 from app.modules.agent.repository import AgentRepository
 
                 agent_row = await AgentRepository(self.db).get_agent(snapshot.agent_id)
+            if payload.model_config_id:
+                # The override replaces one agent's model binding; workflow and
+                # hybrid runs choose a model per node, so a single execution-wide
+                # override has no well-defined target there.
+                if (snapshot.mode or "agent") != "agent":
+                    raise ValidationError(
+                        "model_config_id is only allowed for agent-mode executions"
+                    )
+                await self._validate_model_override(payload.model_config_id)
             if snapshot.mode in {"workflow", "hybrid"}:
                 if not snapshot.workflow_id:
                     raise ValidationError("Agent workflow mode has no workflow binding")
@@ -598,6 +644,10 @@ class ExecutionService:
                 raise ValidationError("workflow_id is not allowed for agent-mode executions")
         else:
             self._require(actor, "workflows:read")
+            if payload.model_config_id:
+                raise ValidationError(
+                    "model_config_id is only allowed for agent executions"
+                )
             workflow_snapshot = await WorkflowService(self.db).load_published(
                 payload.workflow_id  # type: ignore[arg-type]
             )
@@ -726,6 +776,7 @@ class ExecutionService:
                 "attachments": attachments,
                 "variables": payload.variables,
                 "metadata": payload.metadata,
+                "model_config_id": payload.model_config_id,
                 "root_id": payload.root_id or None,
                 "workflow_id": workflow_snapshot.workflow_id if workflow_snapshot else None,
             },
@@ -1402,7 +1453,15 @@ class ExecutionService:
                     snapshot = await self._pinned_agent_snapshot(
                         loader, execution.agent_id, execution.agent_version_id
                     )
+                    snapshot = _apply_model_override(
+                        snapshot, (execution.input_payload or {}).get("model_config_id")
+                    )
                     conversation_name = snapshot.agent_name
+                    from app.modules.workspace.service import WorkspaceService
+
+                    workspace = await WorkspaceService(
+                        self.db
+                    ).resolve_execution_workspace(actor, execution_id)
                     runtime = RuntimeService(
                         model_gateway=model_gateway,
                         tool_gateway=tool_gateway,
@@ -1425,6 +1484,8 @@ class ExecutionService:
                             history=history,
                             user_text=execution.input_text,
                             variables=(execution.input_payload or {}).get("variables") or {},
+                            workspace_path=workspace.path,
+                            workspace_writable=workspace.writable,
                         )
                     else:
                         result = await runtime.resume(
@@ -1435,6 +1496,8 @@ class ExecutionService:
                             interrupt_id=interrupt_id,
                             extra_iterations=extra_iterations,
                             extra_tokens=extra_tokens,
+                            workspace_path=workspace.path,
+                            workspace_writable=workspace.writable,
                         )
             await self._apply_result(execution_id, result, sink)
             if result.status == "completed" and execution.conversation_id:
@@ -1826,12 +1889,14 @@ class ExecutionService:
             # because the checkpoint still owns that message.
             execution.status = ExecutionStatus.INCOMPLETE.value
             execution.output_text = result.output_text
+            if result.error:
+                execution.error = result.error
             execution.finished_at = _now()
             await self.db.commit()
             await self._sync_workflow_execution(
                 execution_id,
                 "failed",
-                error="execution stopped at the iteration budget",
+                error=result.error or "execution stopped before producing a complete answer",
             )
             await sink.emit(
                 "execution_incomplete",

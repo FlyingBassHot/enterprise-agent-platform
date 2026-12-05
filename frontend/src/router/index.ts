@@ -46,6 +46,12 @@ const router = createRouter({
           meta: { title: '文件根目录', permission: 'agents:write' },
         },
         {
+          path: 'settings/memory',
+          name: 'settings-memory',
+          component: () => import('@/views/settings/MemoryView.vue'),
+          meta: { title: '长期记忆' },
+        },
+        {
           path: 'knowledge',
           name: 'knowledge',
           component: () => import('@/views/knowledge/KnowledgeView.vue'),
@@ -80,6 +86,12 @@ const router = createRouter({
           name: 'tools',
           component: () => import('@/views/tool/ToolListView.vue'),
           meta: { title: '工具管理', permission: 'tools:read' },
+        },
+        {
+          path: 'capabilities',
+          name: 'capabilities',
+          component: () => import('@/views/capability/CapabilityView.vue'),
+          meta: { title: '平台能力', permission: 'tools:read' },
         },
         {
           path: 'workspaces',

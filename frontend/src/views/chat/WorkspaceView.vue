@@ -10,6 +10,7 @@ import ToolCallCard from '@/components/ToolCallCard.vue'
 import ApprovalDialog from '@/components/ApprovalDialog.vue'
 import KnowledgeCitations from '@/components/KnowledgeCitations.vue'
 import WebCitations from '@/components/WebCitations.vue'
+import CanvasPanel from '@/components/CanvasPanel.vue'
 import WorkspaceRootSidebar from '@/components/WorkspaceRootSidebar.vue'
 import WorkspaceFilePreview from '@/components/WorkspaceFilePreview.vue'
 import WorkspaceFileTree from '@/components/WorkspaceFileTree.vue'
@@ -109,6 +110,9 @@ const artifactPanelOpen = ref(false)
 const artifactWidth = ref(560)
 let resizing = false
 
+const canvasOpen = ref(false)
+const canUseCanvas = computed(() => auth.has('tools:execute'))
+
 const messages = ref<ChatMessage[]>([])
 const messagesLoading = ref(false)
 const selectedConversationId = ref('')
@@ -131,6 +135,12 @@ const decisionLoading = ref(false)
 const cancelLoading = ref(false)
 const chatError = ref('')
 const outputWarning = ref('')
+const branching = ref(false)
+const branchLoadingMessageId = ref('')
+const editVisible = ref(false)
+const editTargetId = ref('')
+const editDraft = ref('')
+const editInput = ref<{ focus: () => void } | null>(null)
 const streamSeq = ref(0)
 const assistantDraftId = ref('')
 const chatScroll = ref<HTMLElement | null>(null)
@@ -233,7 +243,21 @@ const canSend = computed(
 )
 
 const composerDisabled = computed(
-  () => !selectedAgent.value || rootUnavailable.value || isActive.value || sending.value,
+  () =>
+    !selectedAgent.value ||
+    rootUnavailable.value ||
+    isActive.value ||
+    sending.value ||
+    branching.value,
+)
+
+const messageActionsDisabled = computed(
+  () =>
+    !selectedConversation.value ||
+    messagesLoading.value ||
+    isActive.value ||
+    sending.value ||
+    branching.value,
 )
 
 function describeError(value: unknown): string {
@@ -702,6 +726,7 @@ function selectFile(payload: {
   entry: FileRootEntry
 }) {
   previewFile.value = payload
+  canvasOpen.value = false
 }
 
 function selectTreeFile(entry: FileRootEntry) {
@@ -1018,6 +1043,14 @@ function handleStreamEvent(event: ExecutionEventDto) {
         : `模型输出达到上限${maxTokens}，工具参数或正文可能被截断。请提高 Agent 的 max_tokens 或缩小内容后重试。`
       break
     }
+    case 'model_empty_response':
+      liveStatus.value = 'running'
+      if (!payload.retry) {
+        chatError.value = String(
+          payload.message || '模型未返回有效回答；本轮未完成，可直接发送下一条消息继续。',
+        )
+      }
+      break
     case 'tool_call_started':
       liveStatus.value = 'running'
       upsertTool(payload, false)
@@ -1073,6 +1106,10 @@ function handleStreamEvent(event: ExecutionEventDto) {
     }
     case 'execution_incomplete': {
       stopDraftStreaming()
+      const stopReason = String(payload.stop_reason || '')
+      if (stopReason === 'empty_response' && !chatError.value) {
+        chatError.value = '模型未返回有效回答；本轮未完成，可直接发送下一条消息继续。'
+      }
       if (execution.value) {
         execution.value = {
           ...execution.value,
@@ -1167,6 +1204,163 @@ async function send() {
     }
   } finally {
     sending.value = false
+  }
+}
+
+function isLocalMessage(message: ChatMessage): boolean {
+  return (
+    message.id.startsWith('local-') ||
+    Boolean(message.streaming) ||
+    Boolean(message.pending)
+  )
+}
+
+function messageIndex(message: ChatMessage): number {
+  return messages.value.findIndex((item) => item.id === message.id)
+}
+
+function precedingUserMessage(message: ChatMessage): ChatMessage | null {
+  const index = messageIndex(message)
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const candidate = messages.value[cursor]
+    if (candidate.role === 'user' && !isLocalMessage(candidate)) return candidate
+  }
+  return null
+}
+
+function canBranchMessage(message: ChatMessage): boolean {
+  if (!selectedConversationId.value || !selectedConversation.value) return false
+  if (isLocalMessage(message)) return false
+  if (message.role === 'user') return true
+  if (message.role === 'assistant') return precedingUserMessage(message) !== null
+  return false
+}
+
+function branchTitle(suffix: string): string {
+  const source = selectedConversation.value?.title?.trim() || '会话'
+  return `${source} · ${suffix}`.slice(0, 255)
+}
+
+async function branchAndSend(
+  requestAgentId: string,
+  sourceConversationId: string,
+  branchPointId: string | null,
+  text: string,
+  title: string,
+): Promise<boolean> {
+  const content = text.trim()
+  if (!requestAgentId || !sourceConversationId || !content) return false
+  if (isActive.value || sending.value) return false
+  branching.value = true
+  chatError.value = ''
+  try {
+    const sourceRootId =
+      selectedConversation.value?.id === sourceConversationId
+        ? selectedConversation.value.root_id
+        : null
+    const branchMessageId =
+      branchPointId && !branchPointId.startsWith('local-') ? branchPointId : null
+    // A null branch point means the target is the first message: start a fresh
+    // conversation instead of copying the source history.
+    const conversation = branchMessageId
+      ? await workspaceApi.branchConversation(requestAgentId, sourceConversationId, {
+          message_id: branchMessageId,
+          title,
+        })
+      : await workspaceApi.createConversation(requestAgentId, {
+          title,
+          root_id: sourceRootId,
+        })
+    if (requestAgentId !== agentId.value) return false
+    // Abort if the user switched conversations while the branch was created.
+    if (selectedConversationId.value !== sourceConversationId) return false
+    conversations.value = [
+      conversation,
+      ...conversations.value.filter((item) => item.id !== conversation.id),
+    ]
+    await selectConversation(conversation, true)
+    if (
+      requestAgentId !== agentId.value ||
+      selectedConversationId.value !== conversation.id
+    ) {
+      return false
+    }
+    void loadConversations()
+    draft.value = content
+    await send()
+    return true
+  } catch (err) {
+    if (requestAgentId === agentId.value) chatError.value = describeError(err)
+    return false
+  } finally {
+    branching.value = false
+  }
+}
+
+function openEditDialog(message: ChatMessage) {
+  if (
+    messageActionsDisabled.value ||
+    !canBranchMessage(message) ||
+    message.role !== 'user'
+  ) {
+    return
+  }
+  editTargetId.value = message.id
+  editDraft.value = message.content
+  editVisible.value = true
+  void nextTick(() => editInput.value?.focus())
+}
+
+function resetEditDialog() {
+  editTargetId.value = ''
+  editDraft.value = ''
+}
+
+async function submitEdit() {
+  if (branching.value) return
+  const target = messages.value.find((item) => item.id === editTargetId.value)
+  if (!target) return
+  const text = editDraft.value.trim()
+  if (!text) {
+    ElMessage.warning('消息内容不能为空')
+    return
+  }
+  const index = messageIndex(target)
+  if (index < 0) return
+  // Copy history strictly before the edited user message so the original
+  // message is never duplicated in the branch.
+  const branchPointId = index > 0 ? messages.value[index - 1].id : null
+  const ok = await branchAndSend(
+    agentId.value,
+    selectedConversationId.value,
+    branchPointId,
+    text,
+    branchTitle('编辑分支'),
+  )
+  if (ok) {
+    editVisible.value = false
+    resetEditDialog()
+  }
+}
+
+async function regenerate(message: ChatMessage) {
+  if (messageActionsDisabled.value || message.role !== 'assistant') return
+  const userMessage = precedingUserMessage(message)
+  if (!userMessage) return
+  const userIndex = messageIndex(userMessage)
+  if (userIndex < 0) return
+  const branchPointId = userIndex > 0 ? messages.value[userIndex - 1].id : null
+  branchLoadingMessageId.value = message.id
+  try {
+    await branchAndSend(
+      agentId.value,
+      selectedConversationId.value,
+      branchPointId,
+      userMessage.content,
+      branchTitle('重新生成'),
+    )
+  } finally {
+    branchLoadingMessageId.value = ''
   }
 }
 
@@ -1390,6 +1584,15 @@ onMounted(async () => {
           </div>
           <div class="chat-head-right">
             <StatusTag v-if="status" :status="status" />
+            <el-button
+              v-if="canUseCanvas"
+              size="small"
+              plain
+              :type="canvasOpen ? 'primary' : undefined"
+              @click="canvasOpen = !canvasOpen"
+            >
+              Canvas
+            </el-button>
           </div>
         </div>
 
@@ -1472,6 +1675,27 @@ onMounted(async () => {
                     @open="openArtifact"
                   />
                 </div>
+              </template>
+              <template v-if="canBranchMessage(message)" #actions>
+                <el-button
+                  v-if="message.role === 'user'"
+                  link
+                  size="small"
+                  :disabled="messageActionsDisabled"
+                  @click="openEditDialog(message)"
+                >
+                  编辑并分支
+                </el-button>
+                <el-button
+                  v-else-if="message.role === 'assistant'"
+                  link
+                  size="small"
+                  :loading="branchLoadingMessageId === message.id"
+                  :disabled="messageActionsDisabled"
+                  @click="regenerate(message)"
+                >
+                  重新生成
+                </el-button>
               </template>
             </MessageBubble>
 
@@ -1567,7 +1791,12 @@ onMounted(async () => {
                 <template v-else>Enter 发送 · Shift+Enter 换行</template>
               </span>
             </div>
-            <el-button type="primary" :loading="sending" :disabled="!canSend" @click="send">
+            <el-button
+              type="primary"
+              :loading="sending"
+              :disabled="!canSend || branching"
+              @click="send"
+            >
               <el-icon><Promotion /></el-icon>
               发送
             </el-button>
@@ -1575,7 +1804,11 @@ onMounted(async () => {
         </div>
       </section>
 
-      <aside v-if="artifactPanelOpen && activeArtifact" class="workspace-right artifact-panel">
+      <aside v-if="canvasOpen && canUseCanvas" class="workspace-right canvas-open">
+        <CanvasPanel @close="canvasOpen = false" />
+      </aside>
+
+      <aside v-else-if="artifactPanelOpen && activeArtifact" class="workspace-right artifact-panel">
         <div
           class="artifact-resizer"
           title="拖动调整宽度"
@@ -1630,7 +1863,6 @@ onMounted(async () => {
             <button
               type="button"
               role="tab"
-              class="right-tab"
               :aria-selected="false"
               :disabled="!readyArtifacts.length"
               :title="readyArtifacts.length ? '打开成果预览' : '暂无成果文件'"
@@ -1648,51 +1880,54 @@ onMounted(async () => {
             title="刷新会话"
             @click="refreshWorkspace"
           />
-        </div>
-
-        <div v-if="rightTab === 'files' && activeRoot" class="right-files">
-          <div class="right-tree">
-            <WorkspaceFileTree
-              :agent-id="agentId"
-              :root-id="activeRoot.id"
-              :root-name="activeRoot.name"
-              @select-file="selectTreeFile"
-            />
           </div>
-          <div class="right-preview">
-            <WorkspaceFilePreview
-              v-if="previewFile"
-              :agent-id="agentId"
-              :root-id="previewFile.rootId"
-              :root-name="previewFile.rootName"
-              :file="previewFile.entry"
-              @close="previewFile = null"
-            />
-            <div v-else class="preview-empty">
-              点击上方文件查看内容，支持下载。
+
+          <div v-if="rightTab === 'files' && activeRoot" class="right-files">
+            <div class="right-tree">
+              <WorkspaceFileTree
+                :agent-id="agentId"
+                :root-id="activeRoot.id"
+                :root-name="activeRoot.name"
+                @select-file="selectTreeFile"
+              />
+            </div>
+            <div class="right-preview">
+              <WorkspaceFilePreview
+                v-if="previewFile"
+                :agent-id="agentId"
+                :root-id="previewFile.rootId"
+                :root-name="previewFile.rootName"
+                :file="previewFile.entry"
+                @close="previewFile = null"
+              />
+              <div v-else class="preview-empty">
+                点击上方文件查看内容，支持下载。
+              </div>
             </div>
           </div>
-        </div>
 
-        <div v-else class="right-body">
-          <div v-if="!recentSessions.length" class="empty-hint">
-            该 Agent 还没有会话，发送第一条消息即可创建。
+          <div v-else class="right-body">
+            <div v-if="!recentSessions.length" class="empty-hint">
+              该 Agent 还没有会话，发送第一条消息即可创建。
+            </div>
+            <button
+              v-for="session in recentSessions"
+              :key="session.id"
+              type="button"
+              class="recent-session"
+              :class="{ active: session.id === selectedConversationId }"
+              @click="selectConversation(session)"
+            >
+              <span class="recent-title">
+                {{ session.title || '未命名会话' }}
+                <span v-if="session.parent_conversation_id" class="branch-tag">分支</span>
+              </span>
+              <span class="recent-meta">
+                <span class="recent-root">{{ rootLabel(session.root_id) }}</span>
+                <span>{{ formatDate(session.updated_at) }}</span>
+              </span>
+            </button>
           </div>
-          <button
-            v-for="session in recentSessions"
-            :key="session.id"
-            type="button"
-            class="recent-session"
-            :class="{ active: session.id === selectedConversationId }"
-            @click="selectConversation(session)"
-          >
-            <span class="recent-title">{{ session.title || '未命名会话' }}</span>
-            <span class="recent-meta">
-              <span class="recent-root">{{ rootLabel(session.root_id) }}</span>
-              <span>{{ formatDate(session.updated_at) }}</span>
-            </span>
-          </button>
-        </div>
       </aside>
     </div>
 
@@ -1702,6 +1937,42 @@ onMounted(async () => {
       :loading="decisionLoading"
       @decide="decide"
     />
+
+    <el-dialog
+      v-model="editVisible"
+      title="编辑消息并创建分支"
+      width="min(600px, 92vw)"
+      append-to-body
+      :close-on-click-modal="false"
+      @closed="resetEditDialog"
+    >
+      <p class="edit-hint">
+        将基于这条消息之前的历史创建分支，原会话保持不变；确认后会把修改后的内容作为新消息发送。
+      </p>
+      <el-input
+        ref="editInput"
+        v-model="editDraft"
+        type="textarea"
+        :autosize="{ minRows: 4, maxRows: 10 }"
+        resize="vertical"
+        maxlength="8000"
+        show-word-limit
+        placeholder="修改这条消息后发送"
+        @keydown.ctrl.enter.prevent="submitEdit"
+        @keydown.meta.enter.prevent="submitEdit"
+      />
+      <template #footer>
+        <el-button :disabled="branching" @click="editVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="branching"
+          :disabled="!editDraft.trim()"
+          @click="submitEdit"
+        >
+          发送修改并分支
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -2409,6 +2680,26 @@ onMounted(async () => {
   white-space: nowrap;
 }
 
+.branch-tag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary);
+  font-size: 10px;
+  font-weight: 550;
+  line-height: 16px;
+  vertical-align: 1px;
+}
+
+.edit-hint {
+  margin: 0 0 12px;
+  color: var(--app-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
 .recent-meta {
   display: flex;
   align-items: center;
@@ -2439,6 +2730,18 @@ onMounted(async () => {
 
   .workspace-right {
     display: none;
+  }
+
+  .workspace-right.canvas-open {
+    display: flex;
+    position: fixed;
+    top: 64px;
+    right: 12px;
+    bottom: 12px;
+    width: min(420px, calc(100vw - 24px));
+    z-index: 40;
+    background: var(--app-surface);
+    box-shadow: 0 18px 50px rgba(15, 23, 42, 0.22);
   }
 }
 

@@ -46,24 +46,35 @@ if TYPE_CHECKING:
 
 from app.core.policy import PolicyEffect, decide_tool_approval
 from app.modules.workflow.deep_research import (
+    DEFAULT_FOLLOWUP_QUERIES,
     DEFAULT_MAX_QUERIES,
+    DEFAULT_MAX_ROUNDS,
     DEFAULT_MAX_SOURCE_CHARS,
     DEFAULT_MAX_SOURCES,
     DEFAULT_RESULTS_PER_QUERY,
     FETCH_TOOL,
+    MAX_FOLLOWUP_QUERIES,
     MAX_QUERIES,
+    MAX_ROUNDS,
     MAX_SOURCES,
+    MIN_FOLLOWUP_QUERIES,
     MIN_QUERIES,
+    MIN_ROUNDS,
     SEARCH_TOOL,
-    ResearchSource,
-    build_source,
+    citation_check,
     citation_payload,
+    citation_retry_messages,
     format_report,
+    gap_analysis_messages,
+    merge_candidates,
     normalize_search_results,
+    parse_gap_plan,
     parse_query_plan,
     planning_messages,
-    rank_candidates,
     research_tool_call_id,
+    select_prefetch_candidates,
+    select_quality_sources,
+    sources_from_entries,
     synthesis_messages,
 )
 
@@ -88,6 +99,7 @@ class WorkflowState(TypedDict, total=False):
     last_condition: bool | None
     citations: list[dict[str, Any]]
     node_outputs: dict[str, Any]
+    node_payloads: dict[str, dict[str, Any]]
     last_step_output: Any
 
 
@@ -99,6 +111,7 @@ class _Outcome:
     citations: list[dict[str, Any]] | None = None
     last_condition: bool | None = None
     final_output: str | None = None
+    payload: dict[str, Any] | None = None
     status: str = "success"
 
 
@@ -1039,6 +1052,187 @@ class _WorkflowExecutor:
             citations=citations,
         )
 
+    async def _research_search_round(
+        self,
+        node: WorkflowNode,
+        descriptor: Any,
+        queries: Sequence[str],
+        *,
+        round_number: int,
+        results_per_query: int,
+    ) -> tuple[list[list[dict[str, str]]], list[str]]:
+        async def search(index: int, query: str) -> Any:
+            outcome = await self._with_retry(
+                node,
+                lambda index=index, query=query: self._research_tool_call(
+                    node,
+                    descriptor,
+                    {"query": query, "max_results": results_per_query},
+                    research_tool_call_id(
+                        node.id, f"search:r{round_number}", index, query
+                    ),
+                ),
+            )
+            if not getattr(outcome, "ok", False):
+                return outcome
+            if normalize_search_results(getattr(outcome, "output", None)):
+                return outcome
+            # Search engines occasionally return an empty batch under load or
+            # rate limiting. Retry once with a fresh call id (the first attempt
+            # is already recorded) instead of failing the whole research.
+            await asyncio.sleep(0.8)
+            return await self._with_retry(
+                node,
+                lambda index=index, query=query: self._research_tool_call(
+                    node,
+                    descriptor,
+                    {"query": query, "max_results": results_per_query},
+                    research_tool_call_id(
+                        node.id, f"search-retry:r{round_number}", index, query
+                    ),
+                ),
+            )
+
+        outcomes = await asyncio.gather(
+            *(search(index, query) for index, query in enumerate(queries)),
+            return_exceptions=True,
+        )
+        batches: list[list[dict[str, str]]] = []
+        errors: list[str] = []
+        for query, outcome in zip(queries, outcomes, strict=True):
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            if isinstance(outcome, BaseException):
+                errors.append(f"{query}: {outcome}")
+                await self.sink.emit(
+                    "deep_research_query_failed",
+                    {
+                        "node_id": node.id,
+                        "round": round_number,
+                        "query": query,
+                        "error": str(outcome),
+                    },
+                )
+                continue
+            if not outcome.ok:
+                error = outcome.error or outcome.status
+                errors.append(f"{query}: {error}")
+                await self.sink.emit(
+                    "deep_research_query_failed",
+                    {
+                        "node_id": node.id,
+                        "round": round_number,
+                        "query": query,
+                        "error": error,
+                    },
+                )
+                continue
+            results = normalize_search_results(outcome.output)
+            if results:
+                batches.append(results)
+            else:
+                errors.append(f"{query}: no results")
+        return batches, errors
+
+    async def _research_fetch_round(
+        self,
+        node: WorkflowNode,
+        descriptor: Any,
+        candidates: Sequence[dict[str, Any]],
+        *,
+        round_number: int,
+        max_source_chars: int,
+    ) -> tuple[list[tuple[dict[str, Any], Any]], list[str]]:
+        async def fetch(index: int, candidate: dict[str, Any]) -> Any:
+            return await self._with_retry(
+                node,
+                lambda index=index, candidate=candidate: self._research_tool_call(
+                    node,
+                    descriptor,
+                    {"url": candidate["url"], "max_chars": max_source_chars},
+                    research_tool_call_id(
+                        node.id,
+                        f"fetch:r{round_number}",
+                        index,
+                        candidate["url"],
+                    ),
+                ),
+            )
+
+        outcomes = await asyncio.gather(
+            *(fetch(index, candidate) for index, candidate in enumerate(candidates)),
+            return_exceptions=True,
+        )
+        fetched: list[tuple[dict[str, Any], Any]] = []
+        errors: list[str] = []
+        for candidate, outcome in zip(candidates, outcomes, strict=True):
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            if isinstance(outcome, BaseException):
+                errors.append(f"{candidate['url']}: {outcome}")
+                await self.sink.emit(
+                    "deep_research_source_failed",
+                    {
+                        "node_id": node.id,
+                        "round": round_number,
+                        "url": candidate["url"],
+                        "error": str(outcome),
+                    },
+                )
+                continue
+            if not outcome.ok:
+                error = outcome.error or outcome.status
+                errors.append(f"{candidate['url']}: {error}")
+                await self.sink.emit(
+                    "deep_research_source_failed",
+                    {
+                        "node_id": node.id,
+                        "round": round_number,
+                        "url": candidate["url"],
+                        "error": error,
+                    },
+                )
+                continue
+            fetched.append((candidate, outcome.output))
+        return fetched, errors
+
+    async def _research_gap_chat(
+        self,
+        node: WorkflowNode,
+        *,
+        question: str,
+        previous_queries: Sequence[str],
+        entries: Any,
+        maximum: int,
+        model_config_id: str | None,
+        temperature: float | None,
+        max_tokens: int | None,
+        timeout_seconds: float | None,
+    ) -> Any | None:
+        messages = gap_analysis_messages(
+            question, previous_queries, entries, maximum
+        )
+        try:
+            return await self._with_retry(
+                node,
+                lambda: self._chat(
+                    node=node,
+                    model_config_id=model_config_id,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout_seconds=timeout_seconds,
+                ),
+            )
+        except (GraphBubbleUp, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            await self.sink.emit(
+                "deep_research_gap_failed",
+                {"node_id": node.id, "error": str(exc)},
+            )
+            return None
+
     async def _deep_research(self, node: WorkflowNode, state: WorkflowState) -> _Outcome:
         config = node.config
         variables = dict(state.get("variables") or {})
@@ -1056,6 +1250,20 @@ class _WorkflowExecutor:
             DEFAULT_MAX_QUERIES,
             minimum=MIN_QUERIES,
             maximum=MAX_QUERIES,
+        )
+        max_rounds = _config_int(
+            config,
+            "max_rounds",
+            DEFAULT_MAX_ROUNDS,
+            minimum=MIN_ROUNDS,
+            maximum=MAX_ROUNDS,
+        )
+        followup_queries = _config_int(
+            config,
+            "followup_queries",
+            DEFAULT_FOLLOWUP_QUERIES,
+            minimum=MIN_FOLLOWUP_QUERIES,
+            maximum=MAX_FOLLOWUP_QUERIES,
         )
         results_per_query = _config_int(
             config,
@@ -1127,6 +1335,8 @@ class _WorkflowExecutor:
                 "node_id": node.id,
                 "question": question,
                 "max_queries": max_queries,
+                "max_rounds": max_rounds,
+                "followup_queries": followup_queries,
                 "max_sources": max_sources,
             },
         )
@@ -1161,140 +1371,175 @@ class _WorkflowExecutor:
 
         search_descriptor = available[SEARCH_TOOL]
         fetch_descriptor = available[FETCH_TOOL]
+        initial_queries = list(queries)
+        entries: dict[str, dict[str, Any]] = {}
+        attempted: set[str] = set()
+        used_source_urls: set[str] = set()
+        all_queries = list(initial_queries)
+        rounds_run = 0
 
-        async def search(index: int, query: str) -> Any:
-            return await self._with_retry(
-                node,
-                lambda index=index, query=query: self._research_tool_call(
-                    node,
-                    search_descriptor,
-                    {"query": query, "max_results": results_per_query},
-                    research_tool_call_id(node.id, "search", index, query),
-                ),
+        async def run_round(round_number: int, round_queries: Sequence[str]) -> int:
+            await self.sink.emit(
+                "deep_research_round_started",
+                {
+                    "node_id": node.id,
+                    "round": round_number,
+                    "queries": list(round_queries),
+                },
             )
-
-        search_outcomes = await asyncio.gather(
-            *(search(index, query) for index, query in enumerate(queries)),
-            return_exceptions=True,
-        )
-        batches: list[list[dict[str, str]]] = []
-        search_errors: list[str] = []
-        for query, outcome in zip(queries, search_outcomes, strict=True):
-            if isinstance(outcome, asyncio.CancelledError):
-                raise outcome
-            if isinstance(outcome, BaseException):
-                search_errors.append(f"{query}: {outcome}")
-                await self.sink.emit(
-                    "deep_research_query_failed",
-                    {"node_id": node.id, "query": query, "error": str(outcome)},
-                )
-                continue
-            if not outcome.ok:
-                error = outcome.error or outcome.status
-                search_errors.append(f"{query}: {error}")
-                await self.sink.emit(
-                    "deep_research_query_failed",
-                    {"node_id": node.id, "query": query, "error": error},
-                )
-                continue
-            results = normalize_search_results(outcome.output)
-            if results:
-                batches.append(results)
-            else:
-                search_errors.append(f"{query}: no results")
-
-        if not batches:
-            detail = search_errors[0] if search_errors else "no results"
-            raise RuntimeError(f"deep research search failed: {detail}")
-        candidates = rank_candidates(batches, limit=max_sources)
-        if not candidates:
-            raise RuntimeError("deep research search produced no usable URLs")
-        await self.sink.emit(
-            "deep_research_sources_selected",
-            {
-                "node_id": node.id,
-                "sources": [
-                    {"title": candidate["title"], "url": candidate["url"]}
-                    for candidate in candidates
-                ],
-            },
-        )
-
-        async def fetch(index: int, candidate: dict[str, Any]) -> Any:
-            return await self._with_retry(
+            batches, search_errors = await self._research_search_round(
                 node,
-                lambda index=index, candidate=candidate: self._research_tool_call(
+                search_descriptor,
+                round_queries,
+                round_number=round_number,
+                results_per_query=results_per_query,
+            )
+            if not batches:
+                if round_number == 1:
+                    detail = search_errors[0] if search_errors else "no results"
+                    raise RuntimeError(f"deep research search failed: {detail}")
+                await self.sink.emit(
+                    "deep_research_round_completed",
+                    {
+                        "node_id": node.id,
+                        "round": round_number,
+                        "fetched": 0,
+                        "candidates": len(entries),
+                    },
+                )
+                return 0
+            merge_candidates(entries, batches, round_number=round_number)
+            targets = select_prefetch_candidates(
+                entries.values(), limit=max_sources, exclude=attempted
+            )
+            if targets:
+                attempted.update(target["url"] for target in targets)
+                await self.sink.emit(
+                    "deep_research_sources_selected",
+                    {
+                        "node_id": node.id,
+                        "round": round_number,
+                        "sources": [
+                            {"title": target["title"], "url": target["url"]}
+                            for target in targets
+                        ],
+                    },
+                )
+                fetched, fetch_errors = await self._research_fetch_round(
                     node,
                     fetch_descriptor,
-                    {
-                        "url": candidate["url"],
-                        "max_chars": max_source_chars,
-                    },
-                    research_tool_call_id(
-                        node.id, "fetch", index, candidate["url"]
-                    ),
-                ),
+                    targets,
+                    round_number=round_number,
+                    max_source_chars=max_source_chars,
+                )
+            else:
+                fetched, fetch_errors = [], []
+            fetched_count = 0
+            for candidate, output in fetched:
+                if not isinstance(output, dict):
+                    fetch_errors.append(f"{candidate['url']}: invalid fetch output")
+                    continue
+                text = str(output.get("text") or "").strip()
+                if not text:
+                    fetch_errors.append(f"{candidate['url']}: no extractable text")
+                    continue
+                source_url = str(
+                    output.get("final_url") or output.get("url") or candidate["url"]
+                )
+                entry = entries[candidate["url"]]
+                entry["fetch_attempted"] = True
+                if source_url in used_source_urls:
+                    entry["duplicate"] = True
+                    continue
+                entry["fetch_ok"] = True
+                entry["content"] = text[:max_source_chars]
+                entry["source_url"] = source_url
+                entry["fetch_title"] = str(
+                    output.get("title") or candidate.get("title") or source_url
+                ).strip()
+                used_source_urls.add(source_url)
+                fetched_count += 1
+            await self.sink.emit(
+                "deep_research_round_completed",
+                {
+                    "node_id": node.id,
+                    "round": round_number,
+                    "fetched": fetched_count,
+                    "candidates": len(entries),
+                    "errors": fetch_errors[:5],
+                },
             )
+            return fetched_count
 
-        fetch_outcomes = await asyncio.gather(
-            *(
-                fetch(index, candidate)
-                for index, candidate in enumerate(candidates)
-            ),
-            return_exceptions=True,
+        for round_number in range(1, max_rounds + 1):
+            if round_number > 1:
+                gap_result = await self._research_gap_chat(
+                    node,
+                    question=question,
+                    previous_queries=all_queries,
+                    entries=entries.values(),
+                    maximum=followup_queries,
+                    model_config_id=model_config_id,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout_seconds=timeout_seconds,
+                )
+                if gap_result is None:
+                    break
+                gap_usage = gap_result.usage
+                usage = accumulate_usage(
+                    usage,
+                    gap_usage.prompt_tokens,
+                    gap_usage.completion_tokens,
+                    gap_usage.total_tokens,
+                )
+                followups, missing = parse_gap_plan(
+                    gap_result.message.content or "",
+                    maximum=followup_queries,
+                    exclude=all_queries,
+                )
+                await self.sink.emit(
+                    "deep_research_gap_planned",
+                    {
+                        "node_id": node.id,
+                        "round": round_number,
+                        "missing": missing,
+                        "queries": followups,
+                    },
+                )
+                if not followups:
+                    break
+                all_queries.extend(followups)
+                queries = followups
+            fetched_count = await run_round(round_number, queries)
+            rounds_run = round_number
+            if round_number == 1 and fetched_count == 0:
+                raise RuntimeError(
+                    "deep research could not fetch any source after round 1"
+                )
+            if round_number > 1 and fetched_count == 0:
+                break
+        if rounds_run == 0:
+            raise RuntimeError("deep research did not complete a search round")
+
+        selected = select_quality_sources(entries.values(), limit=max_sources)
+        if not selected:
+            raise RuntimeError("deep research could not fetch any source")
+        sources = sources_from_entries(selected, max_chars=max_source_chars)
+        selected_urls = {entry["url"] for entry in selected}
+        dropped = sum(
+            1
+            for entry in entries.values()
+            if entry.get("fetch_ok") and entry["url"] not in selected_urls
         )
-        sources: list[ResearchSource] = []
-        fetch_errors: list[str] = []
-        for candidate, outcome in zip(candidates, fetch_outcomes, strict=True):
-            if isinstance(outcome, asyncio.CancelledError):
-                raise outcome
-            if isinstance(outcome, BaseException):
-                fetch_errors.append(f"{candidate['url']}: {outcome}")
-                await self.sink.emit(
-                    "deep_research_source_failed",
-                    {
-                        "node_id": node.id,
-                        "url": candidate["url"],
-                        "error": str(outcome),
-                    },
-                )
-                continue
-            if not outcome.ok:
-                error = outcome.error or outcome.status
-                fetch_errors.append(f"{candidate['url']}: {error}")
-                await self.sink.emit(
-                    "deep_research_source_failed",
-                    {"node_id": node.id, "url": candidate["url"], "error": error},
-                )
-                continue
-            source = build_source(
-                len(sources) + 1,
-                candidate,
-                outcome.output,
-                max_chars=max_source_chars,
-            )
-            if source is None:
-                fetch_errors.append(f"{candidate['url']}: no extractable text")
-                await self.sink.emit(
-                    "deep_research_source_failed",
-                    {
-                        "node_id": node.id,
-                        "url": candidate["url"],
-                        "error": "no extractable text",
-                    },
-                )
-                continue
-            sources.append(source)
-
-        if not sources:
-            detail = fetch_errors[0] if fetch_errors else "no readable pages"
-            raise RuntimeError(f"deep research could not fetch any source: {detail}")
         citations = citation_payload(sources)
         await self.sink.emit(
             "deep_research_sources_ready",
             {
                 "node_id": node.id,
                 "count": len(sources),
+                "rounds": rounds_run,
+                "dropped": dropped,
                 "citations": citations,
             },
         )
@@ -1320,6 +1565,37 @@ class _WorkflowExecutor:
         body = (synthesis_result.message.content or "").strip()
         if not body:
             raise RuntimeError("deep research synthesis returned an empty report")
+        check = citation_check(body, len(sources))
+        if not check["valid"]:
+            try:
+                retry_result = await self._with_retry(
+                    node,
+                    lambda: self._chat(
+                        node=node,
+                        model_config_id=model_config_id,
+                        messages=citation_retry_messages(question, sources, body),
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        timeout_seconds=timeout_seconds,
+                    ),
+                )
+            except (GraphBubbleUp, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                check["retry_error"] = str(exc)
+            else:
+                retry_usage = retry_result.usage
+                usage = accumulate_usage(
+                    usage,
+                    retry_usage.prompt_tokens,
+                    retry_usage.completion_tokens,
+                    retry_usage.total_tokens,
+                )
+                retry_body = (retry_result.message.content or "").strip()
+                if retry_body:
+                    body = retry_body
+                check = citation_check(body, len(sources))
+            check["retried"] = True
         report = format_report(body, sources)
         key = _output_key(config, "research_report")
         await self.sink.emit(
@@ -1332,12 +1608,18 @@ class _WorkflowExecutor:
             },
         )
         await self.sink.emit(
+            "deep_research_citation_check",
+            {"node_id": node.id, "citation_check": check},
+        )
+        await self.sink.emit(
             "deep_research_completed",
             {
                 "node_id": node.id,
                 "question": question,
-                "queries": queries,
+                "queries": all_queries,
+                "rounds": rounds_run,
                 "sources": citations,
+                "citation_check": check,
                 "report_chars": len(report),
             },
         )
@@ -1346,6 +1628,7 @@ class _WorkflowExecutor:
             variables={key: report},
             usage=usage,
             citations=citations,
+            payload={"citation_check": check},
         )
 
     async def _condition(self, node: WorkflowNode, state: WorkflowState) -> _Outcome:
@@ -1494,6 +1777,9 @@ class _WorkflowExecutor:
             node_outputs = dict(state.get("node_outputs") or {})
             output = json_safe(outcome.output)
             node_outputs[node.id] = output
+            node_payloads = dict(state.get("node_payloads") or {})
+            if outcome.payload:
+                node_payloads[node.id] = json_safe(outcome.payload)
             citations = list(state.get("citations") or [])
             if outcome.citations:
                 citations.extend(outcome.citations)
@@ -1520,6 +1806,7 @@ class _WorkflowExecutor:
                 "variables": variables,
                 "steps": [*state.get("steps", []), step],
                 "node_outputs": node_outputs,
+                "node_payloads": node_payloads,
                 "citations": citations,
                 "last_step_output": output,
                 "error": None,
