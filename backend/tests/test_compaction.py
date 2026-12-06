@@ -28,6 +28,26 @@ def test_compaction_trigger_matches_reserve_budget() -> None:
     assert should_compact(messages, context_window=120, config=config)
 
 
+def test_previous_summary_is_summarized_again_instead_of_preserved() -> None:
+    messages = _messages()
+    messages.insert(
+        1,
+        {
+            "role": "system",
+            "content": "## Conversation summary\n\nold summary",
+            "metadata": {"compacted": True},
+        },
+    )
+    plan = plan_compaction(
+        messages,
+        context_window=500,
+        config=CompactionConfig(reserve_tokens=100, keep_recent_tokens=10),
+    )
+    assert plan is not None
+    assert [item["content"] for item in plan.leading_system_messages] == ["system prompt"]
+    assert "old summary" in str(plan.messages_to_summarize[0]["content"])
+
+
 def test_plan_never_cuts_at_tool_result_and_keeps_system() -> None:
     plan = plan_compaction(
         _messages(),

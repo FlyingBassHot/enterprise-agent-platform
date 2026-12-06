@@ -36,12 +36,20 @@ from app.core.contracts import (
 )
 from app.core.plan import PLAN_TOOL_NAME, normalize_plan, render_plan_section
 from app.core.policy import PolicyEffect, decide_tool_call
+from app.modules.runtime.compaction import (
+    DEFAULT_KEEP_RECENT_TOKENS,
+    DEFAULT_RESERVE_TOKENS,
+    CompactionConfig,
+    should_compact,
+)
+from app.modules.runtime.compaction import (
+    compact_messages as compact_context,
+)
 from app.modules.runtime.context import (
     AgentState,
     ExecutionSink,
     LLMCallRecord,
     accumulate_usage,
-    compact_messages,
     completion_feedback,
     enforce_token_budget,
     mask_arguments,
@@ -51,6 +59,9 @@ from app.modules.runtime.context import (
     to_chat_messages,
     tool_error_content,
     truncate_tool_output,
+)
+from app.modules.runtime.context import (
+    compact_messages as trim_messages,
 )
 from app.modules.tool.builtin import BASELINE_TOOL_NAMES, SEARCH_TOOL_NAME
 
@@ -338,35 +349,6 @@ def build_agent_graph(
         # content changes when the plan changes, so the prefix stays cacheable.
         messages = sync_plan_message(messages, render_plan_section(plan))
 
-        compacted, saved = compact_messages(
-            messages,
-            budget_chars=int(settings.context_char_budget),
-            keep_recent=int(settings.context_keep_recent_messages),
-        )
-        if saved > 0:
-            await sink.emit(
-                "context_compacted",
-                {
-                    "chars_saved": saved,
-                    "budget_chars": int(settings.context_char_budget),
-                    "messages": len(messages),
-                },
-            )
-        chat_messages = to_chat_messages(compacted)
-        chat_messages.append(
-            ChatMessage(
-                role="system",
-                content=render_platform_context(
-                    user=user,
-                    execution_id=execution_id,
-                    snapshot=snapshot,
-                    memory=state.get("memory_context", ""),
-                    workspace_path=state.get("workspace_path"),
-                    workspace_writable=bool(state.get("workspace_writable")),
-                ),
-            )
-        )
-
         resolved: Any | None = None
         provider = ""
         model_name = ""
@@ -419,6 +401,100 @@ def build_agent_graph(
             - profile.max_output_tokens
             - profile.safety_margin,
         )
+        timeout_seconds = max(
+            1, int(snapshot.timeout_seconds or settings.execution_timeout_seconds)
+        )
+
+        # LLM compaction is the semantic fallback before deterministic tool
+        # result trimming. It replaces the checkpoint transcript so a tool
+        # loop does not pay for the same summary on every step.
+        compaction_usage: dict[str, int] = {}
+        if hard_input_limit > 0:
+            reserve_tokens = min(
+                DEFAULT_RESERVE_TOKENS, max(1024, hard_input_limit // 4)
+            )
+            keep_recent_tokens = min(
+                DEFAULT_KEEP_RECENT_TOKENS, max(512, hard_input_limit // 2)
+            )
+            compaction_config = CompactionConfig(
+                reserve_tokens=reserve_tokens,
+                keep_recent_tokens=keep_recent_tokens,
+                summary_max_tokens=min(2048, max(256, hard_input_limit // 4)),
+            )
+            compaction_window = hard_input_limit + reserve_tokens
+            if should_compact(
+                messages,
+                context_window=compaction_window,
+                config=compaction_config,
+            ):
+                summary_result = None
+                compaction_error: str | None = None
+                try:
+                    async with asyncio.timeout(min(60, timeout_seconds)):
+                        summary_result = await compact_context(
+                            model_gateway,
+                            model_config_id,
+                            messages,
+                            context_window=compaction_window,
+                            config=compaction_config,
+                        )
+                except Exception as exc:  # noqa: BLE001 - fall back to trimming
+                    compaction_error = str(exc)[:300]
+                if summary_result is not None and summary_result.compacted:
+                    messages = summary_result.messages
+                    compaction_usage = dict(summary_result.usage)
+                    await sink.emit(
+                        "context_compacted",
+                        {
+                            "mode": "llm_summary",
+                            "step": steps,
+                            "tokens_before": summary_result.tokens_before,
+                            "tokens_after": summary_result.tokens_after,
+                            "summarized_messages": summary_result.summarized_messages,
+                            "kept_messages": summary_result.kept_messages,
+                            "token_budget": hard_input_limit,
+                            "usage": summary_result.usage,
+                        },
+                    )
+                else:
+                    await sink.emit(
+                        "context_compaction_degraded",
+                        {
+                            "mode": "deterministic_fallback",
+                            "step": steps,
+                            "token_budget": hard_input_limit,
+                            "reason": compaction_error or "summary_not_smaller",
+                        },
+                    )
+
+        compacted, saved = trim_messages(
+            messages,
+            budget_chars=int(settings.context_char_budget),
+            keep_recent=int(settings.context_keep_recent_messages),
+        )
+        if saved > 0:
+            await sink.emit(
+                "context_compacted",
+                {
+                    "chars_saved": saved,
+                    "budget_chars": int(settings.context_char_budget),
+                    "messages": len(messages),
+                },
+            )
+        chat_messages = to_chat_messages(compacted)
+        chat_messages.append(
+            ChatMessage(
+                role="system",
+                content=render_platform_context(
+                    user=user,
+                    execution_id=execution_id,
+                    snapshot=snapshot,
+                    memory=state.get("memory_context", ""),
+                    workspace_path=state.get("workspace_path"),
+                    workspace_writable=bool(state.get("workspace_writable")),
+                ),
+            )
+        )
         fitted_dicts, tokens_saved = enforce_token_budget(
             [message.model_dump(exclude_none=True) for message in chat_messages],
             budget_tokens=hard_input_limit,
@@ -455,14 +531,18 @@ def build_agent_graph(
         chat_messages = to_chat_messages(fitted_dicts)
 
         started = time.perf_counter()
-        usage_before = dict(state.get("usage") or {})
+        usage = accumulate_usage(
+            state.get("usage", {}),
+            int(compaction_usage.get("prompt_tokens", 0)),
+            int(compaction_usage.get("completion_tokens", 0)),
+            int(compaction_usage.get("total_tokens", 0)),
+        )
+        usage_before = dict(usage)
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         finish_reason = "stop"
-        usage = accumulate_usage(state.get("usage", {}), 0, 0, 0)
         call_completion_tokens = 0
         error: str | None = None
-        timeout_seconds = max(1, int(snapshot.timeout_seconds or settings.execution_timeout_seconds))
         reasoning_started: float | None = None
         reasoning_chars = 0
 

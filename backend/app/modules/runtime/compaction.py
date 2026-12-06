@@ -109,7 +109,15 @@ def plan_compaction(
         return None
 
     leading_system = 0
-    while leading_system < len(source) and source[leading_system].get("role") == "system":
+    while leading_system < len(source):
+        message = source[leading_system]
+        if message.get("role") != "system":
+            break
+        # A previous compaction summary is context, not an invariant system
+        # prompt: keep only the real leading prompt and let the next summary
+        # replace the old one instead of accumulating summaries.
+        if (message.get("metadata") or {}).get("compacted"):
+            break
         leading_system += 1
     body = source[leading_system:]
     if len(body) < 2:

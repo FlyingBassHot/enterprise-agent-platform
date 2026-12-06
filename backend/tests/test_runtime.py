@@ -24,6 +24,7 @@ from app.core.contracts import (
 )
 from app.modules.runtime.checkpoint import close_checkpointer, create_checkpointer
 from app.modules.runtime.context import ApprovalHandle, LLMCallRecord
+from app.modules.runtime.graph import build_agent_graph
 from app.modules.runtime.service import RuntimeService
 
 USER = UserContext(
@@ -1104,3 +1105,91 @@ async def test_empty_model_response_ends_incomplete_without_verification_loop(
     assert result.error and "未返回有效回答" in result.error
     assert sink.types().count("model_empty_response") == 2
     assert "verification_started" not in sink.types()
+
+
+class _SmallContextModel(FakeModel):
+    """Scripted model with a tiny window, used to force semantic compaction."""
+
+    def __init__(self, script: Sequence[dict[str, Any]]) -> None:
+        super().__init__(script)
+        self.summary_inputs: list[list[ChatMessage]] = []
+
+    async def resolve(self, model_config_id: str | None) -> ModelConfigResolver:
+        return ModelConfigResolver(
+            config_id=model_config_id or "cccccccc-cccc-cccc-cccc-cccccccccccc",
+            provider_type="mock",
+            provider_name="fake-provider",
+            model="small-context-model",
+            max_tokens=1024,
+            extra={"context_window": 4096},
+        )
+
+    async def chat(self, **kwargs: Any) -> ChatResult:
+        self.summary_inputs.append(list(kwargs["messages"]))
+        return await super().chat(**kwargs)
+
+
+async def test_llm_compaction_replaces_old_transcript_before_the_model_call() -> None:
+    sink = FakeSink()
+    model = _SmallContextModel([{"content": "final answer"}])
+    old_marker = "OLD_MARKER_" + ("x" * 6000)
+    graph = build_agent_graph(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        user=USER,
+        checkpointer=None,
+    )
+    snapshot = make_snapshot(system_prompt="stable system prompt", max_iterations=4)
+    state = {
+        "execution_id": "exec-llm-compaction",
+        "agent_snapshot": snapshot.model_dump(),
+        "messages": [
+            {"role": "system", "content": "stable system prompt"},
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": old_marker},
+            {"role": "user", "content": "second question"},
+            {"role": "assistant", "content": "y" * 6000},
+            {"role": "user", "content": "latest question"},
+        ],
+        "pending_tool_calls": [],
+        "steps": 0,
+        "final_output": None,
+        "error": None,
+        "usage": {},
+        "knowledge_citations": [],
+        "web_citations": [],
+        "tool_descriptors": [],
+        "discovered_tool_names": [],
+        "memory_context": "",
+        "max_iterations": 4,
+        "plan": [],
+        "stop_reason": None,
+        "verification_status": None,
+        "verification_issues": [],
+        "verification_attempts": 0,
+        "tool_call_counts": {},
+        "empty_response_attempts": 0,
+        "empty_response_retry": False,
+        "reasoning_effort_retry": False,
+        "token_budget": None,
+    }
+
+    result = await graph.ainvoke(state)
+
+    assert result["final_output"] == "final answer"
+    assert len(model.summary_inputs) == 1
+    assert any("OLD_MARKER_" in message.content for message in model.summary_inputs[0])
+
+    main_messages = model.calls[0]["messages"]
+    assert any(
+        message.role == "system" and "## Conversation summary" in message.content
+        for message in main_messages
+    )
+    assert not any("OLD_MARKER_" in message.content for message in main_messages)
+    assert result["messages"][1]["content"].startswith("## Conversation summary")
+    compacted_events = [
+        event for event in sink.events if event["type"] == "context_compacted"
+    ]
+    assert len(compacted_events) == 1
+    assert compacted_events[0]["payload"]["mode"] == "llm_summary"
