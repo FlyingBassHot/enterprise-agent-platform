@@ -56,6 +56,7 @@ class CompactionConfig:
 
 @dataclass(frozen=True, slots=True)
 class CompactionPlan:
+    leading_system_messages: list[dict[str, Any]]
     messages_to_summarize: list[dict[str, Any]]
     recent_messages: list[dict[str, Any]]
     tokens_before: int
@@ -136,11 +137,13 @@ def plan_compaction(
     if boundary is None or boundary == 0:
         return None
 
-    prefix = source[: leading_system + boundary]
-    recent = source[leading_system + boundary :]
+    leading_system_messages = source[:leading_system]
+    prefix = body[:boundary]
+    recent = body[boundary:]
     if not prefix or not recent:
         return None
     return CompactionPlan(
+        leading_system_messages=leading_system_messages,
         messages_to_summarize=prefix,
         recent_messages=recent,
         tokens_before=count_messages_tokens(source),
@@ -243,7 +246,11 @@ async def compact_messages(
         "content": "## Conversation summary\n\n" + summary,
         "metadata": {"compacted": True, "source": "compaction"},
     }
-    compacted_messages = [summary_message, *plan.recent_messages]
+    compacted_messages = [
+        *plan.leading_system_messages,
+        summary_message,
+        *plan.recent_messages,
+    ]
     return CompactionResult(
         messages=compacted_messages,
         summary=summary,

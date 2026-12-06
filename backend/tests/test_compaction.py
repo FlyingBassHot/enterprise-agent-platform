@@ -36,7 +36,8 @@ def test_plan_never_cuts_at_tool_result_and_keeps_system() -> None:
     )
     assert plan is not None
     assert plan.recent_messages[0]["role"] != "tool"
-    assert plan.messages_to_summarize[0]["role"] == "system"
+    assert plan.leading_system_messages[0]["role"] == "system"
+    assert plan.messages_to_summarize[0]["role"] != "system"
     assert plan.recent_messages[-1]["content"] == "latest question"
 
 
@@ -75,8 +76,9 @@ async def test_compact_messages_builds_summary_and_recent() -> None:
         config=CompactionConfig(reserve_tokens=100, keep_recent_tokens=10),
     )
     assert result is not None
-    assert result.messages[0]["role"] == "system"
-    assert "Conversation summary" in str(result.messages[0]["content"])
+    assert result.messages[0]["content"] == "system prompt"
+    assert result.messages[1]["role"] == "system"
+    assert "Conversation summary" in str(result.messages[1]["content"])
     assert result.messages[-1]["content"] == "latest question"
     assert result.tokens_after < result.tokens_before
     assert gateway.calls
