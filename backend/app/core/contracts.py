@@ -83,6 +83,9 @@ class ChatResult(BaseModel):
     message: ChatMessage
     finish_reason: str = "stop"
     usage: Usage = Field(default_factory=Usage)
+    # Provider reasoning captured from non-streaming responses. Kept out of
+    # ``message.content`` so it can never be mistaken for an assistant answer.
+    reasoning: str = ""
 
 
 class ModelStreamEvent(BaseModel):

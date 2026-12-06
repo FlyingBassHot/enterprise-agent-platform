@@ -147,6 +147,65 @@ async def test_stream_yields_content_and_usage(monkeypatch: pytest.MonkeyPatch) 
     assert done.usage.total_tokens == 4
 
 
+async def test_stream_keeps_reasoning_out_of_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _provider(
+        monkeypatch,
+        FakeResponse(
+            content_type="text/event-stream",
+            lines=(
+                'data: {"choices": [{"delta": {"reasoning_content": "think "}}]}',
+                'data: {"choices": [{"delta": {"reasoning_content": "harder"}}]}',
+                'data: {"choices": [{"delta": {"content": "answer"}}]}',
+                'data: {"choices": [{"delta": {"tool_calls": [{"index": 0, '
+                '"id": "call_1", "function": {"name": "echo", '
+                '"arguments": "{\\"value\\": 1}"}}]}}]}',
+                'data: {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}',
+                "data: [DONE]",
+            ),
+        ),
+    )
+
+    events = [event async for event in provider.stream_chat(MESSAGES)]
+
+    assert "".join(event.content for event in events if event.kind == "thinking") == (
+        "think harder"
+    )
+    assert "".join(event.content for event in events if event.kind == "delta") == "answer"
+    call = next(event for event in events if event.kind == "tool_call")
+    assert call.tool_call is not None
+    assert call.tool_call.name == "echo"
+    assert call.tool_call.arguments == {"value": 1}
+    assert events[-1].kind == "done"
+    assert events[-1].finish_reason == "tool_calls"
+
+
+async def test_chat_captures_reasoning_without_mixing_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _provider(
+        monkeypatch,
+        FakeResponse(
+            payload={
+                "choices": [
+                    {
+                        "message": {
+                            "content": "final answer",
+                            "reasoning_content": "private trace",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+            }
+        ),
+    )
+
+    result = await provider.chat(MESSAGES)
+
+    assert result.message.content == "final answer"
+    assert result.reasoning == "private trace"
+
+
 async def test_health_rejects_html(monkeypatch: pytest.MonkeyPatch) -> None:
     provider = _provider(
         monkeypatch,

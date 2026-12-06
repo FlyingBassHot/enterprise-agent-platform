@@ -174,6 +174,9 @@ class FakeModel:
         async def generator() -> AsyncIterator[ModelStreamEvent]:
             if self.delay:
                 await asyncio.sleep(self.delay)
+            step = self._step(messages)
+            for piece in step.get("reasoning") or []:
+                yield ModelStreamEvent(kind="thinking", content=piece)
             message = self._compose(messages)
             content = message.content or ""
             for index in range(0, len(content), 5):
@@ -193,9 +196,13 @@ class FakeModel:
 
         return generator()
 
+    def _step(self, messages: Sequence[ChatMessage]) -> dict[str, Any]:
+        index = sum(1 for message in messages if message.role == "assistant")
+        return self.script[min(index, len(self.script) - 1)] if self.script else {"content": ""}
+
     def _compose(self, messages: Sequence[ChatMessage]) -> ChatMessage:
         index = sum(1 for message in messages if message.role == "assistant")
-        step = self.script[min(index, len(self.script) - 1)] if self.script else {"content": ""}
+        step = self._step(messages)
         calls = [
             ToolCall(
                 id=raw.get("id") or f"call_{index}_{position}",
@@ -280,6 +287,116 @@ async def test_agent_completes_without_tools(checkpointer) -> None:
     assert model.calls[0]["messages"][-2].content == "hi there"
     assert model.calls[0]["messages"][-1].role == "system"
     assert "平台上下文" in model.calls[0]["messages"][-1].content
+
+
+async def test_reasoning_streams_separately_from_answer(checkpointer) -> None:
+    sink = FakeSink()
+    long_reasoning = "思" * 5000
+    model = FakeModel(
+        [
+            {
+                "reasoning": ["private thought, ", long_reasoning],
+                "content": "final answer",
+            }
+        ]
+    )
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-reasoning",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="think",
+    )
+
+    assert result.status == "completed"
+    assert result.output_text == "final answer"
+
+    thinking_deltas = [
+        event for event in sink.events if event["type"] == "model_thinking_delta"
+    ]
+    reasoning_text = "".join(event["payload"]["content"] for event in thinking_deltas)
+    assert reasoning_text == f"private thought, {long_reasoning}"
+    assert all(len(event["payload"]["content"]) <= 4000 for event in thinking_deltas)
+    assert all(event["payload"]["step"] == 0 for event in thinking_deltas)
+
+    message_deltas = [
+        "".join(
+            event["payload"]["content"]
+            for event in sink.events
+            if event["type"] == "message_delta"
+        )
+    ][0]
+    assert message_deltas == "final answer"
+    assert "private thought" not in message_deltas
+
+    completed = next(
+        event for event in sink.events if event["type"] == "message_completed"
+    )
+    assert completed["payload"]["content"] == "final answer"
+    assert "private thought" not in completed["payload"]["content"]
+
+    marker = next(
+        event for event in sink.events if event["type"] == "model_thinking_completed"
+    )
+    assert marker["payload"]["chars"] == len(reasoning_text)
+    assert marker["payload"]["duration_ms"] >= 0
+
+    types = sink.types()
+    assert types.index("model_thinking_delta") < types.index("message_delta")
+    assert types.index("model_thinking_completed") < types.index("message_delta")
+    assert types.index("model_thinking_completed") < types.index("llm_call_completed")
+
+
+async def test_reasoning_does_not_become_tool_input(checkpointer) -> None:
+    sink = FakeSink()
+    tools = FakeTools([make_tool("echo", "low")])
+    model = FakeModel(
+        [
+            {
+                "reasoning": ['I should call echo with {"value": 99}'],
+                "tool_calls": [{"name": "echo", "arguments": {"value": 42}}],
+            },
+            {"reasoning": ["The tool returned 42."], "content": "done"},
+        ]
+    )
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-reasoning-tools",
+        snapshot=make_snapshot(tool_names=["echo"]),
+        user=USER,
+        user_text="use the tool",
+    )
+
+    assert result.status == "completed"
+    assert result.output_text == "done"
+    assert len(tools.invocations) == 1
+    assert tools.invocations[0].arguments == {"value": 42}
+    assert "".join(
+        event["payload"]["content"]
+        for event in sink.events
+        if event["type"] == "message_delta"
+    ) == "done"
+    thinking_steps = {
+        event["payload"]["step"]
+        for event in sink.events
+        if event["type"] == "model_thinking_delta"
+    }
+    assert thinking_steps == {0, 1}
+    assert sink.types().index("model_thinking_delta") < sink.types().index(
+        "tool_call_started"
+    )
 
 
 async def test_low_risk_tool_call_executes_and_answers(checkpointer) -> None:

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowLeft, Link, Promotion, Refresh, Upload } from '@element-plus/icons-vue'
@@ -7,7 +7,14 @@ import MessageBubble from '@/components/MessageBubble.vue'
 import ArtifactCard from '@/components/artifacts/ArtifactCard.vue'
 import ArtifactViewer from '@/components/artifacts/ArtifactViewer.vue'
 import AgentThinkingPanel from '@/components/AgentThinkingPanel.vue'
-import type { ThinkingStep } from '@/components/thinking'
+import {
+  appendReasoning,
+  createReasoningState,
+  finishReasoningSegment,
+  resetReasoningState,
+  stopReasoning,
+  type ThinkingStep,
+} from '@/components/thinking'
 import ApprovalDialog from '@/components/ApprovalDialog.vue'
 import KnowledgeCitations from '@/components/KnowledgeCitations.vue'
 import WebCitations from '@/components/WebCitations.vue'
@@ -123,6 +130,8 @@ const executionDetail = ref<ExecutionDetail | null>(null)
 const liveStatus = ref('')
 const thinkingSteps = ref<ThinkingStep[]>([])
 const thinkingHint = ref('')
+const reasoning = reactive(createReasoningState())
+const answering = ref(false)
 const liveUsage = ref<Record<string, number>>({})
 const liveApprovals = ref<LiveApproval[]>([])
 const knowledgeCitations = ref<KnowledgeCitation[]>([])
@@ -208,8 +217,19 @@ const status = computed(
 
 const isActive = computed(() => Boolean(execution.value) && ACTIVE_STATUSES.includes(status.value))
 const hasThinking = computed(
-  () => thinkingSteps.value.length > 0 || isActive.value || Object.keys(liveUsage.value).length > 0,
+  () =>
+    thinkingSteps.value.length > 0 ||
+    reasoning.text.length > 0 ||
+    isActive.value ||
+    Object.keys(liveUsage.value).length > 0,
 )
+
+/** Attach the thinking panel directly above the run's answer, DeepSeek-style. */
+const thinkingAnchorId = computed(() => {
+  if (!hasThinking.value) return ''
+  const last = messages.value[messages.value.length - 1]
+  return last && last.role === 'assistant' ? last.id : ''
+})
 
 const canDecide = computed(() => {
   if (!auth.has('approvals:write')) return false
@@ -574,6 +594,8 @@ function resetLiveState() {
   appliedSeq = 0
   thinkingSteps.value = []
   thinkingHint.value = ''
+  resetReasoningState(reasoning)
+  answering.value = false
   liveUsage.value = {}
   liveApprovals.value = []
   knowledgeCitations.value = []
@@ -1045,6 +1067,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_started':
       liveStatus.value = 'running'
       thinkingHint.value = '正在理解你的问题…'
+      reasoning.stopped = false
       if (!thinkingSteps.value.some((item) => item.id === 'thinking')) {
         thinkingSteps.value.push({
           id: 'thinking',
@@ -1054,9 +1077,24 @@ function handleStreamEvent(event: ExecutionEventDto) {
         })
       }
       break
+    case 'model_thinking_delta': {
+      const content = String(payload.content ?? '')
+      if (!content) break
+      appendReasoning(reasoning, content)
+      break
+    }
+    case 'model_thinking_completed': {
+      const duration = Number(payload.duration_ms)
+      finishReasoningSegment(
+        reasoning,
+        Number.isFinite(duration) ? duration : undefined,
+      )
+      break
+    }
     case 'message_delta': {
       const delta = String(payload.delta ?? payload.content ?? '')
       if (!delta) break
+      answering.value = true
       thinkingHint.value = '正在生成回答…'
       const thinking = thinkingSteps.value.find((item) => item.id === 'thinking')
       if (thinking) thinking.title = '正在生成回答…'
@@ -1145,6 +1183,8 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_completed': {
       stopDraftStreaming()
       thinkingHint.value = ''
+      finishReasoningSegment(reasoning)
+      reasoning.stopped = false
       markThinkingSteps('success')
       mergeUsage(liveUsage.value, payload.usage)
       const output = String(payload.output ?? '')
@@ -1169,6 +1209,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_incomplete': {
       stopDraftStreaming()
       thinkingHint.value = ''
+      stopReasoning(reasoning)
       markThinkingSteps('failed')
       mergeUsage(liveUsage.value, payload.usage)
       const stopReason = String(payload.stop_reason || '')
@@ -1189,6 +1230,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_failed': {
       stopDraftStreaming()
       thinkingHint.value = ''
+      stopReasoning(reasoning)
       markThinkingSteps('failed')
       chatError.value = String(payload.error || '执行失败')
       liveStatus.value = 'failed'
@@ -1198,6 +1240,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_cancelled':
       stopDraftStreaming()
       thinkingHint.value = ''
+      stopReasoning(reasoning)
       markThinkingSteps('failed')
       liveStatus.value = 'cancelled'
       void finalizeExecution('cancelled')
@@ -1522,11 +1565,42 @@ const totalContentLength = computed(() =>
   messages.value.reduce((total, item) => total + item.content.length, 0),
 )
 
-watch([() => messages.value.length, totalContentLength], async () => {
+const chatAtBottom = ref(true)
+const NEAR_BOTTOM = 80
+
+function syncChatPosition(): void {
+  const element = chatScroll.value
+  if (!element) return
+  chatAtBottom.value =
+    element.scrollHeight - element.scrollTop - element.clientHeight <= NEAR_BOTTOM
+}
+
+async function scrollChatToBottom(): Promise<void> {
   await nextTick()
   const element = chatScroll.value
-  if (element) element.scrollTop = element.scrollHeight
+  if (!element) return
+  element.scrollTop = element.scrollHeight
+  chatAtBottom.value = true
+}
+
+watch(
+  () => messages.value.length,
+  () => {
+    chatAtBottom.value = true
+    void scrollChatToBottom()
+  },
+)
+
+watch(totalContentLength, () => {
+  if (chatAtBottom.value) void scrollChatToBottom()
 })
+
+watch(
+  () => reasoning.text.length,
+  () => {
+    if (chatAtBottom.value) void scrollChatToBottom()
+  },
+)
 
 watch(
   () => route.params.agentId,
@@ -1702,7 +1776,12 @@ onMounted(async () => {
           {{ outputWarning }}
         </el-alert>
 
-        <div ref="chatScroll" v-loading="messagesLoading" class="chat-scroll">
+        <div
+          ref="chatScroll"
+          v-loading="messagesLoading"
+          class="chat-scroll"
+          @scroll.passive="syncChatPosition"
+        >
           <div v-if="agentUnavailable" class="empty-agents">
             <el-empty
               :description="
@@ -1729,9 +1808,18 @@ onMounted(async () => {
               </div>
             </div>
 
+            <template v-for="message in messages" :key="message.id">
+              <AgentThinkingPanel
+                v-if="thinkingAnchorId === message.id"
+                :steps="thinkingSteps"
+                :running="isActive"
+                :hint="thinkingHint"
+                :usage="liveUsage"
+                :reasoning="reasoning"
+                :answering="answering"
+              />
+
             <MessageBubble
-              v-for="message in messages"
-              :key="message.id"
               :role="message.role"
               :content="message.content"
               :created-at="message.created_at"
@@ -1770,6 +1858,17 @@ onMounted(async () => {
                 </el-button>
               </template>
             </MessageBubble>
+            </template>
+
+            <AgentThinkingPanel
+              v-if="hasThinking && !thinkingAnchorId"
+              :steps="thinkingSteps"
+              :running="isActive"
+              :hint="thinkingHint"
+              :usage="liveUsage"
+              :reasoning="reasoning"
+              :answering="answering"
+            />
 
             <KnowledgeCitations
               v-if="knowledgeCitations.length"
@@ -1783,14 +1882,6 @@ onMounted(async () => {
               :citations="webCitations"
               title="网页引用"
               compact
-            />
-
-            <AgentThinkingPanel
-              v-if="hasThinking"
-              :steps="thinkingSteps"
-              :running="isActive"
-              :hint="thinkingHint"
-              :usage="liveUsage"
             />
 
             <div v-if="dialogApproval && !approvalDialogVisible" class="approval-prompt">

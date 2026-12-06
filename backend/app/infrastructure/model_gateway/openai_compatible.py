@@ -116,6 +116,7 @@ class OpenAICompatibleProvider(BaseModelProvider):
         return ChatResult(
             message=message,
             finish_reason=choice.get("finish_reason") or "stop",
+            reasoning=str(raw_message.get("reasoning_content") or ""),
             usage=Usage(
                 prompt_tokens=int(usage.get("prompt_tokens") or 0),
                 completion_tokens=int(usage.get("completion_tokens") or 0),

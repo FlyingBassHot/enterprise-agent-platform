@@ -4,7 +4,14 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useExecutionStream, type ExecutionEventDto } from '@shared/composables/useExecutionStream'
 import { formatBytes } from '@shared/utils/format'
-import type { ThinkingStep } from '@shared/components/thinking'
+import {
+  appendReasoning,
+  createReasoningState,
+  finishReasoningSegment,
+  resetReasoningState,
+  stopReasoning,
+  type ThinkingStep,
+} from '@shared/components/thinking'
 import AgentHeader from '@own/components/layout/AgentHeader.vue'
 import AgentSelector from '@own/components/layout/AgentSelector.vue'
 import AppSidebar from '@own/components/layout/AppSidebar.vue'
@@ -195,6 +202,8 @@ const liveStatus = ref('')
 const liveToolCalls = ref<ToolCallView[]>([])
 const thinkingSteps = ref<ThinkingStep[]>([])
 const thinkingHint = ref('')
+const reasoning = reactive(createReasoningState())
+const answering = ref(false)
 const liveUsage = ref<Record<string, number>>({})
 const streamSeq = ref(0)
 const assistantDraftId = ref('')
@@ -471,6 +480,8 @@ function resetLiveState() {
   liveToolCalls.value = []
   thinkingSteps.value = []
   thinkingHint.value = ''
+  resetReasoningState(reasoning)
+  answering.value = false
   liveUsage.value = {}
   assistantDraftId.value = ''
   liveStatus.value = ''
@@ -1140,6 +1151,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_started':
       liveStatus.value = 'running'
       thinkingHint.value = '正在理解你的问题…'
+      reasoning.stopped = false
       if (!thinkingSteps.value.some((item) => item.id === 'thinking')) {
         thinkingSteps.value.push({
           id: 'thinking',
@@ -1151,9 +1163,24 @@ function handleStreamEvent(event: ExecutionEventDto) {
       clearQueuePolling()
       queuePosition.value = null
       break
+    case 'model_thinking_delta': {
+      const content = String(payload.content ?? '')
+      if (!content) break
+      appendReasoning(reasoning, content)
+      break
+    }
+    case 'model_thinking_completed': {
+      const duration = Number(payload.duration_ms)
+      finishReasoningSegment(
+        reasoning,
+        Number.isFinite(duration) ? duration : undefined,
+      )
+      break
+    }
     case 'message_delta': {
       const delta = String(payload.delta ?? payload.content ?? '')
       if (!delta) break
+      answering.value = true
       thinkingHint.value = '正在生成回答…'
       const thinking = thinkingSteps.value.find((item) => item.id === 'thinking')
       if (thinking) thinking.title = '正在生成回答…'
@@ -1206,6 +1233,8 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_completed': {
       stopDraftStreaming()
       thinkingHint.value = ''
+      finishReasoningSegment(reasoning)
+      reasoning.stopped = false
       markThinkingSteps('success')
       mergeUsage(liveUsage.value, payload.usage)
       const output = String(payload.output ?? '')
@@ -1223,6 +1252,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_incomplete':
       stopDraftStreaming()
       thinkingHint.value = ''
+      stopReasoning(reasoning)
       markThinkingSteps('failed')
       mergeUsage(liveUsage.value, payload.usage)
       void finalizeRun('incomplete')
@@ -1230,6 +1260,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_failed':
       stopDraftStreaming()
       thinkingHint.value = ''
+      stopReasoning(reasoning)
       markThinkingSteps('failed')
       chatError.value = String(payload.error || '执行失败')
       void finalizeRun('failed')
@@ -1237,6 +1268,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_cancelled':
       stopDraftStreaming()
       thinkingHint.value = ''
+      stopReasoning(reasoning)
       markThinkingSteps('failed')
       void finalizeRun('cancelled')
       break
@@ -1670,6 +1702,8 @@ onBeforeUnmount(() => {
               :tool-calls="liveToolCalls"
               :thinking-steps="thinkingSteps"
               :thinking-hint="thinkingHint"
+              :reasoning="reasoning"
+              :answering="answering"
               :usage="liveUsage"
               :error="chatAlert"
               @open-artifact="openArtifact"

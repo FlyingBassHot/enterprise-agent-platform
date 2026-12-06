@@ -13,7 +13,7 @@ import json
 import re
 import time
 import weakref
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -65,6 +65,18 @@ _TOOL_SEMAPHORES: weakref.WeakKeyDictionary[Any, asyncio.Semaphore] = (
 _WEB_CITATION_TOOLS = frozenset({"platform_web_search", "platform_web_fetch"})
 _MAX_WEB_CITATIONS = 20
 _MAX_EVENT_OUTPUT_CHARS = 4000
+_MAX_THINKING_EVENT_CHARS = 4000
+
+
+def _thinking_chunks(
+    content: str, limit: int = _MAX_THINKING_EVENT_CHARS
+) -> Iterator[str]:
+    """Split one provider reasoning chunk so no persisted event grows unbounded."""
+
+    for start in range(0, len(content), limit):
+        chunk = content[start : start + limit]
+        if chunk:
+            yield chunk
 
 
 def _event_output_preview(value: Any, limit: int = _MAX_EVENT_OUTPUT_CHARS) -> Any:
@@ -451,6 +463,25 @@ def build_agent_graph(
         call_completion_tokens = 0
         error: str | None = None
         timeout_seconds = max(1, int(snapshot.timeout_seconds or settings.execution_timeout_seconds))
+        reasoning_started: float | None = None
+        reasoning_chars = 0
+
+        async def close_reasoning() -> None:
+            """Close the current reasoning segment with timing for the UI."""
+            nonlocal reasoning_started, reasoning_chars
+            if reasoning_started is None:
+                return
+            await sink.emit(
+                "model_thinking_completed",
+                {
+                    "step": steps,
+                    "chars": reasoning_chars,
+                    "duration_ms": int((time.perf_counter() - reasoning_started) * 1000),
+                },
+            )
+            reasoning_started = None
+            reasoning_chars = 0
+
         try:
             async with asyncio.timeout(timeout_seconds):
                 stream = model_gateway.stream_chat(
@@ -467,15 +498,27 @@ def build_agent_graph(
                     execution_id=execution_id,
                 )
                 async for event in stream:
-                    if event.kind == "delta" and event.content:
+                    if event.kind == "thinking" and event.content:
+                        if reasoning_started is None:
+                            reasoning_started = time.perf_counter()
+                        reasoning_chars += len(event.content)
+                        for chunk in _thinking_chunks(str(event.content)):
+                            await sink.emit(
+                                "model_thinking_delta",
+                                {"content": chunk, "step": steps},
+                            )
+                    elif event.kind == "delta" and event.content:
+                        await close_reasoning()
                         text_parts.append(event.content)
                         await sink.emit(
                             "message_delta",
                             {"content": event.content, "delta": event.content},
                         )
                     elif event.kind == "tool_call" and event.tool_call is not None:
+                        await close_reasoning()
                         tool_calls.append(event.tool_call)
                     elif event.kind == "done":
+                        await close_reasoning()
                         finish_reason = event.finish_reason or finish_reason
                         call_completion_tokens = event.usage.completion_tokens
                         usage = accumulate_usage(
