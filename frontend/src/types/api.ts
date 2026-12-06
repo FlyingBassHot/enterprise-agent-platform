@@ -73,6 +73,16 @@ export interface ModelConfig {
   created_at: string
 }
 
+export interface AvailableModel {
+  id: string
+  name: string
+  display_name: string
+  provider_type: string
+  model_name: string
+  is_default: boolean
+  description: string
+}
+
 export interface ModelHealth {
   ok: boolean
   message: string

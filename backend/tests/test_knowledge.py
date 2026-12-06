@@ -980,3 +980,33 @@ def test_scanned_pdf_uses_real_ocr(monkeypatch: pytest.MonkeyPatch) -> None:
     assert parsed.metadata.get("ocr") is True
     assert parsed.text.strip()
     assert parsed.sections and parsed.sections[0].metadata.get("ocr") is True
+
+
+def test_image_upload_uses_ocr_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Images are a first-class upload type; OCR is the non-vision fallback."""
+
+    import shutil
+
+    if not shutil.which("tesseract"):
+        pytest.skip("tesseract is not installed")
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    monkeypatch.setattr(get_settings(), "ocr_enabled", True)
+    monkeypatch.setattr(get_settings(), "ocr_languages", "eng")
+    image = Image.new("RGB", (900, 220), "white")
+    draw = ImageDraw.Draw(image)
+    font_path = "/usr/share/fonts/liberation/LiberationSans-Regular.ttf"
+    try:
+        font = ImageFont.truetype(font_path, 56)
+    except OSError:
+        pytest.skip("Liberation Sans is not available for a deterministic OCR fixture")
+    draw.text((40, 70), "HELLO IMAGE 123", fill="black", font=font)
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+
+    parsed = parse_document("receipt.png", buffer.getvalue(), "image/png")
+    assert parsed.metadata.get("ocr") is True
+    assert "HELLO" in parsed.text.upper()
+    assert parsed.sections[0].metadata.get("ocr") is True

@@ -227,6 +227,7 @@ class DocumentCapabilityProvider:
         formats = [
             "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
             "odt", "ods", "odp", "rtf", "txt", "md", "csv",
+            "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff",
         ]
         binaries = _binaries("tesseract", "pdftoppm")
         has_binaries = binaries["tesseract"] and binaries["pdftoppm"]

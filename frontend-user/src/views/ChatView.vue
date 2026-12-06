@@ -16,13 +16,14 @@ import FileExplorer from '@own/components/files/FileExplorer.vue'
 import FilePreviewDialog from '@own/components/FilePreviewDialog.vue'
 import QuotaBar from '@own/components/QuotaBar.vue'
 import { describeError } from '@own/api/client'
-import { artifactsApi, executionsApi, filesApi, storageApi, userAgentsApi } from '@own/api/user'
+import { artifactsApi, executionsApi, filesApi, modelsApi, storageApi, userAgentsApi } from '@own/api/user'
 import { useAgentsStore } from '@own/stores/agents'
 import { useAuthStore } from '@own/stores/auth'
 import type {
   AgentSuggestion,
   AgentView,
   ArtifactInfo,
+  AvailableModel,
   ChatMessage,
   ConversationInfo,
   ExecutionInfo,
@@ -70,6 +71,8 @@ const selectedAgent = computed<AgentView | null>(() => agentsStore.byId(agentId.
 
 const conversations = ref<ConversationInfo[]>([])
 const conversationsLoading = ref(false)
+const availableModels = ref<AvailableModel[]>([])
+const selectedModelId = ref('')
 const conversationsError = ref('')
 
 interface WorkspaceFolder {
@@ -490,6 +493,14 @@ function clearChat() {
   activeArtifact.value = null
   rightVisible.value = false
   resetLiveState()
+}
+
+async function loadAvailableModels() {
+  try {
+    availableModels.value = await modelsApi.available()
+  } catch {
+    availableModels.value = []
+  }
 }
 
 async function loadConversations(autoSelect = false) {
@@ -1301,6 +1312,7 @@ async function send() {
       agent_id: requestAgentId,
       conversation_id: conversationId,
       input: text,
+      model_config_id: selectedModelId.value || null,
       artifact_ids: artifactIds,
     })
     if (requestAgentId !== agentId.value) return
@@ -1489,6 +1501,7 @@ watch(
   async (next, previous) => {
     if (next === previous) return
     if (next) persistAgent(next)
+    selectedModelId.value = ''
     clearChat()
     resetRuntimes()
     autoSelectPending = true
@@ -1509,6 +1522,7 @@ onMounted(async () => {
   mediaQuery.addEventListener('change', handleViewportChange)
   window.addEventListener('keydown', handleGlobalKeydown)
   void loadWorkspaceFolders()
+  void loadAvailableModels()
   await ensureDefaultAgent()
   if (agentId.value) {
     await loadConversations(autoSelectPending)
@@ -1577,11 +1591,15 @@ onBeforeUnmount(() => {
           :artifact-count="panelArtifacts.length"
           :right-open="rightVisible"
           :conversation-title="selectedConversation?.title || ''"
+          :models="availableModels"
+          :model-id="selectedModelId"
+          :model-disabled="isActive || sending"
           :loading="agentsStore.loading"
           @open-agents="openAgents"
           @toggle-files="togglePreview"
           @stop="cancelGeneration"
           @open-settings="handleSettings"
+          @update:model-id="selectedModelId = $event"
         />
 
         <button

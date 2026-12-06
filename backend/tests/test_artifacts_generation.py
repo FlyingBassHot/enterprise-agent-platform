@@ -85,6 +85,8 @@ def test_platform_rules_and_artifact_tool_are_builtin() -> None:
         "docx",
         "pdf",
         "xlsx",
+        "csv",
+        "json",
     ]
     assert descriptor.input_schema["required"] == ["filename", "format", "content"]
 
@@ -175,6 +177,44 @@ def test_all_generators_produce_real_files() -> None:
     assert generated_files["md"].decode("utf-8").startswith("# 标题")
     assert b"<h1>" in generated_files["html"]
 
+
+
+
+def test_csv_and_json_generators_roundtrip() -> None:
+    csv_artifact = generate_artifact(
+        "csv",
+        {"headers": ["名称", "数量"], "rows": [["项目A", 3], ["项目B", None]]},
+    )
+    assert csv_artifact.mime_type.startswith("text/csv")
+    assert csv_artifact.data.decode("utf-8") == "名称,数量\n项目A,3\n项目B,\n"
+
+    json_artifact = generate_artifact(
+        "json",
+        {"value": {"ok": True, "items": ["甲", 2]}},
+    )
+    assert json_artifact.mime_type.startswith("application/json")
+    assert '"甲"' in json_artifact.data.decode("utf-8")
+
+
+
+def test_chart_renders_to_png_and_into_documents() -> None:
+    from app.modules.execution.generators.charts import render_chart_png
+
+    chart = {
+        "kind": "bar",
+        "title": "销售额趋势",
+        "labels": ["一月", "二月", "三月"],
+        "values": [120, 180, 150],
+    }
+    png = render_chart_png(chart)
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+
+    content = {
+        "title": "销售分析报告",
+        "sections": [{"heading": "趋势", "chart": chart}],
+    }
+    assert generate_artifact("pdf", content).data.startswith(b"%PDF")
+    assert generate_artifact("docx", content).data.startswith(b"PK")
 
 async def test_artifact_manager_persists_and_emits_events(
     client: AsyncClient, admin: dict[str, str], db: AsyncSession

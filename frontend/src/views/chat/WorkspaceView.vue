@@ -20,6 +20,7 @@ import {
   approvalsApi,
   artifactsApi,
   executionsApi,
+  modelsApi,
   workspaceApi,
 } from '@/api/platform'
 import { useExecutionStream, type ExecutionEventDto } from '@/composables/useExecutionStream'
@@ -27,6 +28,7 @@ import { useAuthStore } from '@/stores/auth'
 import type {
   ApprovalInfo,
   ArtifactInfo,
+  AvailableModel,
   ConversationInfo,
   ExecutionDetail,
   ExecutionInfo,
@@ -78,6 +80,8 @@ const agentId = computed(() => String(route.params.agentId || ''))
 const agents = ref<WorkspaceAgentInfo[]>([])
 const agentsLoading = ref(false)
 const agentsError = ref('')
+const availableModels = ref<AvailableModel[]>([])
+const selectedModelId = ref('')
 
 const conversations = ref<ConversationInfo[]>([])
 const conversationsLoading = ref(false)
@@ -302,6 +306,15 @@ function usageFrom(value: unknown): Record<string, number> {
 
 function mergeUsage(target: Record<string, number>, value: unknown): void {
   for (const [key, parsed] of Object.entries(usageFrom(value))) target[key] = parsed
+}
+
+async function loadAvailableModels() {
+  try {
+    availableModels.value = await modelsApi.available()
+  } catch {
+    // The selector is optional; an Agent-specific model remains the default.
+    availableModels.value = []
+  }
 }
 
 async function loadAgents() {
@@ -1233,6 +1246,7 @@ async function send() {
       root_id: requestRootId || null,
       input: text,
       conversation_id: requestConversationId || null,
+      model_config_id: selectedModelId.value || null,
       artifact_ids: artifactIds,
     })
     if (requestAgentId !== agentId.value) return
@@ -1529,6 +1543,7 @@ watch(
     previewFile.value = null
     closeArtifact()
     conversationArtifacts.value = []
+    selectedModelId.value = ''
     await loadAgents()
     if (selectedAgent.value) {
       await loadConversations()
@@ -1549,6 +1564,7 @@ watch(
 )
 
 onMounted(async () => {
+  void loadAvailableModels()
   await loadAgents()
   if (selectedAgent.value) {
     await loadConversations()
@@ -1818,6 +1834,25 @@ onMounted(async () => {
           />
           <div class="composer-actions">
             <div class="composer-left">
+              <el-select
+                v-if="availableModels.length"
+                v-model="selectedModelId"
+                class="model-select"
+                size="small"
+                clearable
+                placeholder="Agent 默认模型"
+                :disabled="isActive || sending"
+              >
+                <el-option
+                  v-for="model in availableModels"
+                  :key="model.id"
+                  :label="model.display_name || model.name"
+                  :value="model.id"
+                >
+                  <span>{{ model.display_name || model.name }}</span>
+                  <span class="model-option-meta">{{ model.provider_type }} · {{ model.model_name }}</span>
+                </el-option>
+              </el-select>
               <input
                 ref="fileInput"
                 type="file"
@@ -2266,8 +2301,19 @@ onMounted(async () => {
 .composer-left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
+}
+
+.model-select {
+  width: 168px;
+}
+
+.model-option-meta {
+  float: right;
+  margin-left: 18px;
+  color: var(--app-muted);
+  font-size: 11px;
 }
 
 .hidden-input {

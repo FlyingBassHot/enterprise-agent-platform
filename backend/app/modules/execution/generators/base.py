@@ -25,6 +25,8 @@ FORMAT_MIME_TYPES: dict[str, str] = {
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "pdf": "application/pdf",
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "csv": "text/csv; charset=utf-8",
+    "json": "application/json; charset=utf-8",
 }
 
 FORMAT_EXTENSIONS: dict[str, str] = {
@@ -33,6 +35,8 @@ FORMAT_EXTENSIONS: dict[str, str] = {
     "docx": ".docx",
     "pdf": ".pdf",
     "xlsx": ".xlsx",
+    "csv": ".csv",
+    "json": ".json",
 }
 
 _IMAGE = {
@@ -69,6 +73,31 @@ _TABLE = {
     "additionalProperties": False,
 }
 
+_CHART = {
+    "type": "object",
+    "properties": {
+        "kind": {"type": "string", "enum": ["bar", "line"]},
+        "title": {"type": "string", "maxLength": 500},
+        "labels": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": {"type": "string", "maxLength": 200},
+        },
+        "values": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": {"type": "number"},
+        },
+        "width_inches": {"type": "number", "minimum": 2, "maximum": 9},
+        "height_inches": {"type": "number", "minimum": 1.5, "maximum": 6},
+        "caption": {"type": "string", "maxLength": 500},
+    },
+    "required": ["labels", "values"],
+    "additionalProperties": False,
+}
+
 _DOCUMENT_SECTION = {
     "type": "object",
     "properties": {
@@ -81,6 +110,7 @@ _DOCUMENT_SECTION = {
         },
         "table": _TABLE,
         "image": _IMAGE,
+        "chart": _CHART,
     },
     "additionalProperties": False,
 }
@@ -192,6 +222,13 @@ CONTENT_SCHEMAS: dict[str, dict[str, Any]] = {
     "docx": _DOCUMENT,
     "pdf": _DOCUMENT,
     "xlsx": _XLSX,
+    "csv": _TABLE,
+    "json": {
+        "type": "object",
+        "properties": {"value": {}},
+        "required": ["value"],
+        "additionalProperties": False,
+    },
 }
 
 

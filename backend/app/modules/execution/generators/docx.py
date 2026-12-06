@@ -102,6 +102,24 @@ def generate_docx(content: dict[str, Any]) -> GeneratedArtifact:
                 for column in range(width):
                     value = row[column] if column < len(row) else ""
                     grid.rows[row_index].cells[column].text = "" if value is None else str(value)
+        chart = section.get("chart")
+        if chart:
+            from app.modules.execution.generators.charts import render_chart_png
+
+            chart_bytes = render_chart_png(chart)
+            chart_width = Inches(float(chart.get("width_inches") or 7))
+            page = doc.sections[0]
+            if page.page_width and page.left_margin is not None and page.right_margin is not None:
+                chart_width = min(
+                    chart_width, page.page_width - page.left_margin - page.right_margin
+                )
+            doc.add_picture(BytesIO(chart_bytes), width=chart_width)
+            caption = str(chart.get("caption") or chart.get("title") or "").strip()
+            if caption:
+                paragraph = doc.add_paragraph(caption)
+                paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                for run in paragraph.runs:
+                    run.italic = True
         image = section.get("image")
         if image:
             data, _ = _decode_image(str(image["data"]))

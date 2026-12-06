@@ -51,6 +51,11 @@ DOCUMENT_KINDS = {
     "ods",
     "odp",
     "rtf",
+    "png",
+    "jpg",
+    "webp",
+    "bmp",
+    "tiff",
 }
 DEFAULT_MAX_CHARS = 8000
 DEFAULT_PARSE_CHARS = 12000

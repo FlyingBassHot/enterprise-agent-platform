@@ -8,6 +8,7 @@ import type {
   AgentSystemPreview,
   AgentValidation,
   AgentVersion,
+  AvailableModel,
   ModelConfig,
   ModelHealth,
   ModelProvider,
@@ -131,6 +132,7 @@ export const modelsApi = {
     client.patch<ModelProvider>(`/model-providers/${id}`, payload).then((r) => r.data),
   removeProvider: (id: string) => client.delete(`/model-providers/${id}`),
   configs: () => client.get<ModelConfig[]>('/model-configs').then((r) => r.data),
+  available: () => client.get<AvailableModel[]>('/model-configs/available').then((r) => r.data),
   createConfig: (payload: Record<string, unknown>) =>
     client.post<ModelConfig>('/model-configs', payload).then((r) => r.data),
   updateConfig: (id: string, payload: Record<string, unknown>) =>
@@ -175,6 +177,7 @@ export const executionsApi = {
     root_id?: string | null
     input: string
     conversation_id?: string | null
+    model_config_id?: string | null
     artifact_ids?: string[]
     variables?: Record<string, unknown>
     metadata?: Record<string, unknown>

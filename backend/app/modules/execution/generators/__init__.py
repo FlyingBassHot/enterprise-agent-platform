@@ -16,10 +16,15 @@ from app.modules.execution.generators.base import (
 )
 from app.modules.execution.generators.docx import generate_docx
 from app.modules.execution.generators.pdf import generate_pdf
-from app.modules.execution.generators.text import generate_html, generate_markdown
+from app.modules.execution.generators.text import (
+    generate_csv,
+    generate_html,
+    generate_json,
+    generate_markdown,
+)
 from app.modules.execution.generators.xlsx import generate_xlsx
 
-SUPPORTED_FORMATS = ("md", "html", "docx", "pdf", "xlsx")
+SUPPORTED_FORMATS = ("md", "html", "docx", "pdf", "xlsx", "csv", "json")
 
 _GENERATORS: dict[str, Callable[[dict[str, Any]], GeneratedArtifact]] = {
     "md": generate_markdown,
@@ -27,6 +32,8 @@ _GENERATORS: dict[str, Callable[[dict[str, Any]], GeneratedArtifact]] = {
     "docx": generate_docx,
     "pdf": generate_pdf,
     "xlsx": generate_xlsx,
+    "csv": generate_csv,
+    "json": generate_json,
 }
 
 

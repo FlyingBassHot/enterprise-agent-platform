@@ -29,3 +29,41 @@ def generate_html(content: dict[str, Any]) -> GeneratedArtifact:
         mime_type=FORMAT_MIME_TYPES["html"],
         extension=".html",
     )
+
+
+def generate_csv(content: dict[str, Any]) -> GeneratedArtifact:
+    import csv
+    import io
+
+    validate_content("csv", content)
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer, lineterminator="\n")
+    if content["headers"]:
+        writer.writerow([_csv_value(item) for item in content["headers"]])
+    for row in content["rows"]:
+        writer.writerow([_csv_value(item) for item in row])
+    return GeneratedArtifact(
+        data=buffer.getvalue().encode("utf-8"),
+        mime_type=FORMAT_MIME_TYPES["csv"],
+        extension=".csv",
+    )
+
+
+def generate_json(content: dict[str, Any]) -> GeneratedArtifact:
+    import json
+
+    validate_content("json", content)
+    text = json.dumps(content["value"], ensure_ascii=False, indent=2, default=str)
+    return GeneratedArtifact(
+        data=(text + "\n").encode("utf-8"),
+        mime_type=FORMAT_MIME_TYPES["json"],
+        extension=".json",
+    )
+
+
+def _csv_value(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)

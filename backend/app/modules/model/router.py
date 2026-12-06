@@ -7,6 +7,7 @@ from app.api.dependencies import require_permission, require_superuser
 from app.core.contracts import UserContext
 from app.infrastructure.database.session import get_db
 from app.modules.model.schemas import (
+    AvailableModelOut,
     ModelConfigCreate,
     ModelConfigOut,
     ModelConfigUpdate,
@@ -71,6 +72,16 @@ async def create_config(
     db: AsyncSession = Depends(get_db),
 ):
     return await ModelService(db).create_config(payload)
+
+
+@router.get("/model-configs/available", response_model=list[AvailableModelOut])
+async def list_available_configs(
+    _: UserContext = Depends(require_permission("executions:read")),
+    db: AsyncSession = Depends(get_db),
+):
+    """User-safe model options for the per-execution model selector."""
+
+    return await ModelService(db).list_available_configs()
 
 
 @router.get("/model-configs/{config_id}", response_model=ModelConfigOut)

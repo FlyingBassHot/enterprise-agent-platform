@@ -386,12 +386,15 @@ _CREATE_ARTIFACT_CONTENT: dict[str, Any] = {
         "Format-specific content. md: {text}. html: {html}. "
         "docx/pdf: {title, subtitle?, author?, sections:[{heading?, body?, "
         "bullets?, table?:{headers, rows}, image?:{data(base64), mime?, "
-        "caption?, width_inches?}}], footer?}. "
+        "caption?, width_inches?}, chart?:{kind:bar|line, title?, labels, "
+        "values, width_inches?, height_inches?, caption?}}], footer?}. "
         "xlsx: {title?, sheets:[{name, columns?:[{header, width?}], "
         "rows:[[cell]], freeze_header?}]}. "
         "xlsx cells are string/number/boolean or {value, type: text|number|"
         "boolean|formula, bold?, italic?, fill?, number_format?}; formulas are "
-        "validated and must start with =."
+        "validated and must start with =. "
+        "csv: {headers:[string], rows:[[string|number|boolean|null]]}. "
+        "json: {value: any JSON value}."
     ),
     "properties": {
         "text": {"type": "string"},
@@ -401,6 +404,10 @@ _CREATE_ARTIFACT_CONTENT: dict[str, Any] = {
         "author": {"type": "string"},
         "sections": {"type": "array"},
         "sheets": {"type": "array"},
+        "chart": {"type": "object"},
+        "headers": {"type": "array"},
+        "rows": {"type": "array"},
+        "value": {},
         "footer": {"type": "string"},
     },
     "additionalProperties": True,
@@ -411,7 +418,7 @@ def _create_artifact_descriptor() -> ToolDescriptor:
     return ToolDescriptor(
         name="create_artifact",
         description=(
-            "生成并持久化一个真实文件（md/html/docx/pdf/xlsx），供用户在右侧工作台预览"
+            "生成并持久化一个真实文件（md/html/docx/pdf/xlsx/csv/json），供用户在右侧工作台预览"
             "和下载。需要独立成果文件时必须调用本工具；普通回复不要生成 .md 文件。"
             "filename 使用中文或英文文件名并带正确扩展名；content 必须是该格式的结构化"
             " JSON（不是 Markdown 代码围栏，也不要传 Python/Shell 代码）。工具返回成功后"
@@ -428,7 +435,7 @@ def _create_artifact_descriptor() -> ToolDescriptor:
                 },
                 "format": {
                     "type": "string",
-                    "enum": ["md", "html", "docx", "pdf", "xlsx"],
+                    "enum": ["md", "html", "docx", "pdf", "xlsx", "csv", "json"],
                     "description": "目标文件格式；扩展名必须与格式一致",
                 },
                 "content": _CREATE_ARTIFACT_CONTENT,

@@ -35,6 +35,12 @@ _MIME_TO_KIND = {
     "text/x-markdown": "md",
     "text/csv": "csv",
     "application/csv": "csv",
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/webp": "webp",
+    "image/bmp": "bmp",
+    "image/tiff": "tiff",
 }
 
 _EXT_TO_KIND = {
@@ -54,6 +60,13 @@ _EXT_TO_KIND = {
     ".md": "md",
     ".markdown": "md",
     ".csv": "csv",
+    ".png": "png",
+    ".jpg": "jpg",
+    ".jpeg": "jpg",
+    ".webp": "webp",
+    ".bmp": "bmp",
+    ".tif": "tiff",
+    ".tiff": "tiff",
 }
 
 _MAX_SHEET_ROWS = 5000
@@ -306,6 +319,85 @@ def _ocr_pdf(data: bytes, page_count: int) -> list[ParsedSection]:
         return sections
 
 
+def _parse_image(data: bytes, kind: str) -> ParsedDocument:
+    """OCR an uploaded image; this is the non-vision fallback.
+
+    OCR is deliberately a separate capability from model vision: the model only
+    receives extracted text and metadata, never arbitrary image bytes. The
+    extracted text remains untrusted data at the prompt layer.
+    """
+
+    from PIL import Image, ImageOps
+
+    settings = get_settings()
+    if not settings.ocr_enabled:
+        raise DocumentParseError("Image OCR is disabled (APP_OCR_ENABLED=false)")
+    tesseract = shutil.which("tesseract")
+    if not tesseract:
+        raise DocumentParseError(
+            "Image OCR requires the tesseract binary; install it or convert the "
+            "image to text first"
+        )
+    try:
+        image = Image.open(io.BytesIO(data))
+        image = ImageOps.exif_transpose(image).convert("RGB")
+    except Exception as exc:  # noqa: BLE001 - Pillow raises multiple decoder errors
+        raise DocumentParseError(f"Failed to read {kind.upper()} image: {exc}") from exc
+    width, height = image.size
+    if width < 8 or height < 8:
+        raise DocumentParseError("Image is too small for OCR")
+    # Bound OCR work; very large uploads are accepted by storage but not OCR.
+    if width * height > 40_000_000:
+        raise DocumentParseError(
+            f"Image is too large for OCR ({width}x{height}); resize it below 40MP"
+        )
+    with tempfile.TemporaryDirectory(prefix="agent-image-ocr-") as tmp:
+        source = Path(tmp) / "source.png"
+        image.save(source, format="PNG")
+        try:
+            completed = subprocess.run(
+                [
+                    tesseract,
+                    str(source),
+                    "stdout",
+                    "-l",
+                    settings.ocr_languages,
+                    "--psm",
+                    "6",
+                ],
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise DocumentParseError("Image OCR timed out") from exc
+        except OSError as exc:
+            raise DocumentParseError(f"Failed to run image OCR: {exc}") from exc
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", "replace").strip()[-300:]
+        raise DocumentParseError(
+            "Image OCR failed" + (f": {detail}" if detail else "")
+        )
+    text = completed.stdout.decode("utf-8", errors="replace").strip()
+    if not text:
+        raise DocumentParseError("No text was recognized in the image")
+    section = ParsedSection(
+        text=text,
+        metadata={"image": True, "ocr": True, "width": width, "height": height},
+    )
+    return ParsedDocument(
+        text=text,
+        sections=[section],
+        metadata={
+            "parser": kind,
+            "ocr": True,
+            "width": width,
+            "height": height,
+            "languages": settings.ocr_languages,
+        },
+    )
+
+
 def _parse_pdf(data: bytes) -> ParsedDocument:
     from pypdf import PdfReader
 
@@ -494,6 +586,8 @@ def parse_document(
     if not data:
         raise DocumentParseError("Document is empty")
     kind = detect_kind(filename, content_type)
+    if kind in {"png", "jpg", "webp", "bmp", "tiff"}:
+        return _parse_image(data, kind)
     if kind == "pdf":
         return _parse_pdf(data)
     if kind == "docx":

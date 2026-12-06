@@ -21,6 +21,7 @@ from app.infrastructure.model_gateway.openai_compatible import OpenAICompatibleP
 from app.modules.model.models import ModelConfig, ModelProvider
 from app.modules.model.repository import ModelRepository
 from app.modules.model.schemas import (
+    AvailableModelOut,
     ModelCapabilities,
     ModelConfigCreate,
     ModelConfigOut,
@@ -262,6 +263,38 @@ class ModelService(ModelGateway):
 
     async def list_configs(self) -> list[ModelConfigOut]:
         return [await self._config_out(item) for item in await self.repo.list_configs()]
+
+    async def list_available_configs(self) -> list[AvailableModelOut]:
+        """Models a normal user may pick for an execution.
+
+        Disabled configs/providers and models without tool calling are omitted:
+        the execution endpoint rejects those overrides, so listing them would
+        only produce an unusable option. Provider credentials never leave the
+        service layer.
+        """
+
+        providers = {item.id: item for item in await self.repo.list_providers()}
+        result: list[AvailableModelOut] = []
+        for config in await self.repo.list_configs():
+            provider = providers.get(config.provider_id)
+            if not config.enabled or provider is None or not provider.enabled:
+                continue
+            capabilities = config.capabilities or {}
+            if not bool(capabilities.get("supports_tools", True)):
+                continue
+            result.append(
+                AvailableModelOut(
+                    id=config.id,
+                    name=config.name,
+                    display_name=config.display_name or config.name,
+                    provider_type=provider.provider_type,
+                    model_name=config.model_name,
+                    is_default=config.is_default,
+                    description=config.description,
+                )
+            )
+        result.sort(key=lambda item: (not item.is_default, item.display_name.lower()))
+        return result
 
     async def get_config(self, config_id: str) -> ModelConfigOut:
         config = await self.repo.get_config(config_id)

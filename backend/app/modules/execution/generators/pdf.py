@@ -210,6 +210,30 @@ def generate_pdf(content: dict[str, Any]) -> GeneratedArtifact:
                 )
             )
             story.extend([Spacer(1, 6), grid, Spacer(1, 8)])
+        chart = section.get("chart")
+        if chart:
+            from app.modules.execution.generators.charts import render_chart_png
+
+            chart_bytes = render_chart_png(chart)
+            from PIL import Image as PILImage
+
+            with PILImage.open(BytesIO(chart_bytes)) as probe:
+                pixel_width, pixel_height = probe.size
+            target_width = min(
+                usable_width, float(chart.get("width_inches") or 7) * 72
+            )
+            target_height = target_width * (pixel_height / pixel_width)
+            if target_height > usable_height:
+                scale = usable_height / target_height
+                target_width *= scale
+                target_height = usable_height
+            story.append(
+                Image(BytesIO(chart_bytes), width=target_width, height=target_height)
+            )
+            caption = str(chart.get("caption") or chart.get("title") or "").strip()
+            if caption:
+                story.append(Paragraph(escape(caption), caption_style))
+            story.append(Spacer(1, 6))
         image = section.get("image")
         if image:
             image_bytes = _decode_image(str(image["data"]))

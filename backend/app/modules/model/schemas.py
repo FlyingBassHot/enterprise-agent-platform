@@ -103,3 +103,15 @@ class ModelHealthOut(BaseModel):
     ok: bool
     message: str
     latency_ms: int = 0
+
+
+class AvailableModelOut(BaseModel):
+    """A user-selectable model without provider secrets or admin metadata."""
+
+    id: str
+    name: str
+    display_name: str
+    provider_type: str
+    model_name: str
+    is_default: bool = False
+    description: str = ""

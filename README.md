@@ -60,7 +60,7 @@ Agent 执行链路：
 | Execution | execution_id、状态机（含 `incomplete` 未完成态）、事件序号、SSE 断线重连、取消、失败恢复、预算追加续跑；空模型回答自动纠正重试并标记未完成，不再进入验证重试循环；首轮完成后自动生成对话摘要标题；长期记忆自动抽取、去重并动态注入 |
 | Task | 任务实体（目标/约束/成功标准）、计划步骤持久化、跨执行续跑（`task_id`） |
 | Approval | 高风险工具人工审批、拒绝回传、批准后恢复、禁止非管理员自批 |
-| Artifacts | 文件上传/下载、类型与大小校验、会话归属校验、工具按 artifact_id 读取；内置 `create_artifact` 真实生成 MD/HTML/DOCX/PDF/XLSX，会话成果列表、预览/下载鉴权、右侧工作台按原格式预览（详见 [docs/artifacts.md](docs/artifacts.md)） |
+| Artifacts | 文件上传/下载、类型与大小校验、会话归属校验、工具按 artifact_id 读取；内置 `create_artifact` 真实生成 MD/HTML/DOCX/PDF/XLSX/CSV/JSON，会话成果列表、预览/下载鉴权、右侧工作台按原格式预览（详见 [docs/artifacts.md](docs/artifacts.md)） |
 | Observability | 执行事件、LLM 调用、Tool 调用、Token 用量、Dashboard 聚合 |
 | Audit Pack | Excel/CSV 解析、字段识别、重复付款/大额/短期重复/数据质量、行号定位、报告导出 |
 
@@ -187,7 +187,7 @@ make build-user  # 用户端生产构建
 |---|---|---|---|
 | `platform_current_time` | low | 否 | 返回当前时间、日期、星期、时区偏移与时间戳，支持 IANA 时区；运行上下文也会注入当前时间 |
 | `platform_update_plan` | low | 是 | 维护本次任务的计划清单；计划作为 loop 状态每轮重新注入，不写入消息历史 |
-| `create_artifact` | low | 是 | 生成并持久化真实文件（md/html/docx/pdf/xlsx）；content 按格式 JSON Schema 校验，不执行模型代码 |
+| `create_artifact` | low | 是 | 生成并持久化真实文件（md/html/docx/pdf/xlsx/csv/json）；content 按格式 JSON Schema 校验，不执行模型代码 |
 | `platform_read_artifact` | low | 是 | 读取当前用户有权访问的上传附件；文本类附件返回正文摘录，PDF/Office 等受支持文档解析为正文与分节元数据，不支持的二进制附件只返回元数据 |
 | `platform_parse_artifact` | low | 否 | 解析 PDF、DOCX、XLSX、TXT、MD、CSV 等附件，按页/章节/工作表返回定位片段与续读偏移 |
 | `platform_http_request` | medium | 是 | 向管理员白名单内的服务发起 GET/POST；白名单为空时禁止出网，内网/保留地址一律拒绝，不自动跟随重定向 |

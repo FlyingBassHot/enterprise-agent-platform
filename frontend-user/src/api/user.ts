@@ -12,6 +12,7 @@ import type {
   MemorySettings,
   MemoryStats,
   MemoryUpdatePayload,
+  AvailableModel,
   MessageInfo,
   StorageQuota,
   UserFileEntry,
@@ -113,6 +114,11 @@ export const userAgentsApi = {
       .then((r) => r.data),
 }
 
+export const modelsApi = {
+  available: () =>
+    client.get<AvailableModel[]>('/model-configs/available').then((r) => r.data),
+}
+
 export const executionsApi = {
   listForAgent: (agentId: string, limit = 100) =>
     client
@@ -125,6 +131,7 @@ export const executionsApi = {
     agent_id: string
     conversation_id?: string | null
     input: string
+    model_config_id?: string | null
     artifact_ids?: string[]
   }) => client.post<ExecutionInfo>('/executions', payload).then((r) => r.data),
   queue: (id: string) =>
