@@ -847,6 +847,75 @@ async def test_model_config_max_tokens_is_used_without_agent_republish(checkpoin
     assert model.calls[0]["max_tokens"] == 4096
 
 
+class _ReasoningFallbackModel(FakeModel):
+    """First call exhausts high-effort reasoning; low effort must recover."""
+
+    def __init__(self) -> None:
+        super().__init__([{"content": "recovered"}])
+        self.efforts: list[str | None] = []
+
+    async def resolve(self, model_config_id: str | None) -> ModelConfigResolver:
+        resolved = await super().resolve(model_config_id)
+        return resolved.model_copy(
+            update={
+                "max_tokens": 16384,
+                "extra": {"reasoning_effort": "high"},
+            }
+        )
+
+    def stream_chat(
+        self,
+        *,
+        model_config_id: str | None,
+        messages: Sequence[ChatMessage],
+        tools: Sequence[ToolSpec] = (),
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+        execution_id: str | None = None,
+    ) -> AsyncIterator[ModelStreamEvent]:
+        self.efforts.append(reasoning_effort)
+
+        async def generator() -> AsyncIterator[ModelStreamEvent]:
+            if len(self.efforts) == 1:
+                yield ModelStreamEvent(
+                    kind="done",
+                    finish_reason="length",
+                    usage=Usage(prompt_tokens=10, completion_tokens=16384, total_tokens=16394),
+                )
+                return
+            yield ModelStreamEvent(kind="delta", content="recovered")
+            yield ModelStreamEvent(
+                kind="done",
+                finish_reason="stop",
+                usage=Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12),
+            )
+
+        return generator()
+
+
+async def test_reasoning_length_falls_back_to_low_effort(checkpointer) -> None:
+    sink = FakeSink()
+    model = _ReasoningFallbackModel()
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools([]),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+    result = await runtime.run(
+        execution_id="exec-reasoning-fallback",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="draw a large html page",
+    )
+    assert result.status == "completed"
+    assert result.output_text == "recovered"
+    assert model.efforts == ["high", "low"]
+    empty = next(item for item in sink.events if item["type"] == "model_empty_response")
+    assert empty["payload"]["fallback_reasoning_effort"] == "low"
+
+
 class _EmptyFirstModel(FakeModel):
     """First model call is intentionally blank; the retry must recover."""
 

@@ -482,6 +482,7 @@ class RuntimeService:
             "tool_call_counts": {},
             "empty_response_attempts": 0,
             "empty_response_retry": False,
+            "reasoning_effort_retry": False,
             "token_budget": snapshot.token_budget,
             "usage": {},
             "knowledge_citations": [
@@ -555,6 +556,7 @@ class RuntimeService:
             "workspace_writable": bool(workspace_path) and workspace_writable,
             "empty_response_attempts": 0,
             "empty_response_retry": False,
+            "reasoning_effort_retry": False,
             "stop_reason": None,
         }
         if (extra_iterations or extra_tokens) and decision is None and interrupt_id is None:

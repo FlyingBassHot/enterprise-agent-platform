@@ -41,6 +41,7 @@ class OpenAICompatibleProvider(BaseModelProvider):
         temperature: float | None,
         max_tokens: int | None,
         stream: bool,
+        reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.resolved.model,
@@ -51,6 +52,9 @@ class OpenAICompatibleProvider(BaseModelProvider):
             "max_tokens": self.resolved.max_tokens if max_tokens is None else max_tokens,
             "stream": stream,
         }
+        effort = reasoning_effort or self.resolved.extra.get("reasoning_effort")
+        if effort:
+            payload["reasoning_effort"] = str(effort)
         if tools:
             payload["tools"] = [tool.to_provider() for tool in tools]
             payload["tool_choice"] = "auto"
@@ -63,8 +67,12 @@ class OpenAICompatibleProvider(BaseModelProvider):
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> ChatResult:
-        payload = self._payload(messages, tools, temperature, max_tokens, stream=False)
+        payload = self._payload(
+            messages, tools, temperature, max_tokens, stream=False,
+            reasoning_effort=reasoning_effort,
+        )
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
                 response = await client.post(
@@ -122,8 +130,12 @@ class OpenAICompatibleProvider(BaseModelProvider):
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> AsyncIterator[ModelStreamEvent]:
-        payload = self._payload(messages, tools, temperature, max_tokens, stream=True)
+        payload = self._payload(
+            messages, tools, temperature, max_tokens, stream=True,
+            reasoning_effort=reasoning_effort,
+        )
         tool_calls: dict[int, dict[str, str]] = {}
         usage = Usage()
         finish_reason = "stop"
@@ -177,6 +189,9 @@ class OpenAICompatibleProvider(BaseModelProvider):
                         choice = choices[0]
                         finish_reason = choice.get("finish_reason") or finish_reason
                         delta = choice.get("delta") or {}
+                        reasoning = delta.get("reasoning_content")
+                        if reasoning:
+                            yield ModelStreamEvent(kind="thinking", content=str(reasoning))
                         content = delta.get("content")
                         if content:
                             yield ModelStreamEvent(kind="delta", content=content)

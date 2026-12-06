@@ -93,7 +93,7 @@ class ModelStreamEvent(BaseModel):
     kind=done       -> finish_reason + usage
     """
 
-    kind: Literal["delta", "tool_call", "done"]
+    kind: Literal["delta", "thinking", "tool_call", "done"]
     content: str = ""
     tool_call: ToolCall | None = None
     finish_reason: str = "stop"
@@ -125,6 +125,7 @@ class ModelGateway(Protocol):
         tools: Sequence[ToolSpec] = (),
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
         execution_id: str | None = None,
     ) -> ChatResult: ...
 
@@ -136,6 +137,7 @@ class ModelGateway(Protocol):
         tools: Sequence[ToolSpec] = (),
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
         execution_id: str | None = None,
     ) -> AsyncIterator[ModelStreamEvent]: ...
 

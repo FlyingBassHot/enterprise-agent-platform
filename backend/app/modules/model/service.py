@@ -125,11 +125,16 @@ class ModelService(ModelGateway):
         tools: Sequence[ToolSpec] = (),
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
         execution_id: str | None = None,
     ) -> ChatResult:
         provider = await self._provider_instance(model_config_id)
         return await provider.chat(
-            messages, tools, temperature=temperature, max_tokens=max_tokens
+            messages,
+            tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
         )
 
     async def stream_chat(
@@ -140,11 +145,16 @@ class ModelService(ModelGateway):
         tools: Sequence[ToolSpec] = (),
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
         execution_id: str | None = None,
     ) -> AsyncIterator[ModelStreamEvent]:
         provider = await self._provider_instance(model_config_id)
         async for event in provider.stream_chat(
-            messages, tools, temperature=temperature, max_tokens=max_tokens
+            messages,
+            tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
         ):
             yield event
 

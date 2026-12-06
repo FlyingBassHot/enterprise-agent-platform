@@ -97,6 +97,8 @@ class AgentState(TypedDict, total=False):
     # Empty model responses get one corrective retry, never a verification loop.
     empty_response_attempts: Annotated[int, _last_update]
     empty_response_retry: Annotated[bool, _last_update]
+    # One-shot downgrade from high/medium reasoning to low after a length stop.
+    reasoning_effort_retry: Annotated[bool, _last_update]
 
 
 @dataclass(slots=True)

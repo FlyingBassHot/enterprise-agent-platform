@@ -371,6 +371,16 @@ def build_agent_graph(
             provider = "unknown"
 
         model_max_tokens = int(getattr(resolved, "max_tokens", 0) or 0)
+        resolved_extra = getattr(resolved, "extra", {}) or {}
+        base_reasoning_effort = str(
+            resolved_extra.get("reasoning_effort") or ""
+        ).strip().lower()
+        reasoning_effort = (
+            "low"
+            if state.get("reasoning_effort_retry")
+            and base_reasoning_effort in {"high", "medium"}
+            else base_reasoning_effort
+        )
 
         stored = state.get("tool_descriptors")
         if stored is None:
@@ -449,6 +459,11 @@ def build_agent_graph(
                     tools=specs if supports_tools else (),
                     temperature=snapshot.model.temperature,
                     max_tokens=model_max_tokens or None,
+                    **(
+                        {"reasoning_effort": reasoning_effort}
+                        if reasoning_effort
+                        else {}
+                    ),
                     execution_id=execution_id,
                 )
                 async for event in stream:
@@ -598,6 +613,11 @@ def build_agent_graph(
         ):
             attempt = int(state.get("empty_response_attempts", 0))
             retry = attempt < _EMPTY_RESPONSE_MAX_RETRIES and next_steps < max_iterations
+            fallback_to_low = (
+                retry
+                and finish_reason in {"length", "max_tokens"}
+                and reasoning_effort in {"high", "medium"}
+            )
             await sink.emit(
                 "model_empty_response",
                 {
@@ -606,13 +626,19 @@ def build_agent_graph(
                     "provider": provider,
                     "model": model_name,
                     "finish_reason": finish_reason,
+                    "reasoning_effort": reasoning_effort or None,
+                    "fallback_reasoning_effort": "low" if fallback_to_low else None,
                     "prompt_tokens": usage.get("prompt_tokens", 0),
                     "completion_tokens": usage.get("completion_tokens", 0),
                     "total_tokens": usage.get("total_tokens", 0),
                     "message": (
-                        "模型未返回有效回答，正在以简短提示重试一次。"
-                        if retry
-                        else "模型未返回有效回答；本轮标记为未完成，可继续发送下一条消息。"
+                        "模型未返回有效回答，正在以 low reasoning effort 重试一次。"
+                        if fallback_to_low
+                        else (
+                            "模型未返回有效回答，正在以简短提示重试一次。"
+                            if retry
+                            else "模型未返回有效回答；本轮标记为未完成，可继续发送下一条消息。"
+                        )
                     ),
                 },
             )
@@ -628,6 +654,9 @@ def build_agent_graph(
                     "usage": usage,
                     "empty_response_attempts": attempt + 1,
                     "empty_response_retry": True,
+                    "reasoning_effort_retry": bool(
+                        fallback_to_low or state.get("reasoning_effort_retry")
+                    ),
                 }
             return {
                 "messages": messages,
@@ -700,6 +729,7 @@ def build_agent_graph(
                 "stop_reason": None,
                 "usage": usage,
                 "empty_response_retry": False,
+                "reasoning_effort_retry": False,
             }
         return {
             "messages": messages,
@@ -710,6 +740,7 @@ def build_agent_graph(
             "stop_reason": None,
             "usage": usage,
             "empty_response_retry": False,
+            "reasoning_effort_retry": False,
         }
 
     async def tools_node(state: AgentState) -> dict[str, Any]:

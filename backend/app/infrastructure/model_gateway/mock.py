@@ -133,6 +133,7 @@ class MockModelProvider(BaseModelProvider):
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> ChatResult:
         message = self._compose(messages, tools)
         prompt_chars = sum(len(message.content) for message in messages)
@@ -155,6 +156,7 @@ class MockModelProvider(BaseModelProvider):
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> AsyncIterator[ModelStreamEvent]:
         message = self._compose(messages, tools)
         content = message.content or ""
