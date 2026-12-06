@@ -38,6 +38,8 @@
 - model-level `reasoning_effort`，high/medium 耗尽后 low 重试一次
 - 统一 Context Engine：候选预算、软上限、pinned/mandatory 规则
 - 确定性压缩：旧 tool 结果摘要、旧 assistant 正文裁剪、最近消息保护
+- LLM 摘要式 compaction：安全切点、结构化摘要、checkpoint 替换、失败回退与降级事件
+- 实时 reasoning 流：`model_thinking_delta/completed`、计时、折叠与自动跟随
 - Execution 状态机、SSE、断线重连、取消、审批、checkpoint
 - 多用户调度：全局/用户/Agent 并发与队列
 - 文件 ACL、个人文件空间、Artifact 生成、图片 OCR、CSV/JSON/PDF 图表
@@ -47,12 +49,12 @@
 
 | 缺口 | 当前表现 |
 |---|---|
-| LLM 摘要式 compaction | 只有确定性截断，长任务容易丢关键上下文 |
+| LLM 摘要式 compaction | 已有触发、摘要与 checkpoint 替换；`CompactionEntry` 持久化与历史重放未做 |
 | Length / overflow 自动恢复 | 无“压缩后重试一次”的统一策略 |
 | Provider 故障策略 | 5xx/429/timeout 直接失败，没有退避和 failover |
 | 模型能力标准化 | context window、reasoning 字段和 effort 仍偏 ad hoc |
 | Plan / Build / Verify 隔离 | 有 plan 工具和 workflow，但没有完整阶段化执行 |
-| 推理过程 UI | worker 正在实现，尚未合并 |
+| 推理过程 UI | 已合并；已结束执行的历史面板尚不回放 |
 | 多租户隔离 | `tenant_id` 未形成全局查询边界 |
 | 生产部署 | SQLite、本地文件、单进程 scheduler/SSE/rate limit |
 
@@ -191,6 +193,20 @@ input_budget = context_window
 - 重复压缩从上次 kept boundary 继续
 - 摘要请求不计入可见 assistant 正文；usage 单独记录
 - 摘要失败回退到现有确定性压缩
+
+**已实现：**
+
+- LLM 摘要 + 安全切点 + checkpoint transcript 替换
+- 重复压缩只保留真实 system prompt，旧摘要会被新摘要替换而不是累积
+- 摘要 usage 计入本次执行 usage，并写入 `context_compacted` 事件
+- 摘要调用失败或未缩小时 emit `context_compaction_degraded`，继续走确定性压缩
+- 前端执行时间线识别降级事件
+
+**仍待补：**
+
+- 独立 `CompactionEntry` 表：summary、first_kept_entry_id、tokens_before、usage
+- 从任意历史 boundary 继续压缩，而不是只依赖当前 checkpoint
+- 已结束执行重新打开时从压缩事件重建上下文摘要
 
 **验收：**
 
@@ -393,10 +409,9 @@ Phase 7 商业化验收
 
 ## 6. 当前立即可做的下一步
 
-1. 完成并合并 reasoning UI worker 的实现
-2. 落地 Phase 1 的 `ModelProfile` 类型与预算计算
-3. 实现 Phase 2 的 `CompactionEntry` + LLM 摘要 + 安全切点
-4. 把 `length/overflow` 接到 compact-and-retry
-5. 再进入 Plan / Build / Verify
+1. 落地 Phase 1 的 `ModelProfile` 类型与预算计算
+2. 补 Phase 2 的 `CompactionEntry` 持久化、历史 boundary 与前端重放
+3. 把 `length/overflow` 接到 compact-and-retry
+4. 再进入 Plan / Build / Verify
 
 当前不建议继续单独调 `max_tokens`，也不建议把 UI 上的单次失败当作模型能力问题。需要先把执行器的预算、压缩、恢复、阶段化四层补齐。

@@ -44,6 +44,7 @@ const BADGES: Record<string, { label: string; type: TagType; mark?: string }> = 
   verification_started: { label: '开始校验', type: 'info' },
   verification_completed: { label: '校验结果', type: 'warning' },
   context_compacted: { label: '上下文压缩', type: 'info' },
+  context_compaction_degraded: { label: '上下文压缩降级', type: 'warning' },
   execution_completed: { label: '执行完成', type: 'success' },
   execution_incomplete: { label: '未完成（预算耗尽）', type: 'warning' },
   execution_failed: { label: '执行失败', type: 'danger' },
