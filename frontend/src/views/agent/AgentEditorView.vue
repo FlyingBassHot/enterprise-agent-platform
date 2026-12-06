@@ -153,7 +153,7 @@ function scopeLabel(scope: string): string {
 
 function emptyConfig(): AgentConfig {
   return {
-    model: { config_id: '', temperature: 0.2, max_tokens: 2048, top_p: 1 },
+    model: { config_id: '', temperature: 0.2, max_tokens: 8192, top_p: 1 },
     prompt: { prompt_id: '', version_id: null, variables: {} },
     tools: [],
     knowledge_base_ids: [],

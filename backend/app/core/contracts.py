@@ -111,7 +111,7 @@ class ModelConfigResolver(BaseModel):
     supports_tools: bool = True
     supports_streaming: bool = True
     temperature: float = 0.2
-    max_tokens: int = 2048
+    max_tokens: int = 8192
     top_p: float = 1.0
     extra: dict[str, Any] = Field(default_factory=dict)
 

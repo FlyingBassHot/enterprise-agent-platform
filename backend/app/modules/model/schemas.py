@@ -47,7 +47,7 @@ class ProviderOut(BaseModel):
 
 class ModelParams(BaseModel):
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=2048, ge=1, le=131072)
+    max_tokens: int = Field(default=8192, ge=1, le=131072)
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
 
 
