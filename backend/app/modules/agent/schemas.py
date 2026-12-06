@@ -9,7 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 class AgentModelBinding(BaseModel):
     config_id: str
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=8192, ge=1, le=131072)
+    # max_tokens is a model parameter (model_configs.params.max_tokens), not
+    # part of the immutable Agent identity.  Runtime resolves it per call.
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
 
 

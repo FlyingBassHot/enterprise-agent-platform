@@ -461,11 +461,7 @@ def model_profile_from_resolver(
         else None,
         _safe_int(getattr(settings, "context_window_tokens", 0), 32768),
     ) or 32768
-    max_output = (
-        _safe_int(snapshot.model.max_tokens, 0)
-        or _safe_int(getattr(resolved, "max_tokens", 0), 0)
-        or 8192
-    )
+    max_output = _safe_int(getattr(resolved, "max_tokens", 0), 0) or 8192
     return ModelProfile(
         model=str(getattr(resolved, "model", "") or "unknown"),
         context_window=context_window,

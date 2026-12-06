@@ -99,7 +99,7 @@ model_output_truncated {finish_reason, max_tokens, completion_tokens, tool_names
 ```
 
 `model_output_truncated` 在模型输出达到 `max_tokens`、或工具参数不是完整 JSON（通常由截断导致）时发出。
-前端显示可关闭的“模型输出被截断”警告；工具错误也会提示提高 Agent 的 `max_tokens` 或缩小文件内容，
+前端显示可关闭的“模型输出被截断”警告；工具错误也会提示提高模型管理中的 `max_tokens` 或缩小文件内容，
 而不是只报 `'filename' is a required property`。
 
 文件卡片只由这些后端事件或历史会话的 artifact 列表创建，不从模型回复文本里正则识别文件名。

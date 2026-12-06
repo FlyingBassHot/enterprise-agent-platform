@@ -75,7 +75,7 @@ class ModelService(ModelGateway):
                     provider_name="builtin-mock",
                     model="mock-agent",
                     temperature=0.2,
-                    max_tokens=2048,
+                    max_tokens=8192,
                 )
             provider = await self.repo.get_provider(config.provider_id)
             if provider is None:
@@ -94,7 +94,7 @@ class ModelService(ModelGateway):
             model=config.model_name,
             base_url=provider.base_url,
             temperature=float(params.get("temperature", 0.2)),
-            max_tokens=int(params.get("max_tokens", 2048)),
+            max_tokens=int(params.get("max_tokens", 8192)),
             top_p=float(params.get("top_p", 1.0)),
             supports_tools=bool(capabilities.get("supports_tools", True)),
             supports_streaming=bool(capabilities.get("supports_streaming", True)),

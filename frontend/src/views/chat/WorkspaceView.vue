@@ -1077,7 +1077,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
       const maxTokens = payload.max_tokens ? `（max_tokens=${payload.max_tokens}）` : ''
       outputWarning.value = hint
         ? `${hint}${maxTokens}`
-        : `模型输出达到上限${maxTokens}，工具参数或正文可能被截断。请提高 Agent 的 max_tokens 或缩小内容后重试。`
+        : `模型输出达到上限${maxTokens}，工具参数或正文可能被截断。请在模型管理中提高 max_tokens 或缩小内容后重试。`
       break
     }
     case 'model_empty_response':

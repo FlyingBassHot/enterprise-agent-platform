@@ -152,7 +152,6 @@ class AgentService:
             model={
                 "config_id": config.model.config_id,
                 "temperature": config.model.temperature,
-                "max_tokens": config.model.max_tokens,
                 "top_p": config.model.top_p,
             },
             system_prompt=resolved.system_prompt,

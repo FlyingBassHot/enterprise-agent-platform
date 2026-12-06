@@ -784,7 +784,7 @@ class ToolService(ToolGateway):
             raw = str(arguments.get("_raw") or "")
             return (
                 "模型返回的工具参数不是完整 JSON，通常是输出达到模型的 max_tokens "
-                "上限后被截断。请提高 Agent 的模型 max_tokens，或缩小本次文件内容后重试。"
+                "上限后被截断。请提高模型管理中的 max_tokens，或缩小本次文件内容后重试。"
                 f"（收到 {len(raw)} 字符，开头：{raw[:200]!r}）"
             )
         schema = tool.input_schema or {}

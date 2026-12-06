@@ -167,6 +167,7 @@ class FakeModel:
                 "messages": list(messages),
                 "tools": [tool.name for tool in tools],
                 "execution_id": execution_id,
+                "max_tokens": max_tokens,
             }
         )
 
@@ -810,13 +811,40 @@ async def test_output_limit_emits_actionable_truncation_event(checkpointer) -> N
     event = next(
         item for item in sink.events if item["type"] == "model_output_truncated"
     )
-    assert event["payload"]["max_tokens"] == 2048
+    assert event["payload"]["max_tokens"] == 8192
     assert event["payload"]["tool_names"] == ["create_artifact"]
     assert "max_tokens" in event["payload"]["hint"]
     completed = next(
         item for item in sink.events if item["type"] == "message_completed"
     )
     assert completed["payload"]["provider_finish_reason"] == "length"
+
+
+class _ModelWithOutputLimit(FakeModel):
+    async def resolve(self, model_config_id: str | None) -> ModelConfigResolver:
+        resolved = await super().resolve(model_config_id)
+        return resolved.model_copy(update={"max_tokens": 4096})
+
+
+async def test_model_config_max_tokens_is_used_without_agent_republish(checkpointer) -> None:
+    sink = FakeSink()
+    model = _ModelWithOutputLimit([{"content": "ok"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools([]),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+    result = await runtime.run(
+        execution_id="exec-model-limit",
+        # Legacy snapshots may still carry max_tokens; it must not override the
+        # model config now that the model owns this parameter.
+        snapshot=make_snapshot(model={"config_id": None, "max_tokens": 2048}),
+        user=USER,
+        user_text="say ok",
+    )
+    assert result.status == "completed"
+    assert model.calls[0]["max_tokens"] == 4096
 
 
 class _EmptyFirstModel(FakeModel):

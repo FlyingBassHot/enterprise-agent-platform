@@ -173,7 +173,7 @@ class UserContext(BaseModel):
 class AgentModelSettings(BaseModel):
     config_id: str | None = None
     temperature: float = 0.2
-    max_tokens: int = 2048
+    # Kept out of the Agent snapshot; the model config owns max_tokens.
     top_p: float = 1.0
 
 

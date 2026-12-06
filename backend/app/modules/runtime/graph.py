@@ -370,6 +370,8 @@ def build_agent_graph(
         except Exception:  # noqa: BLE001 - surfaced by the model call below
             provider = "unknown"
 
+        model_max_tokens = int(getattr(resolved, "max_tokens", 0) or 0)
+
         stored = state.get("tool_descriptors")
         if stored is None:
             # Legacy checkpoints predate the cached descriptors.
@@ -446,7 +448,7 @@ def build_agent_graph(
                     messages=chat_messages,
                     tools=specs if supports_tools else (),
                     temperature=snapshot.model.temperature,
-                    max_tokens=snapshot.model.max_tokens,
+                    max_tokens=model_max_tokens or None,
                     execution_id=execution_id,
                 )
                 async for event in stream:
@@ -531,7 +533,7 @@ def build_agent_graph(
                 used_ids.add(call_id)
                 normalized_calls.append(call.model_copy(update={"id": call_id}))
             tool_calls = normalized_calls
-        max_tokens = int(snapshot.model.max_tokens or 0)
+        max_tokens = model_max_tokens
         has_incomplete_arguments = any(
             "_raw" in (call.arguments or {}) for call in tool_calls
         )
@@ -545,7 +547,7 @@ def build_agent_graph(
             hint = (
                 f"模型输出达到 max_tokens={max_tokens or 'unknown'} 上限"
                 + (f"，工具 {', '.join(truncated_tools)} 的参数被截断" if truncated_tools else "，正文可能不完整")
-                + "。请在 Agent 配置中提高模型 max_tokens（当前 "
+                + "。请在模型管理中调整模型 max_tokens（当前 "
                 + f"{max_tokens or 'unknown'}），或缩小本次文件内容/参数后重试。"
             )
             await sink.emit(

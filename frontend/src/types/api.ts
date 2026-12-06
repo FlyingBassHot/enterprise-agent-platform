@@ -129,7 +129,6 @@ export interface ResolvedPrompt {
 export interface AgentModelBinding {
   config_id: string
   temperature: number
-  max_tokens: number
   top_p: number
 }
 

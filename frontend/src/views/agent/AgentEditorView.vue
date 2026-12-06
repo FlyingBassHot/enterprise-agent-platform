@@ -153,7 +153,7 @@ function scopeLabel(scope: string): string {
 
 function emptyConfig(): AgentConfig {
   return {
-    model: { config_id: '', temperature: 0.2, max_tokens: 8192, top_p: 1 },
+    model: { config_id: '', temperature: 0.2, top_p: 1 },
     prompt: { prompt_id: '', version_id: null, variables: {} },
     tools: [],
     knowledge_base_ids: [],
@@ -579,15 +579,6 @@ onMounted(async () => {
               :max="2"
               :step="0.1"
               :precision="2"
-              class="full"
-            />
-          </el-form-item>
-          <el-form-item label="Max Tokens">
-            <el-input-number
-              v-model="config.model.max_tokens"
-              :min="1"
-              :max="131072"
-              :step="256"
               class="full"
             />
           </el-form-item>

@@ -110,7 +110,7 @@ function modelLabel(agent: AgentInfo): string {
 
 function modelHint(agent: AgentInfo): string {
   const model = agent.draft_config.model
-  return `T ${model.temperature} · ${model.max_tokens} tokens`
+  return `T ${model.temperature}`
 }
 
 async function load() {

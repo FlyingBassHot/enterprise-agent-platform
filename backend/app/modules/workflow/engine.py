@@ -714,7 +714,7 @@ class _WorkflowExecutor:
                     messages=call_messages,
                     tools=tools,
                     temperature=snapshot.model.temperature,
-                    max_tokens=snapshot.model.max_tokens,
+                    max_tokens=None,
                     timeout_seconds=timeout_seconds,
                 ),
             )
