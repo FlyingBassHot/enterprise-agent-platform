@@ -27,6 +27,12 @@ const router = createRouter({
           component: () => import('@own/views/FilesView.vue'),
           meta: { title: '文件' },
         },
+        {
+          path: 'memory',
+          name: 'memory',
+          component: () => import('@own/views/MemoryView.vue'),
+          meta: { title: '长期记忆' },
+        },
       ],
     },
     { path: '/:pathMatch(.*)*', redirect: '/chat' },

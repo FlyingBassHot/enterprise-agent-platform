@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import PageGuide from '@/components/PageGuide.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { accessPoliciesApi, usersApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
@@ -544,6 +545,72 @@ onMounted(() => {
         </el-button>
       </template>
     </PageHeader>
+
+    <PageGuide title="使用说明：账号、角色与权限">
+      <p>
+        <strong>账号类型</strong>只有管理员/普通用户；<strong>附加角色</strong>可多选。
+        有效权限是<strong>所有已分配角色权限的并集</strong>，不会互相覆盖；角色里勾选多个权限同样是并集。
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>角色</th>
+            <th>适用场景</th>
+            <th>关键能力</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>admin</code></td>
+            <td>平台管理</td>
+            <td>全部权限；权限本身不可缩减</td>
+          </tr>
+          <tr>
+            <td><code>user</code></td>
+            <td>默认普通账号</td>
+            <td>对话与执行；<strong>没有</strong> <code>tools:execute</code></td>
+          </tr>
+          <tr>
+            <td><code>operator</code></td>
+            <td>运行 Agent 的业务人员</td>
+            <td>执行 + <code>tools:execute</code>，适合需要生成文件/调用工具的账号</td>
+          </tr>
+          <tr>
+            <td><code>developer</code></td>
+            <td>Agent 开发者</td>
+            <td>Agent / Prompt / 模型 / 工具的管理与发布，含 <code>tools:execute</code></td>
+          </tr>
+          <tr>
+            <td><code>viewer</code></td>
+            <td>只读观察者</td>
+            <td>查看配置与执行记录，无写权限、无工具执行</td>
+          </tr>
+          <tr>
+            <td><code>approver</code></td>
+            <td>审批人</td>
+            <td>处理他人审批，不能执行工具</td>
+          </tr>
+        </tbody>
+      </table>
+      <ul>
+        <li>
+          普通账号要生成 Word / PDF / Excel 等文件，需要 <code>tools:execute</code>；
+          没有它，Agent 调用任何工具都会被服务端拒绝。
+        </li>
+        <li>
+          修改 <code>user</code> 角色会影响所有普通账号；只放开个别人时，请在用户编辑里叠加
+          <code>operator</code>，不要改公共角色。
+        </li>
+        <li>
+          多角色不会产生“拒绝”叠加；需要限制时用 <strong>访问策略</strong>，
+          命中 <code>deny</code> 会覆盖角色权限与 owner 授权，<code>is_superuser</code> 超级管理员绕过全部检查。
+        </li>
+        <li>
+          存储配额留空表示使用平台默认值；填 <code>0</code> 表示不限制个人配额。
+          只有超级管理员能修改角色、配额和账号状态。
+        </li>
+      </ul>
+    </PageGuide>
 
     <el-alert v-if="error" type="error" :closable="false" show-icon :title="error">
       <el-button link type="primary" @click="load">重试</el-button>

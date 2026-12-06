@@ -73,6 +73,7 @@ async def create_workspace_conversation(
         agent_id,
         title=(payload.title if payload else ""),
         root_id=(payload.root_id if payload else None),
+        workspace_path=(payload.workspace_path if payload else ""),
     )
 
 
@@ -87,6 +88,18 @@ async def get_workspace_conversation(
     service: WorkspaceService = Depends(get_workspace_service),
 ):
     return await service.get_conversation(user, agent_id, conversation_id)
+
+@router.delete(
+    "/agents/{agent_id}/conversations/{conversation_id}",
+    status_code=204,
+)
+async def delete_workspace_conversation(
+    agent_id: str,
+    conversation_id: str,
+    user: UserContext = Depends(require_permission("executions:write")),
+    service: WorkspaceService = Depends(get_workspace_service),
+):
+    await service.delete_conversation(user, agent_id, conversation_id)
 
 
 @router.get(

@@ -22,6 +22,7 @@ class UsableAgentOut(BaseModel):
 class WorkspaceConversationCreate(BaseModel):
     title: str = ""
     root_id: str | None = None
+    workspace_path: str = ""
 
 
 class WorkspaceConversationBranch(BaseModel):

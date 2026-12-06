@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import PageGuide from '@/components/PageGuide.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import JsonBlock from '@/components/JsonBlock.vue'
 import { agentsApi, modelsApi, usersApi } from '@/api/platform'
@@ -365,6 +366,30 @@ onMounted(load)
         </el-button>
       </template>
     </PageHeader>
+
+    <PageGuide title="使用说明：Agent 发布、可见范围与并发">
+      <ul>
+        <li>
+          草稿配置可随时修改；<strong>发布</strong>会生成不可变版本快照，普通用户运行的是已发布版本。
+          再次发布产生新版本，不会改写历史版本。
+        </li>
+        <li>
+          可见范围 <code>all</code> 对所有普通用户开放；<code>selected</code> 需要发布后到“授权”抽屉按用户逐个授予，
+          未授权用户既看不到也无法提交任务。
+        </li>
+        <li>
+          下架/停用只阻止新任务，已在运行的任务按平台策略继续或取消；再次上架需要重新发布。
+        </li>
+        <li>
+          <code>max_concurrency</code> 控制该 Agent 的并行执行数，<code>max_queue_size</code> 控制排队上限；
+          平台级与用户级并发限制仍会叠加生效，超出后提交会被拒绝或排队。
+        </li>
+        <li>
+          Agent 的工具列表决定模型“看得到”哪些工具，基础工具由平台自动附加；
+          工具实际执行时还会再次检查工具权限范围与审批。
+        </li>
+      </ul>
+    </PageGuide>
 
     <el-alert v-if="error" type="error" :closable="false" show-icon :title="error">
       <el-button link type="primary" @click="load">重试</el-button>

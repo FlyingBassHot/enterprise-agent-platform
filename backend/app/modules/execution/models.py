@@ -36,6 +36,9 @@ class Conversation(UUIDMixin, TimestampMixin, Base):
         ForeignKey("file_roots.id", ondelete="SET NULL"), index=True, nullable=True
     )
     title: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    workspace_path: Mapped[str] = mapped_column(
+        String(512), default="", server_default="", nullable=False
+    )
     parent_conversation_id: Mapped[str | None] = mapped_column(
         ForeignKey("conversations.id", ondelete="SET NULL"), index=True, nullable=True
     )

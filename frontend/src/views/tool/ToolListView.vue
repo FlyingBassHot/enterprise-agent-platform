@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import PageGuide from '@/components/PageGuide.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import JsonBlock from '@/components/JsonBlock.vue'
 import { toolsApi, mcpApi } from '@/api/platform'
@@ -670,6 +671,34 @@ onMounted(() => {
         </el-button>
       </template>
     </PageHeader>
+
+    <PageGuide title="使用说明：工具、权限范围与审批">
+      <ul>
+        <li>
+          这里只管理<strong>扩展工具</strong>（原生注册、HTTP、MCP）；时间、附件、搜索、计算等基础能力由平台内置，
+          始终启用，不在此列表里。
+        </li>
+        <li>
+          一次工具调用要同时满足：工具已启用、已绑定到当前 Agent、调用者通过<strong>权限范围</strong>、
+          需要时完成人工审批。页面显示“启用”并不代表所有用户都能调用。
+        </li>
+        <li>
+          <strong>权限范围多选是“并且”</strong>：勾选多个权限码时，调用者必须同时具备全部权限码，任一缺失即拒绝；
+          为空表示不额外要求权限码（运行时仍要求 <code>tools:execute</code>）。对某个用户/角色的工具执行授权可覆盖该校验。
+        </li>
+        <li>
+          风险等级为 <code>high</code> / <code>critical</code> 会按平台策略触发审批；
+          “需要人工审批”开关可对任意等级强制审批。审批按执行逐次生效，不会永久放行。
+        </li>
+        <li>
+          HTTP 工具的敏感 Header 只能引用环境变量（如 <code>${TOOL_SECRET_*}</code>），不能写字面量密钥；
+          URL 还受平台主机白名单限制。
+        </li>
+        <li>
+          MCP 服务同步成功后其工具才会出现；停用服务会同时禁用其工具。原生工具由代码或插件注册，不能在页面创建或删除。
+        </li>
+      </ul>
+    </PageGuide>
 
     <el-alert
       v-if="activeTab === 'tools'"

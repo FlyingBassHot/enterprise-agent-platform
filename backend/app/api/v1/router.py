@@ -4,6 +4,7 @@ from fastapi import APIRouter
 
 from app.api.v1.dashboard import router as dashboard_router
 from app.api.v1.workflow_execute import router as workflow_execute_router
+from app.core.context.router import router as context_inspector_router
 from app.domain_plugins.audit.router import router as audit_router
 from app.modules.agent.router import router as agent_router
 from app.modules.audit_log.router import router as audit_log_router
@@ -11,6 +12,7 @@ from app.modules.capability.router import router as capability_router
 from app.modules.execution.router import router as execution_router
 from app.modules.files.router import router as files_router
 from app.modules.knowledge.router import router as knowledge_router
+from app.modules.memory.router import admin_router as memory_admin_router
 from app.modules.memory.router import router as memory_router
 from app.modules.model.router import router as model_router
 from app.modules.permission.router import auth_router, users_router
@@ -33,6 +35,7 @@ api_router.include_router(mcp_router)
 api_router.include_router(execution_router)
 api_router.include_router(knowledge_router)
 api_router.include_router(memory_router)
+api_router.include_router(memory_admin_router)
 api_router.include_router(skill_router)
 api_router.include_router(audit_router)
 api_router.include_router(dashboard_router)
@@ -43,5 +46,6 @@ api_router.include_router(workflow_execute_router)
 api_router.include_router(workspace_router)
 api_router.include_router(file_roots_router)
 api_router.include_router(files_router)
+api_router.include_router(context_inspector_router)
 
 __all__ = ["api_router"]

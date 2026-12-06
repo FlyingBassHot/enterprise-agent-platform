@@ -490,6 +490,7 @@ class ExecutionService:
             user_id=actor.user_id,
             root_id=payload.root_id or None,
             title=payload.title.strip() or "新对话",
+            workspace_path=payload.workspace_path,
         )
         await self.db.commit()
         return ConversationOut.model_validate(conversation)
@@ -1486,6 +1487,7 @@ class ExecutionService:
                             variables=(execution.input_payload or {}).get("variables") or {},
                             workspace_path=workspace.path,
                             workspace_writable=workspace.writable,
+                            workspace_id=workspace.workspace_id,
                         )
                     else:
                         result = await runtime.resume(
@@ -1498,9 +1500,26 @@ class ExecutionService:
                             extra_tokens=extra_tokens,
                             workspace_path=workspace.path,
                             workspace_writable=workspace.writable,
+                            workspace_id=workspace.workspace_id,
                         )
             await self._apply_result(execution_id, result, sink)
             if result.status == "completed" and execution.conversation_id:
+                # Re-resolve at submission so a grant revoked during the run
+                # never reaches the extraction task, even before its own
+                # pre-write check.
+                submitted_workspace_id: str | None = None
+                try:
+                    from app.modules.workspace.service import WorkspaceService
+
+                    submitted = await WorkspaceService(
+                        self.db
+                    ).resolve_execution_workspace(actor, execution_id)
+                    submitted_workspace_id = submitted.workspace_id
+                except Exception:  # noqa: BLE001 - extraction must still run
+                    logger.warning(
+                        "workspace resolution failed before memory extraction",
+                        extra={"execution_id": execution_id},
+                    )
                 self._schedule_conversation_title(
                     execution_id=execution_id,
                     conversation_id=execution.conversation_id,
@@ -1524,6 +1543,8 @@ class ExecutionService:
                     model_config_id=(
                         snapshot.model.config_id if snapshot is not None else None
                     ),
+                    actor=actor,
+                    workspace_id=submitted_workspace_id,
                 )
         except asyncio.CancelledError:
             # Release this worker's transaction before another session writes
@@ -1681,11 +1702,14 @@ class ExecutionService:
         assistant_text: str,
         model_gateway: ModelGateway | None,
         model_config_id: str | None,
+        actor: UserContext,
+        workspace_id: str | None,
     ) -> None:
         if _SHUTTING_DOWN or not assistant_text.strip():
             return
         task = asyncio.create_task(
             self._extract_conversation_memory(
+                execution_id=execution_id,
                 conversation_id=conversation_id,
                 user_id=user_id,
                 agent_id=agent_id,
@@ -1693,6 +1717,8 @@ class ExecutionService:
                 assistant_text=assistant_text,
                 model_gateway=model_gateway,
                 model_config_id=model_config_id,
+                actor=actor,
+                workspace_id=workspace_id,
             )
         )
         _MEMORY_TASKS.add(task)
@@ -1701,6 +1727,7 @@ class ExecutionService:
     async def _extract_conversation_memory(
         self,
         *,
+        execution_id: str,
         conversation_id: str,
         user_id: str,
         agent_id: str,
@@ -1708,9 +1735,25 @@ class ExecutionService:
         assistant_text: str,
         model_gateway: ModelGateway | None,
         model_config_id: str | None,
+        actor: UserContext,
+        workspace_id: str | None,
     ) -> None:
         try:
             async with self.session_factory() as db:
+                # Grants can be revoked while the background task waits: resolve
+                # again right before the write and fail closed to an unscoped
+                # memory row instead of trusting the id captured at submit time.
+                from app.modules.workspace.service import WorkspaceService
+
+                current = await WorkspaceService(db).resolve_execution_workspace(
+                    actor, execution_id
+                )
+                effective_workspace_id = current.workspace_id
+                if workspace_id and effective_workspace_id is None:
+                    logger.info(
+                        "memory workspace revoked before write; storing unscoped",
+                        extra={"execution_id": execution_id},
+                    )
                 gateway = model_gateway or _model_service(db)
                 await MemoryService(self.session_factory).extract_and_store(
                     user_id=user_id,
@@ -1720,6 +1763,8 @@ class ExecutionService:
                     assistant_text=assistant_text,
                     model_gateway=gateway,
                     model_config_id=model_config_id,
+                    workspace_id=effective_workspace_id,
+                    workspace_authorized=effective_workspace_id is not None,
                 )
         except asyncio.CancelledError:
             raise

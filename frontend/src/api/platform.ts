@@ -59,6 +59,13 @@ import type {
   TaskInfo,
   SandboxRunResult,
   MemoryInfo,
+  MemoryScope,
+  MemorySettings,
+  MemoryStats,
+  AdminMemoryStats,
+  AdminMemoryUser,
+  ContextInspectorSummary,
+  ContextBudgetReport,
   CapabilityCategory,
   CapabilityKernel,
   CapabilityResponse,
@@ -516,7 +523,49 @@ export const capabilitiesApi = {
 }
 
 export const memoriesApi = {
-  list: () => client.get<MemoryInfo[]>('/memories').then((r) => r.data),
+  list: (params?: {
+    query?: string
+    kind?: string
+    scope?: MemoryScope
+    workspace_id?: string
+    agent_id?: string
+    limit?: number
+    offset?: number
+  }) => client.get<MemoryInfo[]>('/memories', { params }).then((r) => r.data),
   remove: (id: string) => client.delete(`/memories/${id}`),
-  clear: () => client.delete('/memories'),
+  clear: (params?: { query?: string; kind?: string }) =>
+    client.delete('/memories', { params }),
+  stats: () => client.get<MemoryStats>('/memories/stats').then((r) => r.data),
+  settings: () => client.get<MemorySettings>('/memories/settings').then((r) => r.data),
+}
+
+export const adminMemoriesApi = {
+  stats: () => client.get<AdminMemoryStats>('/admin/memories/stats').then((r) => r.data),
+  users: (limit?: number) =>
+    client
+      .get<AdminMemoryUser[]>('/admin/memories/users', { params: { limit } })
+      .then((r) => r.data),
+  list: (userId: string, purpose: string) =>
+    client
+      .get<MemoryInfo[]>(`/admin/memories/${encodeURIComponent(userId)}`, {
+        params: { purpose },
+      })
+      .then((r) => r.data),
+  remove: (userId: string, memoryId: string) =>
+    client.delete(
+      `/admin/memories/${encodeURIComponent(userId)}/${encodeURIComponent(memoryId)}`,
+    ),
+}
+
+export const contextInspectorApi = {
+  summary: () =>
+    client.get<ContextInspectorSummary>('/context-inspector/summary').then((r) => r.data),
+  recent: (limit?: number) =>
+    client
+      .get<ContextBudgetReport[]>('/context-inspector/recent', { params: { limit } })
+      .then((r) => r.data),
+  get: (executionId: string) =>
+    client
+      .get<ContextBudgetReport>(`/context-inspector/${encodeURIComponent(executionId)}`)
+      .then((r) => r.data),
 }

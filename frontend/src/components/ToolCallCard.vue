@@ -14,11 +14,13 @@ const props = withDefaults(
     durationMs?: number | null
     arguments?: Record<string, unknown> | null
     error?: string | null
+    output?: unknown
   }>(),
-  { status: null, ok: null, durationMs: null, arguments: null, error: null },
+  { status: null, ok: null, durationMs: null, arguments: null, error: null, output: undefined },
 )
 
 const expanded = ref(false)
+const outputExpanded = ref(false)
 
 const statusInfo = computed<{ label: string; type: TagType }>(() => {
   switch (props.status) {
@@ -47,6 +49,7 @@ const statusInfo = computed<{ label: string; type: TagType }>(() => {
 const hasArguments = computed(
   () => !!props.arguments && Object.keys(props.arguments).length > 0,
 )
+const hasOutput = computed(() => props.output !== undefined && props.output !== null)
 </script>
 
 <template>
@@ -66,15 +69,26 @@ const hasArguments = computed(
           </div>
         </div>
       </div>
-      <el-button v-if="hasArguments" link class="toggle" @click="expanded = !expanded">
-        参数
-        <el-icon class="arrow" :class="{ open: expanded }"><ArrowRight /></el-icon>
-      </el-button>
+      <div class="toggles">
+        <el-button v-if="hasArguments" link class="toggle" @click="expanded = !expanded">
+          参数
+          <el-icon class="arrow" :class="{ open: expanded }"><ArrowRight /></el-icon>
+        </el-button>
+        <el-button v-if="hasOutput" link class="toggle" @click="outputExpanded = !outputExpanded">
+          结果
+          <el-icon class="arrow" :class="{ open: outputExpanded }"><ArrowRight /></el-icon>
+        </el-button>
+      </div>
     </div>
     <div v-if="error" class="tool-error">{{ error }}</div>
     <el-collapse-transition>
       <div v-if="expanded && hasArguments" class="tool-args">
         <JsonBlock :value="arguments" max-height="200px" />
+      </div>
+    </el-collapse-transition>
+    <el-collapse-transition>
+      <div v-if="outputExpanded && hasOutput" class="tool-args">
+        <JsonBlock :value="output" max-height="240px" />
       </div>
     </el-collapse-transition>
   </div>
@@ -132,6 +146,13 @@ const hasArguments = computed(
 .duration {
   font-size: 11px;
   color: var(--app-muted);
+}
+
+.toggles {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 2px;
 }
 
 .toggle {

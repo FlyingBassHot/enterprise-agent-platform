@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Search, Upload } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import PageGuide from '@/components/PageGuide.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import JsonBlock from '@/components/JsonBlock.vue'
 import { skillsApi } from '@/api/platform'
@@ -504,6 +505,25 @@ onMounted(load)
         </el-button>
       </template>
     </PageHeader>
+
+    <PageGuide title="使用说明：Skill 同步、依赖与版本">
+      <ul>
+        <li>
+          Skill 来自代码/插件目录或导入包；点“同步 Skill”把磁盘内容登记为版本，只有内容变化才产生新版本。
+        </li>
+        <li>
+          “依赖工具”与“所需权限”是运行前提：Agent 必须同时绑定这些工具并具备对应权限，
+          否则 Skill 的指令会引用到不可用的能力。
+        </li>
+        <li>
+          Agent 在<strong>发布时固定 Skill 版本</strong>，后续同步不会改变已发布 Agent 的行为；
+          升级 Skill 后需要重新发布 Agent 才会生效。
+        </li>
+        <li>
+          启用/停用控制 Skill 是否可被绑定与加载；详情页可回滚到历史版本，或解绑不再使用的 Agent。
+        </li>
+      </ul>
+    </PageGuide>
 
     <el-alert v-if="error" type="error" :closable="false" show-icon :title="error">
       <el-button link type="primary" @click="load">重试</el-button>

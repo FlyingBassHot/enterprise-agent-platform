@@ -3,6 +3,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { FolderOpened, Plus, Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import PageGuide from '@/components/PageGuide.vue'
 import DirectoryPicker from '@/components/DirectoryPicker.vue'
 import { agentsApi, fileRootsApi } from '@/api/platform'
 import type { AgentInfo, FileRootGrant, FileRootInfo, FileRootPermission } from '@/types/api'
@@ -215,6 +216,25 @@ onMounted(load)
         <el-button :icon="FolderOpened" @click="openDirectoryPicker">从本地目录添加</el-button>
       </template>
     </PageHeader>
+
+    <PageGuide title="使用说明：根目录与 Agent 授权">
+      <ul>
+        <li>
+          根目录是<strong>服务端托管</strong>的逻辑目录，不是浏览器本地路径；
+          新建时可从服务器已授权的目录中选择。
+        </li>
+        <li>
+          同一根目录可授权给多个 Agent，每个 Agent 单独选择<strong>只读</strong>或<strong>读写</strong>；
+          一个 Agent 获得多个根目录时权限取并集。
+        </li>
+        <li>
+          只读授权会在执行环境中强制生效，Agent 的文件工具无法写入；未授权的目录对 Agent 不可见。
+        </li>
+        <li>
+          授权变更对后续执行立即生效；正在运行的任务使用启动时打开的环境。
+        </li>
+      </ul>
+    </PageGuide>
 
     <el-alert v-if="error" type="error" :closable="false" show-icon :title="error">
       <el-button link type="primary" @click="load">重试</el-button>

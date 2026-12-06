@@ -400,6 +400,10 @@ uv run python scripts/restore.py --archive ./backups/platform-YYYYmmdd-HHMMSS.ta
 
 备份使用 SQLite online backup API，包含数据库、文件存储和带 SHA256 校验的 manifest；恢复会校验路径穿越/校验和，并使用 `.restore-incomplete` 标记保证失败不产生半恢复状态。Docker 部署可将备份输出到 `/data/backups/`，恢复时先 `docker compose stop backend`。
 
+## 统一上下文引擎
+
+长期记忆、知识库、Skill 与历史经统一 Token 预算组装后进入模型；必要消息与 pinned 内容不被截断，超限候选按来源软上限丢弃，并可通过管理端 Context Inspector 查看预算与告警。详见 [docs/context-engine.md](docs/context-engine.md)。
+
 ## License
 
 未指定。如需开源发布，请补充 LICENSE。

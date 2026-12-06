@@ -21,6 +21,8 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from app.core.config import get_settings
+from app.core.context import ContextEngine, ContextRequest
+from app.core.context.registry import get_context_inspector
 from app.core.contracts import (
     AgentSnapshot,
     ChatMessage,
@@ -41,7 +43,9 @@ from app.modules.runtime.context import (
     accumulate_usage,
     compact_messages,
     completion_feedback,
+    enforce_token_budget,
     mask_arguments,
+    model_profile_from_resolver,
     render_platform_context,
     sync_plan_message,
     to_chat_messages,
@@ -60,6 +64,26 @@ _TOOL_SEMAPHORES: weakref.WeakKeyDictionary[Any, asyncio.Semaphore] = (
 
 _WEB_CITATION_TOOLS = frozenset({"platform_web_search", "platform_web_fetch"})
 _MAX_WEB_CITATIONS = 20
+_MAX_EVENT_OUTPUT_CHARS = 4000
+
+
+def _event_output_preview(value: Any, limit: int = _MAX_EVENT_OUTPUT_CHARS) -> Any:
+    """Keep live trace payloads bounded while preserving small tool results."""
+
+    if value is None:
+        return None
+    try:
+        text = json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        text = str(value)
+    if len(text) <= limit:
+        return value
+    return {
+        "truncated": True,
+        "original_chars": len(text),
+        "preview": text[:limit],
+    }
+
 _EMPTY_RESPONSE_MAX_RETRIES = 1
 _EMPTY_RESPONSE_FEEDBACK = (
     "上一次模型调用没有产生最终回答，可能只产生了推理内容。"
@@ -331,6 +355,21 @@ def build_agent_graph(
             )
         )
 
+        resolved: Any | None = None
+        provider = ""
+        model_name = ""
+        supports_tools = True
+        model_config_id = snapshot.model.config_id
+        try:
+            resolved = await model_gateway.resolve(model_config_id)
+            provider = resolved.provider_name or resolved.provider_type
+            model_name = resolved.model
+            supports_tools = resolved.supports_tools
+            if model_config_id is None:
+                model_config_id = resolved.config_id
+        except Exception:  # noqa: BLE001 - surfaced by the model call below
+            provider = "unknown"
+
         stored = state.get("tool_descriptors")
         if stored is None:
             # Legacy checkpoints predate the cached descriptors.
@@ -349,21 +388,50 @@ def build_agent_graph(
             descriptors = [ToolDescriptor.model_validate(item) for item in stored]
         specs = [descriptor.to_spec() for descriptor in descriptors if descriptor.enabled]
 
-        provider = ""
-        model_name = ""
-        supports_tools = True
-        model_config_id = snapshot.model.config_id
-        try:
-            resolved = await model_gateway.resolve(model_config_id)
-            provider = resolved.provider_name or resolved.provider_type
-            model_name = resolved.model
-            supports_tools = resolved.supports_tools
-            if model_config_id is None:
-                model_config_id = resolved.config_id
-        except Exception:  # noqa: BLE001 - surfaced by the model call below
-            provider = "unknown"
+        profile = model_profile_from_resolver(resolved, snapshot, settings)
+        hard_input_limit = max(
+            0,
+            profile.context_window
+            - profile.max_output_tokens
+            - profile.safety_margin,
+        )
+        fitted_dicts, tokens_saved = enforce_token_budget(
+            [message.model_dump(exclude_none=True) for message in chat_messages],
+            budget_tokens=hard_input_limit,
+            keep_recent=int(settings.context_keep_recent_messages),
+        )
+        if tokens_saved > 0:
+            await sink.emit(
+                "context_compacted",
+                {
+                    "chars_saved": 0,
+                    "budget_chars": int(settings.context_char_budget),
+                    "tokens_saved": tokens_saved,
+                    "token_budget": hard_input_limit,
+                    "messages": len(chat_messages),
+                },
+            )
+        bundle = ContextEngine(
+            settings=settings, inspector=get_context_inspector()
+        ).build(
+            ContextRequest(
+                model=profile,
+                mandatory_messages=fitted_dicts,
+                execution_id=execution_id,
+            )
+        )
+        await sink.emit(
+            "context_budget_report",
+            {
+                "phase": "model_call",
+                "step": steps,
+                "report": bundle.report.model_dump(),
+            },
+        )
+        chat_messages = to_chat_messages(fitted_dicts)
 
         started = time.perf_counter()
+        usage_before = dict(state.get("usage") or {})
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         finish_reason = "stop"
@@ -419,6 +487,25 @@ def build_agent_graph(
                 status="failed" if error else "success",
                 error=error,
             )
+        )
+        call_usage = {
+            key: max(0, int(usage.get(key, 0)) - int(usage_before.get(key, 0)))
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+        }
+        await sink.emit(
+            "llm_call_completed",
+            {
+                "step": steps,
+                "provider": provider,
+                "model": model_name,
+                "prompt_tokens": call_usage["prompt_tokens"],
+                "completion_tokens": call_usage["completion_tokens"],
+                "total_tokens": call_usage["total_tokens"],
+                "cumulative": dict(usage),
+                "duration_ms": latency_ms,
+                "status": "failed" if error else "success",
+                "error": error,
+            },
         )
 
         text = "".join(text_parts)
@@ -1033,6 +1120,7 @@ def build_agent_graph(
                     "ok": ok,
                     "duration_ms": duration_ms,
                     "error": result_error,
+                    "output": _event_output_preview(output),
                 },
             )
             if ok and name in _WEB_CITATION_TOOLS and isinstance(output, dict):

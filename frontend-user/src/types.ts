@@ -79,6 +79,7 @@ export interface ConversationInfo {
   user_id: string
   root_id?: string | null
   title: string
+  workspace_path?: string | null
   created_at: string
   updated_at: string
 }
@@ -192,15 +193,114 @@ export interface ToolCallView {
   durationMs?: number | null
   arguments?: Record<string, unknown> | null
   error?: string | null
+  output?: unknown
 }
 
 export interface SessionItem {
   id: string
   title: string
   updated_at: string
+  /** running / queued / waiting_approval / completed / failed / cancelled ... */
+  status?: string | null
+}
+
+export interface SessionWorkspace {
+  path: string
+  label: string
+  count?: number
+}
+
+export interface WorkspaceSessionGroup {
+  path: string
+  label: string
+  removable: boolean
+  sessions: SessionItem[]
 }
 
 export interface AgentSuggestion {
   label: string
   prompt: string
 }
+
+export type MemoryKind = 'fact' | 'preference' | 'goal' | 'profile'
+
+export type MemoryScope = 'user' | 'workspace' | 'agent'
+
+export interface MemoryInfo {
+  id: string
+  kind: MemoryKind
+  content: string
+  confidence: number
+  /** Effective sharing scope. Older rows without a scope are user-level. */
+  scope?: MemoryScope | null
+  /** Target agent for agent-level memories. */
+  agent_id?: string | null
+  /** FileRoot id that owns a workspace-level memory. */
+  workspace_id?: string | null
+  conversation_id?: string | null
+  source_agent_id?: string | null
+  source_session_id?: string | null
+  status?: string | null
+  importance?: number | null
+  summary?: string | null
+  revision?: number | null
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface MemoryStats {
+  total: number
+  by_kind: Record<string, number>
+  by_scope?: Record<string, number> | null
+  last_updated_at: string | null
+  read_enabled: boolean
+  write_enabled: boolean
+}
+
+export interface MemorySettings {
+  read_enabled: boolean
+  write_enabled: boolean
+  /** Allow user-level memories to be read by every agent of this user. */
+  share_user: boolean
+  /** Allow workspace-level memories to be read by authorized agents. */
+  share_workspace: boolean
+}
+
+export interface MemoryListParams {
+  query?: string
+  kind?: MemoryKind | ''
+  scope?: MemoryScope | ''
+  workspace_id?: string
+  agent_id?: string
+  offset?: number
+  limit?: number
+}
+
+export interface MemoryCreatePayload {
+  content: string
+  kind: MemoryKind
+  confidence?: number
+  scope?: MemoryScope
+  workspace_id?: string | null
+  agent_id?: string | null
+  conversation_id?: string | null
+  confirm_scope?: boolean
+  importance?: number
+  summary?: string | null
+}
+
+export type MemoryUpdatePayload = Partial<
+  Pick<
+    MemoryCreatePayload,
+    | 'content'
+    | 'kind'
+    | 'confidence'
+    | 'scope'
+    | 'workspace_id'
+    | 'agent_id'
+    | 'conversation_id'
+    | 'confirm_scope'
+    | 'importance'
+    | 'summary'
+  >
+>

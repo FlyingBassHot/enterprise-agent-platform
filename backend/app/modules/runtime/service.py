@@ -14,6 +14,8 @@ from typing import Any
 from langgraph.types import Command
 
 from app.core.config import get_settings
+from app.core.context import ContextEngine, ContextItem, ContextRequest, count_tokens
+from app.core.context.registry import get_context_inspector
 from app.core.contracts import (
     AgentSnapshot,
     ChatMessage,
@@ -34,9 +36,14 @@ from app.core.logging import get_logger
 from app.modules.memory.service import MemoryService
 from app.modules.runtime.checkpoint import get_checkpointer
 from app.modules.runtime.context import (
+    MEMORY_CONTEXT_TOKENS,
     AgentState,
     ExecutionSink,
+    build_context_items,
     build_initial_messages,
+    build_system_prompt,
+    model_profile_from_resolver,
+    render_memory_block,
 )
 from app.modules.runtime.graph import build_agent_graph
 from app.modules.tool.builtin import with_baseline_tools
@@ -58,6 +65,55 @@ def _interrupt_payload(value: Any) -> dict[str, Any]:
     if isinstance(value, dict):
         return value
     return {}
+
+
+def _memory_hit_id(hit: Any) -> str:
+    return str(getattr(hit, "id", "") or "")
+
+
+def _memory_report(
+    *,
+    candidates: Sequence[Any],
+    accepted: Sequence[ContextItem],
+    trimmed: Sequence[dict[str, str]],
+    rendered_tokens: int,
+    legacy: bool = False,
+) -> dict[str, Any]:
+    """Budget accounting for memory; identifiers and counts only, never text."""
+
+    accepted_ids = {
+        str(item.metadata.get("memory_id") or "")
+        for item in accepted
+        if item.source == "memory"
+    }
+    scopes: dict[str, int] = {}
+    for item in accepted:
+        if item.source != "memory":
+            continue
+        report_scope = str(item.metadata.get("scope") or "agent")
+        scopes[report_scope] = scopes.get(report_scope, 0) + item.token_count
+    dropped = [
+        dict(reason) for reason in trimmed
+        if str(reason.get("id") or "") not in accepted_ids
+    ]
+    if legacy:
+        if not accepted_ids:
+            dropped.append({"id": "legacy", "reason": "memory_budget"})
+    else:
+        for hit in candidates:
+            hit_id = _memory_hit_id(hit)
+            if hit_id and hit_id not in accepted_ids and not any(
+                reason.get("id") == hit_id for reason in dropped
+            ):
+                dropped.append({"id": hit_id, "reason": "memory_budget"})
+    return {
+        "candidates": len(candidates) if not legacy else 1,
+        "accepted": len(accepted_ids),
+        "tokens": rendered_tokens,
+        "max_tokens": MEMORY_CONTEXT_TOKENS,
+        "tokens_by_scope": scopes,
+        "dropped": dropped,
+    }
 
 
 class RuntimeService:
@@ -159,39 +215,45 @@ class RuntimeService:
         variables: dict[str, Any] | None = None,
         workspace_path: str | None = None,
         workspace_writable: bool = False,
+        workspace_id: str | None = None,
     ) -> RuntimeResult:
         snapshot = with_baseline_tools(snapshot)
+        settings = get_settings()
+        resolved_model: Any | None = None
+        try:
+            resolved_model = await self.model_gateway.resolve(snapshot.model.config_id)
+        except Exception:  # noqa: BLE001 - a budget profile must never block the run
+            logger.warning(
+                "failed to resolve model for context budget",
+                extra={"execution_id": execution_id},
+            )
+        profile = model_profile_from_resolver(resolved_model, snapshot, settings)
+
+        memory_hits: list[Any] = []
         memory_context = ""
         if self.memory_gateway is not None:
             try:
-                memory_context = await self.memory_gateway.context_for(
-                    user.user_id, snapshot.agent_id, user_text
-                )
+                retrieve = getattr(self.memory_gateway, "retrieve_items", None)
+                if callable(retrieve):
+                    memory_hits = list(
+                        await retrieve(
+                            user.user_id,
+                            snapshot.agent_id,
+                            user_text,
+                            workspace_id=workspace_id,
+                            limit=24,
+                        )
+                    )
+                else:
+                    # Legacy gateway (and test doubles) without scoped hits.
+                    memory_context = await self.memory_gateway.context_for(
+                        user.user_id, snapshot.agent_id, user_text
+                    )
             except Exception:  # noqa: BLE001 - memory must not block a run
                 logger.exception("failed to load long-term memory")
         skills = await self._resolve_skills(snapshot, user, user_text)
-        if skills:
-            # L2 accounting: record exactly which immutable versions entered
-            # this prompt and their estimated token cost.
-            await self.sink.emit(
-                "skills_loaded",
-                {
-                    "count": len(skills),
-                    "estimated_tokens": sum(item.estimated_tokens for item in skills),
-                    "skills": [
-                        {
-                            "id": item.skill_id,
-                            "name": item.name,
-                            "version": item.version,
-                            "version_id": item.version_id,
-                            "estimated_tokens": item.estimated_tokens,
-                            "references": list(item.reference_files),
-                        }
-                        for item in skills
-                    ],
-                },
-            )
         chunks: list[RetrievalChunk] = []
+        retrieval_attempted = False
         if snapshot.retrieval_enabled and snapshot.knowledge_base_ids and user_text.strip():
             if self.knowledge_gateway is None:
                 return RuntimeResult(
@@ -204,22 +266,7 @@ class RuntimeService:
                 user=user,
                 top_k=snapshot.retrieval_top_k,
             )
-            citations = [
-                {
-                    "label": f"K{index}",
-                    "chunk_id": chunk.chunk_id,
-                    "document_id": chunk.document_id,
-                    "document_title": chunk.document_title,
-                    "knowledge_base_id": chunk.knowledge_base_id,
-                    "score": chunk.score,
-                    "content": chunk.content[:1200],
-                }
-                for index, chunk in enumerate(chunks, start=1)
-            ]
-            await self.sink.emit(
-                "knowledge_retrieved",
-                {"query": user_text, "count": len(citations), "citations": citations},
-            )
+            retrieval_attempted = True
         environment = await self._open_environment(execution_id, user)
         if environment is not None:
             await self.sink.emit(
@@ -234,22 +281,175 @@ class RuntimeService:
                     "constraints": environment.constraints,
                 },
             )
-        messages = build_initial_messages(
-            snapshot,
-            history=history,
-            user_text=user_text,
-            variables=variables or {},
-            skills=skills,
-            knowledge_chunks=chunks,
-            knowledge_context_chars=get_settings().knowledge_context_chars,
-            environment=environment,
-        )
         descriptors: list[ToolDescriptor] = []
         if snapshot.tool_names:
             try:
                 descriptors = await self.tool_gateway.describe(snapshot.tool_names, user)
             except Exception as exc:  # noqa: BLE001 - registry failure is fatal here
                 return RuntimeResult(status="failed", error=f"failed to resolve tools: {exc}")
+
+        base_messages = [
+            {
+                "role": "system",
+                "content": build_system_prompt(
+                    snapshot,
+                    variables=variables or {},
+                    skills=(),
+                    knowledge_chunks=(),
+                    knowledge_context_chars=settings.knowledge_context_chars,
+                    environment=environment,
+                ),
+            },
+            {"role": "user", "content": user_text},
+        ]
+        tool_specs = [
+            descriptor.to_spec().model_dump()
+            for descriptor in descriptors
+            if descriptor.enabled
+        ]
+        engine = ContextEngine(settings=settings, inspector=get_context_inspector())
+        legacy_memory = bool(memory_context)
+        selected_hits = list(memory_hits)
+        trimmed: list[dict[str, str]] = []
+        while True:
+            candidates = build_context_items(
+                memory_hits=selected_hits,
+                memory_context=memory_context,
+                knowledge_chunks=chunks,
+                skills=skills,
+                history=history,
+                execution_id=execution_id,
+            )
+            bundle = engine.build(
+                ContextRequest(
+                    model=profile,
+                    mandatory_messages=base_messages,
+                    candidates=candidates,
+                    tools=tool_specs,
+                    execution_id=execution_id,
+                )
+            )
+            accepted = bundle.items
+            memory_items = [item for item in accepted if item.source == "memory"]
+            if not selected_hits:
+                # Legacy string gateway or every scoped hit has been trimmed.
+                memory_context = memory_items[0].content if memory_items else ""
+                break
+            memory_context = render_memory_block(memory_items)
+            if count_tokens(memory_context) <= MEMORY_CONTEXT_TOKENS:
+                break
+            # The engine's per-item limit cannot see the merged wrapper. Drop
+            # the lowest-ranked accepted fact and re-allocate from scratch so
+            # the report matches what is actually injected.
+            drop_id = (
+                str(memory_items[-1].metadata.get("memory_id") or "")
+                if memory_items
+                else ""
+            )
+            before = len(selected_hits)
+            selected_hits = [
+                hit for hit in selected_hits if _memory_hit_id(hit) != drop_id
+            ]
+            if not drop_id or len(selected_hits) == before:
+                memory_context = ""
+                break
+            trimmed.append({"id": drop_id, "reason": "memory_token_limit"})
+            memory_context = ""
+
+        memory_report = _memory_report(
+            candidates=memory_hits,
+            accepted=memory_items,
+            trimmed=trimmed,
+            rendered_tokens=count_tokens(memory_context),
+            legacy=legacy_memory,
+        )
+        logger.info("long-term memory selected: %s", memory_report)
+        accepted_knowledge_ids = {
+            item.reference_id
+            for item in accepted
+            if item.source == "knowledge" and item.reference_id
+        }
+        accepted_skill_refs = {
+            item.reference_id
+            for item in accepted
+            if item.source == "skill" and item.reference_id
+        }
+        accepted_history_indexes = {
+            int(item.metadata.get("index", -1))
+            for item in accepted
+            if item.source == "history" and "index" in item.metadata
+        }
+        filtered_chunks = [
+            chunk for chunk in chunks if chunk.chunk_id in accepted_knowledge_ids
+        ]
+        filtered_skills = [
+            skill
+            for skill in skills
+            if (skill.version_id or skill.name) in accepted_skill_refs
+        ]
+        filtered_history = [
+            message
+            for index, message in enumerate(history)
+            if index in accepted_history_indexes
+        ]
+        citations = [
+            {
+                "label": f"K{index}",
+                "chunk_id": chunk.chunk_id,
+                "document_id": chunk.document_id,
+                "document_title": chunk.document_title,
+                "knowledge_base_id": chunk.knowledge_base_id,
+                "score": chunk.score,
+                "content": chunk.content[:1200],
+            }
+            for index, chunk in enumerate(filtered_chunks, start=1)
+        ]
+        if retrieval_attempted:
+            await self.sink.emit(
+                "knowledge_retrieved",
+                {"query": user_text, "count": len(citations), "citations": citations},
+            )
+        if filtered_skills:
+            # L2 accounting: record exactly which immutable versions entered
+            # this prompt and their estimated token cost.
+            await self.sink.emit(
+                "skills_loaded",
+                {
+                    "count": len(filtered_skills),
+                    "estimated_tokens": sum(
+                        item.estimated_tokens for item in filtered_skills
+                    ),
+                    "skills": [
+                        {
+                            "id": item.skill_id,
+                            "name": item.name,
+                            "version": item.version,
+                            "version_id": item.version_id,
+                            "estimated_tokens": item.estimated_tokens,
+                            "references": list(item.reference_files),
+                        }
+                        for item in filtered_skills
+                    ],
+                },
+            )
+        messages = build_initial_messages(
+            snapshot,
+            history=filtered_history,
+            user_text=user_text,
+            variables=variables or {},
+            skills=filtered_skills,
+            knowledge_chunks=filtered_chunks,
+            knowledge_context_chars=settings.knowledge_context_chars,
+            environment=environment,
+        )
+        await self.sink.emit(
+            "context_budget_report",
+            {
+                "phase": "initial",
+                "report": bundle.report.model_dump(),
+                "memory": memory_report,
+            },
+        )
         plan: list[dict[str, str]] = []
         if self.task_gateway is not None:
             try:
@@ -257,7 +457,6 @@ class RuntimeService:
             except Exception:  # noqa: BLE001 - plan loading must not block the run
                 logger.exception("failed to load task plan", extra={"execution_id": execution_id})
                 plan = []
-        settings = get_settings()
         state: AgentState = {
             "execution_id": execution_id,
             "agent_snapshot": snapshot.model_dump(),
@@ -287,16 +486,20 @@ class RuntimeService:
             "usage": {},
             "knowledge_citations": [
                 {
-                    "label": f"K{index}",
-                    "chunk_id": chunk.chunk_id,
-                    "document_id": chunk.document_id,
-                    "document_title": chunk.document_title,
-                    "knowledge_base_id": chunk.knowledge_base_id,
-                    "score": chunk.score,
+                    "label": citation["label"],
+                    "chunk_id": citation["chunk_id"],
+                    "document_id": citation["document_id"],
+                    "document_title": citation["document_title"],
+                    "knowledge_base_id": citation["knowledge_base_id"],
+                    "score": citation["score"],
                 }
-                for index, chunk in enumerate(chunks, start=1)
+                for citation in citations
             ],
             "web_citations": [],
+            "context_budget_report": {
+                **bundle.report.model_dump(),
+                "memory": memory_report,
+            },
         }
         checkpointer = await self._resolve_checkpointer()
         graph = self._graph(snapshot, user, checkpointer, skills)
@@ -333,7 +536,11 @@ class RuntimeService:
         extra_tokens: int | None = None,
         workspace_path: str | None = None,
         workspace_writable: bool = False,
+        workspace_id: str | None = None,
     ) -> RuntimeResult:
+        # Memory is resolved once on start and lives in the checkpoint, so a
+        # resume only needs the same authorized identifier for parity with run.
+        _ = workspace_id
         checkpointer = await self._resolve_checkpointer()
         skills = await self._resolve_skills(snapshot, user, "") if snapshot else []
         graph = self._graph(snapshot, user, checkpointer, skills)  # type: ignore[arg-type]

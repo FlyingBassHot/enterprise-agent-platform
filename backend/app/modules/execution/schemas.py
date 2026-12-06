@@ -19,6 +19,7 @@ class ConversationCreate(BaseModel):
     agent_id: str
     root_id: str | None = None
     title: str = ""
+    workspace_path: str = ""
 
 
 class ConversationOut(_ORMModel):
@@ -27,6 +28,7 @@ class ConversationOut(_ORMModel):
     user_id: str
     root_id: str | None = None
     title: str
+    workspace_path: str = ""
     parent_conversation_id: str | None = None
     branch_from_message_id: str | None = None
     created_at: datetime

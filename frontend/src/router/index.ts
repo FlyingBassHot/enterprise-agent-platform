@@ -11,6 +11,12 @@ const router = createRouter({
       meta: { public: true, title: '登录' },
     },
     {
+      path: '/forbidden',
+      name: 'forbidden',
+      component: () => import('@/views/ForbiddenView.vue'),
+      meta: { title: '无权限' },
+    },
+    {
       path: '/',
       component: () => import('@/layouts/MainLayout.vue'),
       redirect: '/dashboard',
@@ -50,6 +56,12 @@ const router = createRouter({
           name: 'settings-memory',
           component: () => import('@/views/settings/MemoryView.vue'),
           meta: { title: '长期记忆' },
+        },
+        {
+          path: 'settings/context-inspector',
+          name: 'settings-context-inspector',
+          component: () => import('@/views/settings/ContextInspectorView.vue'),
+          meta: { title: '上下文检查器' },
         },
         {
           path: 'knowledge',
@@ -173,7 +185,7 @@ router.beforeEach(async (to) => {
   }
   const permission = to.meta.permission as string | undefined
   if (permission && !auth.has(permission)) {
-    return { name: 'dashboard' }
+    return { name: 'forbidden' }
   }
   return true
 })

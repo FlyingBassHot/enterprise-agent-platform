@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.infrastructure.database.session import init_db
+from app.infrastructure.database.session import get_session_factory, init_db
 from app.modules.execution.models import Conversation, Message
+from app.modules.memory.models import UserMemory, UserMemorySettings
 from app.modules.memory.service import MemoryService
 
 
@@ -214,3 +222,110 @@ async def test_memory_extraction_deduplicates_facts(db: AsyncSession) -> None:
     context = await service.context_for(user_id, agent_id, "帮我总结一下")
     assert "用户偏好简洁回答" in context
     assert context.count("用户偏好简洁回答") == 1
+
+
+async def test_read_switch_disables_runtime_context(db: AsyncSession) -> None:
+    await init_db()
+    user_id = "memory-switch-read"
+    agent_id = "agent-switch-read"
+    service = MemoryService()
+    assert await service.add_fact(
+        user_id, agent_id, "用户偏好深色主题", kind="preference", confidence=0.9
+    )
+    assert "用户偏好深色主题" in await service.context_for(user_id, agent_id, "偏好")
+
+    db.add(UserMemorySettings(user_id=user_id, read_enabled=False, write_enabled=True))
+    await db.commit()
+
+    assert await service.context_for(user_id, agent_id, "偏好") == ""
+
+
+async def test_write_switch_blocks_facts_and_extraction(db: AsyncSession) -> None:
+    await init_db()
+    user_id = "memory-switch-write"
+    agent_id = "agent-switch-write"
+    db.add(UserMemorySettings(user_id=user_id, read_enabled=True, write_enabled=False))
+    await db.commit()
+
+    service = MemoryService()
+    assert (
+        await service.add_fact(
+            user_id, agent_id, "用户喜欢简短回答", kind="preference", confidence=0.8
+        )
+        is False
+    )
+
+    gateway = ExtractionGateway(
+        '[{"kind":"fact","content":"用户负责预算审批","confidence":0.8}]'
+    )
+    stored = await service.extract_and_store(
+        user_id=user_id,
+        agent_id=agent_id,
+        conversation_id="conversation-switch-write",
+        user_text="我负责预算审批，请记住这一点",
+        assistant_text="好的，已记录。",
+        model_gateway=gateway,
+    )
+    assert stored == 0
+    assert gateway.calls == 0
+
+    rows = await db.scalars(select(UserMemory).where(UserMemory.user_id == user_id))
+    assert rows.all() == []
+
+
+class _FailFirstSessionFactory:
+    """Delegates to the real factory but fails the first (settings) lookup."""
+
+    def __init__(self, delegate) -> None:
+        self.delegate = delegate
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("settings store unavailable")
+        return self.delegate()
+
+
+async def test_read_switch_lookup_failure_does_not_block(db: AsyncSession) -> None:
+    await init_db()
+    user_id = "memory-switch-failure"
+    agent_id = "agent-switch-failure"
+    service = MemoryService()
+    assert await service.add_fact(
+        user_id, agent_id, "用户偏好中文回答", kind="preference", confidence=0.9
+    )
+
+    guarded = MemoryService(_FailFirstSessionFactory(get_session_factory()))
+    context = await guarded.context_for(user_id, agent_id, "偏好")
+    assert "用户偏好中文回答" in context
+
+
+def test_memory_settings_migration_defaults_true(tmp_path) -> None:
+    db_path = tmp_path / "migrated.db"
+    backend_root = Path(__file__).resolve().parents[1]
+    env = {
+        **os.environ,
+        "APP_DATABASE_URL": f"sqlite+aiosqlite:///{db_path}",
+        "APP_AUTO_CREATE_TABLES": "false",
+    }
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "d5e6f7a8b9c0"],
+        cwd=backend_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            "insert into user_memory_settings (user_id) values ('migrated-user')"
+        )
+        row = connection.execute(
+            "select read_enabled, write_enabled from user_memory_settings "
+            "where user_id = 'migrated-user'"
+        ).fetchone()
+    assert row == (1, 1)

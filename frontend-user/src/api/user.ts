@@ -6,6 +6,12 @@ import type {
   ConversationInfo,
   DirectoryPermission,
   ExecutionInfo,
+  MemoryCreatePayload,
+  MemoryInfo,
+  MemoryListParams,
+  MemorySettings,
+  MemoryStats,
+  MemoryUpdatePayload,
   MessageInfo,
   StorageQuota,
   UserFileEntry,
@@ -16,6 +22,21 @@ interface ListPayload<T> {
   items?: T[]
   entries?: T[]
   conversations?: T[]
+}
+
+function memoryQuery(params: MemoryListParams): Record<string, string | number> {
+  const query: Record<string, string | number> = {}
+  const text = params.query?.trim()
+  if (text) query.query = text
+  if (params.kind) query.kind = params.kind
+  if (params.scope) query.scope = params.scope
+  const workspaceId = params.workspace_id?.trim()
+  if (workspaceId) query.workspace_id = workspaceId
+  const agentId = params.agent_id?.trim()
+  if (agentId) query.agent_id = agentId
+  if (params.offset) query.offset = params.offset
+  if (params.limit) query.limit = params.limit
+  return query
 }
 
 interface RawFileEntry {
@@ -72,7 +93,10 @@ export const userAgentsApi = {
         { params },
       )
       .then((r) => unwrapList(r.data, 'conversations')),
-  createConversation: (agentId: string, payload: { title?: string } = {}) =>
+  createConversation: (
+    agentId: string,
+    payload: { title?: string; workspace_path?: string } = {},
+  ) =>
     client
       .post<ConversationInfo>(`/workspaces/agents/${agentId}/conversations`, payload)
       .then((r) => r.data),
@@ -83,9 +107,20 @@ export const userAgentsApi = {
         { params: { limit } },
       )
       .then((r) => unwrapList(r.data, 'items')),
+  deleteConversation: (agentId: string, conversationId: string) =>
+    client
+      .delete(`/workspaces/agents/${agentId}/conversations/${conversationId}`)
+      .then((r) => r.data),
 }
 
 export const executionsApi = {
+  listForAgent: (agentId: string, limit = 100) =>
+    client
+      .get<ExecutionInfo[] | ListPayload<ExecutionInfo>>(
+        `/workspaces/agents/${agentId}/executions`,
+        { params: { limit }, silent: true },
+      )
+      .then((r) => unwrapList(r.data, 'items')),
   create: (payload: {
     agent_id: string
     conversation_id?: string | null
@@ -250,4 +285,32 @@ export const directoriesApi = {
         `/user/directories/${directoryId}/permissions/${encodeURIComponent(granteeId)}`,
       )
       .then((r) => r.data),
+}
+
+export const memoryApi = {
+  list: (params: MemoryListParams = {}) =>
+    client
+      .get<MemoryInfo[] | { items?: MemoryInfo[]; memories?: MemoryInfo[] }>('/memories', {
+        params: memoryQuery(params),
+      })
+      .then((r) => {
+        if (Array.isArray(r.data)) return r.data
+        return r.data.items || r.data.memories || []
+      }),
+  create: (payload: MemoryCreatePayload) =>
+    client.post<MemoryInfo>('/memories', payload, { silent: true }).then((r) => r.data),
+  update: (id: string, payload: MemoryUpdatePayload) =>
+    client
+      .patch<MemoryInfo>(`/memories/${encodeURIComponent(id)}`, payload, { silent: true })
+      .then((r) => r.data),
+  remove: (id: string) =>
+    client
+      .delete<void>(`/memories/${encodeURIComponent(id)}`, { silent: true })
+      .then(() => undefined),
+  clear: (params: MemoryListParams = {}) =>
+    client.delete<void>('/memories', { params: memoryQuery(params), silent: true }).then(() => undefined),
+  stats: () => client.get<MemoryStats>('/memories/stats').then((r) => r.data),
+  getSettings: () => client.get<MemorySettings>('/memories/settings').then((r) => r.data),
+  updateSettings: (payload: MemorySettings) =>
+    client.put<MemorySettings>('/memories/settings', payload, { silent: true }).then((r) => r.data),
 }

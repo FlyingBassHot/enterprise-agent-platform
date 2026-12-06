@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import PageGuide from '@/components/PageGuide.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { modelsApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
@@ -340,6 +341,30 @@ onMounted(load)
         </el-button>
       </template>
     </PageHeader>
+
+    <PageGuide title="使用说明：供应商、模型配置与能力">
+      <ul>
+        <li>
+          两级结构：<strong>供应商</strong>保存协议、Base URL 与加密后的 API Key；
+          <strong>模型配置</strong>引用供应商，定义模型名、采样参数与能力。一个供应商可被多个模型配置复用。
+        </li>
+        <li>
+          <code>supports_tools</code> 关闭时，使用该配置的 Agent 无法进行工具调用；
+          需要文件生成、检索、业务工具时必须开启，否则运行时会拒绝带工具的模型。
+        </li>
+        <li>
+          “设为默认模型”同一时间只有一个；Agent 未显式选择配置时使用默认配置，
+          没有默认则取第一个启用配置，再没有才回退到内置 Mock。
+        </li>
+        <li>
+          编辑供应商时 API Key 留空表示保持原值；<strong>修改 Base URL 且不填新 Key 会清空旧凭据</strong>，
+          防止把已保存的密钥发往新主机。
+        </li>
+        <li>
+          “能力”勾选只是声明，运行时仍以真实调用结果为准；停用供应商或配置会让引用它的执行在解析阶段失败。
+        </li>
+      </ul>
+    </PageGuide>
 
     <el-alert v-if="error" type="error" :closable="false" show-icon :title="error">
       <el-button link type="primary" @click="load">重试</el-button>

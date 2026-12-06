@@ -76,6 +76,33 @@ def _metadata_matches(
     return True
 
 
+@dataclass(frozen=True)
+class HeuristicReranker:
+    """Deterministic reranker combining the retrieval score and keyword overlap."""
+
+    vector_weight: float = 0.7
+    keyword_weight: float = 0.3
+
+    async def rerank(
+        self,
+        query: str,
+        chunks: Sequence[RetrievalChunk],
+        *,
+        top_k: int,
+    ) -> list[RetrievalChunk]:
+        rescored: list[tuple[float, RetrievalChunk]] = []
+        for chunk in chunks:
+            keyword = keyword_overlap(query, chunk.content)
+            score = self.vector_weight * max(0.0, chunk.score) + self.keyword_weight * keyword
+            rescored.append((score, chunk))
+        rescored.sort(key=lambda item: (-item[0], item[1].chunk_id))
+        limit = max(1, int(top_k))
+        return [
+            chunk.model_copy(update={"score": round(score, 6)})
+            for score, chunk in rescored[:limit]
+        ]
+
+
 class LocalVectorStore:
     """Brute-force local vector search over preloaded embedding candidates."""
 
@@ -85,12 +112,18 @@ class LocalVectorStore:
         mode: str = "hybrid",
         vector_weight: float = 0.7,
         keyword_weight: float = 0.3,
+        threshold: float = 0.0,
         reranker: Reranker | None = None,
+        max_evidence_chars: int | None = None,
     ) -> None:
         self.mode = (mode or "hybrid").lower()
         self.vector_weight = vector_weight
         self.keyword_weight = keyword_weight
+        self.threshold = threshold
         self.reranker = reranker
+        self.max_evidence_chars = (
+            max(1, int(max_evidence_chars)) if max_evidence_chars is not None else None
+        )
 
     def _score(self, query: str, query_vector: Sequence[float], candidate: RetrievalCandidate) -> float:
         cosine = max(0.0, cosine_similarity(query_vector, candidate.vector))
@@ -115,7 +148,7 @@ class LocalVectorStore:
             if metadata_filter and not _metadata_matches(candidate, metadata_filter):
                 continue
             score = self._score(query, query_vector, candidate)
-            if score <= 0.0:
+            if score <= 0.0 or score < self.threshold:
                 continue
             scored.append((score, candidate))
         scored.sort(key=lambda item: (-item[0], item[1].chunk_id))
@@ -138,3 +171,80 @@ class LocalVectorStore:
         if self.reranker is not None and chunks:
             return await self.reranker.rerank(query, chunks, top_k=limit)
         return chunks
+
+    def merge_adjacent(
+        self,
+        chunks: Sequence[RetrievalChunk],
+        *,
+        max_chars: int | None = None,
+    ) -> list[RetrievalChunk]:
+        """Merge consecutive chunks of the same document after retrieval.
+
+        ``chunk_index`` metadata establishes adjacency; when it is absent the
+        candidate order is used. Merged content never exceeds ``max_chars``
+        (a character proxy for the evidence token budget). The first chunk's id
+        and score are retained, while all merged ids are recorded in metadata.
+        """
+        budget = self.max_evidence_chars if max_chars is None else max_chars
+        if budget is not None:
+            budget = max(1, int(budget))
+        ordered = list(chunks)
+        if not ordered:
+            return []
+
+        groups: dict[str, list[tuple[int, RetrievalChunk]]] = {}
+        document_order: list[str] = []
+        for position, chunk in enumerate(ordered):
+            if chunk.document_id not in groups:
+                groups[chunk.document_id] = []
+                document_order.append(chunk.document_id)
+            raw_index = chunk.metadata.get("chunk_index")
+            index = raw_index if isinstance(raw_index, int) else position
+            groups[chunk.document_id].append((index, chunk))
+
+        merged: list[RetrievalChunk] = []
+        for document_id in document_order:
+            entries = sorted(groups[document_id], key=lambda item: item[0])
+            head: RetrievalChunk | None = None
+            head_index = 0
+            head_content = ""
+            merged_ids: list[str] = []
+
+            def flush() -> None:
+                nonlocal head, head_content, merged_ids
+                if head is None:
+                    return
+                metadata = {
+                    **head.metadata,
+                    "merged_chunk_ids": merged_ids,
+                    "merged_count": len(merged_ids),
+                }
+                merged.append(
+                    head.model_copy(
+                        update={"content": head_content, "metadata": metadata}
+                    )
+                )
+                head = None
+                head_content = ""
+                merged_ids = []
+
+            for index, chunk in entries:
+                if head is not None:
+                    separator = "\n\n" if head_content and chunk.content else ""
+                    candidate_content = f"{head_content}{separator}{chunk.content}"
+                    adjacent = index == head_index + 1
+                    within_budget = budget is None or len(candidate_content) <= budget
+                    if adjacent and within_budget:
+                        head_content = candidate_content
+                        merged_ids.append(chunk.chunk_id)
+                        head_index = index
+                        continue
+                    flush()
+                head = chunk
+                head_index = index
+                head_content = chunk.content
+                merged_ids = [chunk.chunk_id]
+            flush()
+
+        merged.sort(key=lambda chunk: (-chunk.score, chunk.chunk_id))
+        return merged

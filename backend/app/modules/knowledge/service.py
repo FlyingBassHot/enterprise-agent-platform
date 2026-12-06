@@ -4,12 +4,13 @@ import asyncio
 import hashlib
 import json
 import mimetypes
+import time
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from fastapi import UploadFile
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
@@ -43,7 +44,12 @@ from app.modules.knowledge.schemas import (
     KnowledgeBaseOut,
     KnowledgeBaseUpdate,
 )
-from app.modules.knowledge.vector_store import LocalVectorStore, Reranker, RetrievalCandidate
+from app.modules.knowledge.vector_store import (
+    HeuristicReranker,
+    LocalVectorStore,
+    Reranker,
+    RetrievalCandidate,
+)
 from app.modules.permission.service import PermissionService
 
 logger = get_logger(__name__)
@@ -89,9 +95,18 @@ class KnowledgeService(KnowledgeGateway):
         self.permissions = PermissionService(db)
         self.storage = storage or get_storage()
         self._embedding_provider = embedding_provider
+        if reranker is None and self.settings.knowledge_rerank:
+            reranker = HeuristicReranker(
+                vector_weight=self.settings.knowledge_vector_weight,
+                keyword_weight=self.settings.knowledge_keyword_weight,
+            )
         self.store = LocalVectorStore(
             mode=self.settings.knowledge_search_mode,
+            vector_weight=self.settings.knowledge_vector_weight,
+            keyword_weight=self.settings.knowledge_keyword_weight,
+            threshold=self.settings.knowledge_relevance_threshold,
             reranker=reranker,
+            max_evidence_chars=self.settings.knowledge_max_evidence_tokens,
         )
 
     @property
@@ -291,6 +306,7 @@ class KnowledgeService(KnowledgeGateway):
             access_scope=payload.access_scope,
             status=payload.status,
             embedding_model=payload.embedding_model or self.embeddings.name,
+            index_version=self.embeddings.index_version,
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
         )
@@ -566,6 +582,7 @@ class KnowledgeService(KnowledgeGateway):
                         chunk_id=chunk.id,
                         model=self.embeddings.name,
                         dim=len(vector),
+                        index_version=self.embeddings.index_version,
                         vector=[float(value) for value in vector],
                     )
                 )
@@ -615,15 +632,77 @@ class KnowledgeService(KnowledgeGateway):
 
     # ------------------------------------------------------------------- retrieval
 
+    async def _validate_retrieval_index(
+        self,
+        *,
+        bases: Sequence[KnowledgeBase],
+        document_ids: Sequence[str],
+        provider_name: str,
+        provider_version: str,
+        query_dim: int,
+    ) -> list[str]:
+        """Reject mixed embedding spaces instead of silently degrading results."""
+        model_mismatch = sorted(
+            {base.embedding_model for base in bases if base.embedding_model != provider_name}
+        )
+        if model_mismatch:
+            raise ValidationError(
+                "Knowledge base embedding model does not match the active provider "
+                f"({', '.join(model_mismatch)} != {provider_name}); re-index the base",
+                details={"base_models": model_mismatch, "provider_model": provider_name},
+            )
+        version_mismatch = sorted(
+            {base.index_version for base in bases if base.index_version != provider_version}
+        )
+        if version_mismatch:
+            raise ValidationError(
+                "Knowledge base embedding index version does not match the active provider "
+                f"({', '.join(version_mismatch)} != {provider_version}); re-index the base",
+                details={
+                    "base_index_versions": version_mismatch,
+                    "provider_index_version": provider_version,
+                },
+            )
+
+        statement = (
+            select(
+                EmbeddingRecord.model,
+                EmbeddingRecord.dim,
+                EmbeddingRecord.index_version,
+            )
+            .join(DocumentChunk, DocumentChunk.id == EmbeddingRecord.chunk_id)
+            .where(DocumentChunk.document_id.in_(list(document_ids)))
+            .distinct()
+        )
+        rows = (await self.db.execute(statement)).all()
+        stored_models = sorted({model for model, _dim, _version in rows if model != provider_name})
+        if stored_models:
+            raise ValidationError(
+                "Embedding records were produced by a different model "
+                f"({', '.join(stored_models)} != {provider_name}); reprocess the documents",
+                details={"record_models": stored_models, "provider_model": provider_name},
+            )
+        stored_dims = sorted({dim for _model, dim, _version in rows if dim != query_dim})
+        if stored_dims:
+            raise ValidationError(
+                "Embedding dimension mismatch between the stored index and the query vector "
+                f"({stored_dims} != {query_dim}); reprocess the documents",
+                details={"record_dims": stored_dims, "query_dim": query_dim},
+            )
+        return sorted(
+            {version for _model, _dim, version in rows if version != provider_version}
+        )
+
     async def search(
         self,
         *,
         knowledge_base_ids: Sequence[str],
         query: str,
         user: UserContext,
-        top_k: int = 5,
+        top_k: int | None = None,
         metadata_filter: dict[str, Any] | None = None,
     ) -> list[RetrievalChunk]:
+        started = time.perf_counter()
         text = (query or "").strip()
         base_ids = list(dict.fromkeys(str(item) for item in knowledge_base_ids if item))
         if not text or not base_ids:
@@ -646,13 +725,30 @@ class KnowledgeService(KnowledgeGateway):
                     allowed_document_ids.append(document.id)
         if not allowed_document_ids:
             return []
-        query_vector = (await self.embeddings.embed([text]))[0]
+        provider = self.embeddings
+        query_vector = (await provider.embed([text]))[0]
+        stale_versions = await self._validate_retrieval_index(
+            bases=allowed_bases,
+            document_ids=allowed_document_ids,
+            provider_name=provider.name,
+            provider_version=provider.index_version,
+            query_dim=len(query_vector),
+        )
+        if stale_versions:
+            logger.warning(
+                "knowledge retrieval ignored stale index versions",
+                extra={
+                    "stale_index_versions": stale_versions,
+                    "provider_index_version": provider.index_version,
+                },
+            )
         rows = await self.repo.list_retrieval_rows(
             knowledge_base_ids=[base.id for base in allowed_bases],
             document_ids=allowed_document_ids,
-            embedding_model=self.embeddings.name,
+            embedding_model=provider.name,
             embedding_dim=len(query_vector),
         )
+        rows = [row for row in rows if row[1].index_version == provider.index_version]
         candidates = [
             RetrievalCandidate(
                 chunk_id=chunk.id,
@@ -667,13 +763,28 @@ class KnowledgeService(KnowledgeGateway):
             )
             for chunk, embedding, document in rows
         ]
-        return await self.store.search(
+        limit = top_k if top_k is not None else self.settings.knowledge_top_k
+        results = await self.store.search(
             query=text,
             query_vector=query_vector,
             candidates=candidates,
-            top_k=top_k,
+            top_k=limit,
             metadata_filter=metadata_filter,
         )
+        if self.settings.knowledge_adjacent_merge and results:
+            results = self.store.merge_adjacent(
+                results,
+                max_chars=self.settings.knowledge_max_evidence_tokens,
+            )
+        logger.info(
+            "knowledge retrieval completed",
+            extra={
+                "knowledge_base_ids": [base.id for base in allowed_bases],
+                "result_count": len(results),
+                "retrieval_latency_ms": round((time.perf_counter() - started) * 1000, 2),
+            },
+        )
+        return results
 
     async def validate_bindings(
         self, knowledge_base_ids: Sequence[str], actor: UserContext

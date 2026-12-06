@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { useExecutionStream, type ExecutionEventDto } from '@shared/composables/useExecutionStream'
 import { formatBytes } from '@shared/utils/format'
+import type { ThinkingStep } from '@shared/components/thinking'
 import AgentHeader from '@own/components/layout/AgentHeader.vue'
 import AgentSelector from '@own/components/layout/AgentSelector.vue'
 import AppSidebar from '@own/components/layout/AppSidebar.vue'
@@ -11,7 +12,7 @@ import Composer from '@own/components/chat/Composer.vue'
 import EmptyState from '@own/components/chat/EmptyState.vue'
 import MessageList from '@own/components/chat/MessageList.vue'
 import ArtifactPanel from '@own/components/ArtifactPanel.vue'
-import FileBrowser from '@own/components/FileBrowser.vue'
+import FileExplorer from '@own/components/files/FileExplorer.vue'
 import FilePreviewDialog from '@own/components/FilePreviewDialog.vue'
 import QuotaBar from '@own/components/QuotaBar.vue'
 import { describeError } from '@own/api/client'
@@ -27,7 +28,9 @@ import type {
   ExecutionInfo,
   MessageInfo,
   SessionItem,
+  SessionWorkspace,
   StorageQuota,
+  WorkspaceSessionGroup,
   ToolCallView,
   UserFileEntry,
 } from '@own/types'
@@ -69,18 +72,111 @@ const conversations = ref<ConversationInfo[]>([])
 const conversationsLoading = ref(false)
 const conversationsError = ref('')
 
+interface WorkspaceFolder {
+  path: string
+  label: string
+}
+
+interface ConversationRuntime {
+  executionId: string
+  execution: ExecutionInfo
+  status: string
+  queuePosition: number | null
+  lastEventSeq: number
+  assistantDraftId: string
+  liveToolCalls: ToolCallView[]
+}
+
+const DEFAULT_WORKSPACE: WorkspaceFolder = { path: '', label: '个人空间' }
+const workspaceFolders = ref<WorkspaceFolder[]>([{ ...DEFAULT_WORKSPACE }])
+
+const workspaceUserKey = auth.user?.id || 'anonymous'
+const WORKSPACE_LIST_KEY = `user_workspace_list:${workspaceUserKey}`
+const WORKSPACE_CURRENT_KEY = `user_workspace_path:${workspaceUserKey}`
+
+function readWorkspaceList(): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(WORKSPACE_LIST_KEY) || '[]')
+    if (!Array.isArray(raw)) return []
+    return [
+      ...new Set(
+        raw
+          .filter((item): item is string => typeof item === 'string')
+          .map((item) => groupKey(item)),
+      ),
+    ].filter(Boolean)
+  } catch {
+    return []
+  }
+}
+
+const addedWorkspaces = ref<string[]>(readWorkspaceList())
+const storedWorkspace = groupKey(localStorage.getItem(WORKSPACE_CURRENT_KEY))
+const currentWorkspacePath = ref(
+  storedWorkspace && addedWorkspaces.value.includes(storedWorkspace) ? storedWorkspace : '',
+)
+const latestExecutions = ref<Record<string, ExecutionInfo>>({})
+const runtimes = reactive<Record<string, ConversationRuntime>>({})
+
 const selectedConversationId = ref('')
 const selectedConversation = computed(
   () => conversations.value.find((item) => item.id === selectedConversationId.value) || null,
 )
 
-const sessions = computed<SessionItem[]>(() =>
-  conversations.value.map((conversation) => ({
+function groupKey(path: string | null | undefined): string {
+  return (path || '').trim().replace(/^\/+|\/+$/g, '')
+}
+
+function toSession(conversation: ConversationInfo): SessionItem {
+  return {
     id: conversation.id,
     title: conversation.title || '未命名会话',
     updated_at: conversation.updated_at,
-  })),
-)
+    status: latestExecutions.value[conversation.id]?.status ?? null,
+  }
+}
+
+/** Every workspace the server exposes, used by the sidebar "+" picker. */
+const availableWorkspaces = computed<SessionWorkspace[]>(() => {
+  const options = new Map<string, SessionWorkspace>()
+  const add = (path: string, label: string) => {
+    const key = groupKey(path)
+    if (!options.has(key)) options.set(key, { path: key, label, count: 0 })
+  }
+  add('', DEFAULT_WORKSPACE.label)
+  for (const folder of workspaceFolders.value) add(folder.path, folder.label)
+  for (const conversation of conversations.value) {
+    const path = groupKey(conversation.workspace_path)
+    add(path, path.split('/').filter(Boolean).pop() || DEFAULT_WORKSPACE.label)
+  }
+  for (const option of options.values()) {
+    option.count = conversations.value.filter(
+      (conversation) => groupKey(conversation.workspace_path) === option.path,
+    ).length
+  }
+  return [...options.values()].sort((a, b) => {
+    if (a.path === '') return -1
+    if (b.path === '') return 1
+    return a.label.localeCompare(b.label, 'zh-CN') || a.path.localeCompare(b.path)
+  })
+})
+
+/** Only the default workspace plus the ones explicitly added by the user. */
+const workspaceGroups = computed<WorkspaceSessionGroup[]>(() => {
+  const paths = ['', ...addedWorkspaces.value]
+  return paths.map((path) => {
+    const meta = availableWorkspaces.value.find((workspace) => workspace.path === path)
+    return {
+      path,
+      label:
+        meta?.label || path.split('/').filter(Boolean).pop() || DEFAULT_WORKSPACE.label,
+      removable: path !== '',
+      sessions: conversations.value
+        .filter((conversation) => groupKey(conversation.workspace_path) === path)
+        .map(toSession),
+    }
+  })
+})
 
 const messages = ref<ChatMessage[]>([])
 const messagesLoading = ref(false)
@@ -94,6 +190,9 @@ const sending = ref(false)
 const execution = ref<ExecutionInfo | null>(null)
 const liveStatus = ref('')
 const liveToolCalls = ref<ToolCallView[]>([])
+const thinkingSteps = ref<ThinkingStep[]>([])
+const thinkingHint = ref('')
+const liveUsage = ref<Record<string, number>>({})
 const streamSeq = ref(0)
 const assistantDraftId = ref('')
 const cancelLoading = ref(false)
@@ -113,20 +212,31 @@ const accountQuota = ref<StorageQuota | null>(null)
 const accountQuotaLoading = ref(false)
 
 const fileTab = ref<'files' | 'artifacts'>('files')
-const browserPath = ref('')
-const browserRefreshKey = ref(0)
-const browserUploading = ref(false)
 const previewVisible = ref(false)
 const previewFile = ref<UserFileEntry | null>(null)
+const previewOwnerId = ref('')
+const explorerRef = ref<InstanceType<typeof FileExplorer> | null>(null)
 
-const previewRatio = ref(0.42)
+const PANEL_WIDTH_KEY = 'files.panel.width'
+const PANEL_MIN_WIDTH = 280
+const PANEL_MAX_WIDTH = 560
+const CHAT_MIN_WIDTH = 420
+const previewWidth = ref(
+  Math.min(
+    PANEL_MAX_WIDTH,
+    Math.max(PANEL_MIN_WIDTH, Number(localStorage.getItem(PANEL_WIDTH_KEY)) || 340),
+  ),
+)
 const resizing = ref(false)
 const contentRow = ref<HTMLElement | null>(null)
 
 let messagesToken = 0
+let viewEpoch = 0
 let appliedSeq = 0
 let autoSelectPending = true
 let queueTimer: number | null = null
+let statusTimer: number | null = null
+let statusLoading = false
 let mediaQuery: MediaQueryList | null = null
 let resizeCleanup: (() => void) | null = null
 
@@ -186,7 +296,7 @@ const chatAlert = computed(() => {
   return parts.join('；')
 })
 
-const previewStyle = computed(() => ({ width: `${(previewRatio.value * 100).toFixed(2)}%` }))
+const previewStyle = computed(() => ({ width: `${previewWidth.value}px` }))
 
 function statusClass(value: string): string {
   if (value === 'running' || value === 'pending' || value === 'queued') return 'live'
@@ -199,6 +309,125 @@ function clearQueuePolling() {
   if (queueTimer !== null) {
     window.clearInterval(queueTimer)
     queueTimer = null
+  }
+}
+
+function isRuntimeActive(status: string | null | undefined): boolean {
+  return ACTIVE_STATUSES.has(status || '')
+}
+
+function ensureRuntime(conversationId: string, execution: ExecutionInfo): ConversationRuntime {
+  const existing = runtimes[conversationId]
+  if (existing) return existing
+  const runtime: ConversationRuntime = {
+    executionId: execution.id,
+    execution,
+    status: execution.status,
+    queuePosition: null,
+    lastEventSeq: 0,
+    assistantDraftId: '',
+    liveToolCalls: [],
+  }
+  runtimes[conversationId] = runtime
+  return runtime
+}
+
+function resetRuntimes() {
+  for (const key of Object.keys(runtimes)) delete runtimes[key]
+  latestExecutions.value = {}
+  clearStatusPolling()
+}
+
+function captureCurrentRuntime() {
+  const conversationId = selectedConversationId.value
+  if (!conversationId || !execution.value) return
+  const runtime = ensureRuntime(conversationId, execution.value)
+  const currentStatus = status.value || execution.value.status
+  runtime.executionId = execution.value.id
+  runtime.execution = { ...execution.value, status: currentStatus }
+  runtime.status = currentStatus
+  runtime.queuePosition = queuePosition.value
+  runtime.lastEventSeq = Math.max(runtime.lastEventSeq, streamSeq.value)
+  runtime.assistantDraftId = assistantDraftId.value
+  runtime.liveToolCalls = [...liveToolCalls.value]
+}
+
+function clearStatusPolling() {
+  if (statusTimer !== null) {
+    window.clearInterval(statusTimer)
+    statusTimer = null
+  }
+}
+
+function hasActiveExecutions(): boolean {
+  return (
+    Object.values(latestExecutions.value).some((item) => isRuntimeActive(item.status)) ||
+    Object.values(runtimes).some((item) => isRuntimeActive(item.status))
+  )
+}
+
+function scheduleStatusPolling() {
+  if (!hasActiveExecutions()) {
+    clearStatusPolling()
+    return
+  }
+  if (statusTimer === null) {
+    statusTimer = window.setInterval(() => {
+      void refreshExecutionStatuses()
+    }, 5000)
+  }
+}
+
+async function refreshExecutionStatuses() {
+  const requestAgentId = agentId.value
+  if (!requestAgentId || statusLoading) return
+  statusLoading = true
+  try {
+    const list = await executionsApi.listForAgent(requestAgentId, 100)
+    if (requestAgentId !== agentId.value) return
+    const next: Record<string, ExecutionInfo> = {}
+    for (const entry of list) {
+      const conversationId = entry.conversation_id
+      if (!conversationId || next[conversationId]) continue
+      const status = String(entry.status || '')
+      next[conversationId] = { ...entry, status }
+    }
+    latestExecutions.value = next
+    for (const [conversationId, runtime] of Object.entries(runtimes)) {
+      const latest = next[conversationId]
+      if (!latest || latest.id !== runtime.executionId) continue
+      runtime.status = latest.status
+      runtime.execution = { ...runtime.execution, status: latest.status }
+      if (conversationId === selectedConversationId.value && execution.value?.id === latest.id) {
+        execution.value = { ...execution.value, status: latest.status }
+        if (!isRuntimeActive(latest.status)) {
+          liveStatus.value = latest.status
+          clearQueuePolling()
+          queuePosition.value = null
+        }
+      }
+    }
+  } catch {
+    // Status polling is best-effort; keep the last known session statuses.
+  } finally {
+    statusLoading = false
+    scheduleStatusPolling()
+  }
+}
+
+async function loadWorkspaceFolders() {
+  try {
+    const entries = await filesApi.list({ path: '' })
+    const folders = entries
+      .filter((entry) => entry.type === 'directory')
+      .map<WorkspaceFolder>((entry) => ({
+        path: groupKey(entry.path || entry.name),
+        label: entry.name,
+      }))
+      .filter((entry) => entry.path)
+    workspaceFolders.value = [{ ...DEFAULT_WORKSPACE }, ...folders]
+  } catch {
+    workspaceFolders.value = [{ ...DEFAULT_WORKSPACE }]
   }
 }
 
@@ -237,6 +466,9 @@ function resetLiveState() {
   appliedSeq = 0
   streamSeq.value = 0
   liveToolCalls.value = []
+  thinkingSteps.value = []
+  thinkingHint.value = ''
+  liveUsage.value = {}
   assistantDraftId.value = ''
   liveStatus.value = ''
   clearQueuePolling()
@@ -244,6 +476,7 @@ function resetLiveState() {
 }
 
 function clearChat() {
+  viewEpoch += 1
   stopStream()
   selectedConversationId.value = ''
   messagesToken += 1
@@ -265,13 +498,19 @@ async function loadConversations(autoSelect = false) {
   conversationsLoading.value = true
   conversationsError.value = ''
   try {
-    const list = await userAgentsApi.conversations(currentAgentId, { limit: 100 })
+    const [list] = await Promise.all([
+      userAgentsApi.conversations(currentAgentId, { limit: 100 }),
+      refreshExecutionStatuses(),
+    ])
     if (currentAgentId !== agentId.value) return
     conversations.value = list
       .filter((item) => !item.agent_id || item.agent_id === currentAgentId)
       .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
-    if (autoSelect && !selectedConversationId.value && conversations.value.length) {
-      await selectConversation(conversations.value[0])
+    if (autoSelect && !selectedConversationId.value) {
+      const candidate = conversations.value.find(
+        (item) => groupKey(item.workspace_path) === currentWorkspacePath.value,
+      )
+      if (candidate) await selectConversation(candidate)
     }
   } catch (err) {
     if (currentAgentId === agentId.value) {
@@ -319,16 +558,44 @@ async function loadMessages(conversationId: string) {
   }
 }
 
+function activeExecutionFor(conversationId: string): ExecutionInfo | null {
+  const runtime = runtimes[conversationId]
+  if (runtime && isRuntimeActive(runtime.status)) {
+    return { ...runtime.execution, status: runtime.status }
+  }
+  const latest = latestExecutions.value[conversationId]
+  if (latest && isRuntimeActive(latest.status)) return latest
+  return null
+}
+
+async function adoptExecution(conversationId: string, entry: ExecutionInfo) {
+  const runtime = ensureRuntime(conversationId, entry)
+  runtime.executionId = entry.id
+  runtime.execution = { ...entry }
+  runtime.status = entry.status
+  runtime.queuePosition = null
+  runtime.lastEventSeq = 0
+  runtime.assistantDraftId = ''
+  runtime.liveToolCalls = []
+  execution.value = { ...entry }
+  resetLiveState()
+  liveStatus.value = entry.status
+  chatError.value = ''
+  await loadMessages(conversationId)
+  if (conversationId !== selectedConversationId.value || execution.value?.id !== entry.id) return
+  startStream(entry.id, 0)
+  if (entry.status === 'queued' || entry.status === 'pending') startQueuePolling(entry.id)
+  scheduleStatusPolling()
+}
+
 async function selectConversation(conversation: ConversationInfo) {
-  if (sending.value) {
-    ElMessage.warning('正在提交消息，请稍后切换会话')
-    return
-  }
-  if (isActive.value && conversation.id !== selectedConversationId.value) {
-    ElMessage.warning('当前会话正在生成，请先停止生成或等待完成')
-    return
-  }
+  if (conversation.id === selectedConversationId.value) return
+  viewEpoch += 1
+  captureCurrentRuntime()
+  stopStream()
   selectedConversationId.value = conversation.id
+  currentWorkspacePath.value = groupKey(conversation.workspace_path)
+  localStorage.setItem(WORKSPACE_CURRENT_KEY, currentWorkspacePath.value)
   execution.value = null
   artifacts.value = []
   activeArtifact.value = null
@@ -336,23 +603,113 @@ async function selectConversation(conversation: ConversationInfo) {
   draft.value = ''
   attachments.value = []
   resetLiveState()
-  stopStream()
+  const activeExecution = activeExecutionFor(conversation.id)
+  if (activeExecution) {
+    await adoptExecution(conversation.id, activeExecution)
+    return
+  }
   await loadMessages(conversation.id)
 }
 
-function newChat() {
-  if (sending.value) return
-  if (isActive.value) {
-    ElMessage.warning('当前会话正在生成，请先停止生成或等待完成')
-    return
-  }
+function newChat(path = '') {
+  captureCurrentRuntime()
   clearChat()
+  currentWorkspacePath.value = groupKey(path)
   autoSelectPending = false
 }
 
 function handleNewChat() {
-  newChat()
+  newChat(currentWorkspacePath.value)
   mobileOpen.value = false
+}
+
+function persistWorkspaces() {
+  localStorage.setItem(WORKSPACE_LIST_KEY, JSON.stringify(addedWorkspaces.value))
+}
+
+function applyWorkspace(path: string) {
+  const next = groupKey(path)
+  mobileOpen.value = false
+  currentWorkspacePath.value = next
+  localStorage.setItem(WORKSPACE_CURRENT_KEY, next)
+  const selected = selectedConversation.value
+  if (selected && groupKey(selected.workspace_path) === next) return
+  const latest = conversations.value.find(
+    (conversation) => groupKey(conversation.workspace_path) === next,
+  )
+  if (latest) void selectConversation(latest)
+  else newChat(next)
+}
+
+function handleAddWorkspace(path: string) {
+  const next = groupKey(path)
+  if (!next || addedWorkspaces.value.includes(next)) return
+  addedWorkspaces.value = [...addedWorkspaces.value, next]
+  persistWorkspaces()
+  mobileOpen.value = false
+}
+
+async function handleRemoveWorkspace(path: string) {
+  const group = workspaceGroups.value.find((item) => item.path === path)
+  if (!group?.removable) return
+  try {
+    await ElMessageBox.confirm(
+      `从侧栏移除「${group.label}」？工作区文件与会话不会被删除，可随时重新添加。`,
+      '移除工作区',
+      { type: 'warning', confirmButtonText: '移除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  addedWorkspaces.value = addedWorkspaces.value.filter((item) => item !== path)
+  persistWorkspaces()
+  if (currentWorkspacePath.value === path) applyWorkspace('')
+}
+
+function handleNewChatInWorkspace(path: string) {
+  const next = groupKey(path)
+  currentWorkspacePath.value = next
+  localStorage.setItem(WORKSPACE_CURRENT_KEY, next)
+  newChat(next)
+  mobileOpen.value = false
+}
+
+async function handleDeleteSession(id: string) {
+  const conversation = conversations.value.find((item) => item.id === id)
+  const requestAgentId = agentId.value
+  if (!conversation || !requestAgentId) return
+  try {
+    await ElMessageBox.confirm(
+      `确定删除会话「${conversation.title || '未命名会话'}」？会话消息将删除，执行记录仍保留在执行中心。`,
+      '删除会话',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await userAgentsApi.deleteConversation(requestAgentId, id)
+  } catch (err) {
+    ElMessage.error(`删除失败：${describeError(err)}`)
+    return
+  }
+  if (requestAgentId !== agentId.value) return
+  const remaining = conversations.value.filter((item) => item.id !== id)
+  conversations.value = remaining
+  delete latestExecutions.value[id]
+  delete runtimes[id]
+  if (selectedConversationId.value === id) {
+    clearChat()
+    const next = remaining.find(
+      (item) => groupKey(item.workspace_path) === currentWorkspacePath.value,
+    )
+    if (next) void selectConversation(next)
+  }
+  ElMessage.success('会话已删除')
+}
+
+function openSidebarFiles() {
+  openFileManager(currentWorkspacePath.value ? { path: currentWorkspacePath.value } : undefined)
 }
 
 function handleSelectSession(id: string) {
@@ -444,9 +801,19 @@ async function logout() {
   await router.push('/login')
 }
 
-function openFileManager() {
+function openFileManager(target?: { ownerId?: string; path?: string }) {
   mobileOpen.value = false
-  void router.push({ name: 'files' })
+  const query: Record<string, string> = {}
+  if (target?.ownerId) query.owner_id = target.ownerId
+  if (target?.path) query.path = target.path
+  void router.push({ name: 'files', query })
+}
+
+function openPanelInManager() {
+  const target = explorerRef.value?.getManagerTarget()
+  openFileManager(
+    target || (currentWorkspacePath.value ? { path: currentWorkspacePath.value } : undefined),
+  )
 }
 
 function togglePreview() {
@@ -474,11 +841,7 @@ function closeArtifact() {
 
 function switchTab(tab: 'files' | 'artifacts') {
   fileTab.value = tab
-  if (tab === 'artifacts' && !activeArtifact.value) {
-    const preferred =
-      panelArtifacts.value.find((item) => item.status === 'ready') || panelArtifacts.value[0]
-    if (preferred) activeArtifact.value = preferred
-  }
+  activeArtifact.value = null
 }
 
 function findArtifact(id: string): ArtifactInfo | null {
@@ -552,6 +915,7 @@ function reattachArtifacts() {
 
 function openArtifact(artifact: ArtifactInfo) {
   activeArtifact.value = artifact
+  fileTab.value = 'artifacts'
   rightVisible.value = true
 }
 
@@ -657,6 +1021,30 @@ function finalizeAssistant(payload: Record<string, unknown>) {
   }
 }
 
+function markThinkingSteps(status: 'success' | 'failed') {
+  for (const step of thinkingSteps.value) {
+    if (step.status === 'running') step.status = status
+    if (step.kind === 'thinking') {
+      step.title = status === 'success' ? '已完成思考' : '思考中断'
+    }
+  }
+}
+
+function usageFrom(value: unknown): Record<string, number> {
+  const result: Record<string, number> = {}
+  if (value && typeof value === 'object') {
+    for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+      const parsed = Number(raw)
+      if (Number.isFinite(parsed)) result[key] = parsed
+    }
+  }
+  return result
+}
+
+function mergeUsage(target: Record<string, number>, value: unknown): void {
+  for (const [key, parsed] of Object.entries(usageFrom(value))) target[key] = parsed
+}
+
 function upsertTool(payload: Record<string, unknown>, completed: boolean) {
   const key = String(payload.tool_call_id || `${payload.tool_name || 'tool'}-${streamSeq.value}`)
   const existing = liveToolCalls.value.find((item) => item.id === key)
@@ -673,18 +1061,52 @@ function upsertTool(payload: Record<string, unknown>, completed: boolean) {
       completed && typeof payload.duration_ms === 'number' ? payload.duration_ms : null,
     arguments: parsedArguments,
     error: completed && payload.error ? String(payload.error) : null,
+    output: completed ? payload.output : existing?.output,
   }
   if (existing) Object.assign(existing, next)
   else liveToolCalls.value.push(next)
+
+  const stepId = `tool:${key}`
+  const step = thinkingSteps.value.find((item) => item.id === stepId)
+  const stepData: ThinkingStep = {
+    id: stepId,
+    kind: 'tool',
+    title: next.name,
+    status: next.status,
+    durationMs: next.durationMs,
+    arguments: next.arguments,
+    error: next.error,
+    output: next.output,
+  }
+  if (step) Object.assign(step, stepData)
+  else thinkingSteps.value.push(stepData)
 }
 
 async function finalizeRun(nextStatus: string) {
   liveStatus.value = nextStatus
   clearQueuePolling()
   queuePosition.value = null
-  if (execution.value) execution.value = { ...execution.value, status: nextStatus }
   const conversationId = selectedConversationId.value
+  if (execution.value) execution.value = { ...execution.value, status: nextStatus }
+  if (conversationId) {
+    const runtime = runtimes[conversationId]
+    if (runtime && execution.value && runtime.executionId === execution.value.id) {
+      runtime.status = nextStatus
+      runtime.execution = { ...runtime.execution, status: nextStatus }
+      runtime.queuePosition = null
+      runtime.assistantDraftId = assistantDraftId.value
+      runtime.liveToolCalls = [...liveToolCalls.value]
+    }
+    const latest = latestExecutions.value[conversationId]
+    if (latest && runtime && latest.id === runtime.executionId) {
+      latestExecutions.value = {
+        ...latestExecutions.value,
+        [conversationId]: { ...latest, status: nextStatus },
+      }
+    }
+  }
   await Promise.all([loadConversations(false), conversationId ? loadMessages(conversationId) : null])
+  scheduleStatusPolling()
 }
 
 function handleStreamEvent(event: ExecutionEventDto) {
@@ -698,6 +1120,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
   switch (event.type) {
     case 'execution_queued': {
       liveStatus.value = 'queued'
+      thinkingHint.value = '正在排队…'
       const position = Number(payload.position)
       if (Number.isFinite(position) && position > 0) queuePosition.value = position
       startQueuePolling(activeId)
@@ -705,12 +1128,24 @@ function handleStreamEvent(event: ExecutionEventDto) {
     }
     case 'execution_started':
       liveStatus.value = 'running'
+      thinkingHint.value = '正在理解你的问题…'
+      if (!thinkingSteps.value.some((item) => item.id === 'thinking')) {
+        thinkingSteps.value.push({
+          id: 'thinking',
+          kind: 'thinking',
+          title: '正在理解问题…',
+          status: 'running',
+        })
+      }
       clearQueuePolling()
       queuePosition.value = null
       break
     case 'message_delta': {
       const delta = String(payload.delta ?? payload.content ?? '')
       if (!delta) break
+      thinkingHint.value = '正在生成回答…'
+      const thinking = thinkingSteps.value.find((item) => item.id === 'thinking')
+      if (thinking) thinking.title = '正在生成回答…'
       ensureDraft().content += delta
       break
     }
@@ -724,19 +1159,44 @@ function handleStreamEvent(event: ExecutionEventDto) {
       break
     case 'tool_call_started':
       liveStatus.value = 'running'
+      thinkingHint.value = `正在调用工具 ${String(payload.tool_name || '')}…`
       upsertTool(payload, false)
       break
     case 'tool_call_completed':
+      thinkingHint.value = '正在整理工具结果…'
       upsertTool(payload, true)
       break
+    case 'llm_call_completed': {
+      const tokens = usageFrom(payload)
+      const stepId = `model:${event.seq}`
+      if (!thinkingSteps.value.some((item) => item.id === stepId)) {
+        thinkingSteps.value.push({
+          id: stepId,
+          kind: 'model',
+          title: `模型调用 · ${String(payload.model || payload.provider || '模型')}`,
+          status: String(payload.status || 'success'),
+          durationMs:
+            typeof payload.duration_ms === 'number' ? payload.duration_ms : null,
+          tokens,
+          error: payload.error ? String(payload.error) : null,
+        })
+      }
+      mergeUsage(liveUsage.value, payload.cumulative ?? payload)
+      thinkingHint.value = '正在思考下一步…'
+      break
+    }
     case 'approval_required':
       liveStatus.value = 'waiting_approval'
+      thinkingHint.value = '等待人工审批…'
       break
     case 'approval_resolved':
       liveStatus.value = 'running'
       break
     case 'execution_completed': {
       stopDraftStreaming()
+      thinkingHint.value = ''
+      markThinkingSteps('success')
+      mergeUsage(liveUsage.value, payload.usage)
       const output = String(payload.output ?? '')
       if (output && !messages.value.some((item) => item.role === 'assistant' && item.content)) {
         messages.value.push({
@@ -751,58 +1211,91 @@ function handleStreamEvent(event: ExecutionEventDto) {
     }
     case 'execution_incomplete':
       stopDraftStreaming()
+      thinkingHint.value = ''
+      markThinkingSteps('failed')
+      mergeUsage(liveUsage.value, payload.usage)
       void finalizeRun('incomplete')
       break
     case 'execution_failed':
       stopDraftStreaming()
+      thinkingHint.value = ''
+      markThinkingSteps('failed')
       chatError.value = String(payload.error || '执行失败')
       void finalizeRun('failed')
       break
     case 'execution_cancelled':
       stopDraftStreaming()
+      thinkingHint.value = ''
+      markThinkingSteps('failed')
       void finalizeRun('cancelled')
       break
     default:
       break
+  }
+  const conversationId = selectedConversationId.value
+  if (conversationId) {
+    const runtime = runtimes[conversationId]
+    if (runtime && runtime.executionId === activeId) {
+      runtime.status = liveStatus.value || runtime.status
+      runtime.queuePosition = queuePosition.value
+      runtime.lastEventSeq = Math.max(runtime.lastEventSeq, event.seq)
+      runtime.assistantDraftId = assistantDraftId.value
+      runtime.liveToolCalls = [...liveToolCalls.value]
+      if (execution.value) {
+        runtime.execution = { ...execution.value, status: runtime.status }
+      }
+    }
   }
 }
 
 async function send() {
   if (!canSend.value || !selectedAgent.value) return
   const requestAgentId = agentId.value
+  const sourceConversationId = selectedConversationId.value
+  const sourceWorkspacePath = sourceConversationId
+    ? groupKey(selectedConversation.value?.workspace_path)
+    : currentWorkspacePath.value
   const text = draft.value.trim()
   const uploaded = [...attachments.value]
   const artifactIds = uploaded.map((item) => item.id)
+  const localUserId = `local-user-${Date.now()}`
+  const viewEpochAtStart = viewEpoch
+  let conversationId = sourceConversationId
   chatError.value = ''
   sending.value = true
   try {
-    let conversationId = selectedConversationId.value
     if (!conversationId) {
       const createdConversation = await userAgentsApi.createConversation(requestAgentId, {
         title: text.slice(0, 40),
+        workspace_path: sourceWorkspacePath,
       })
       if (requestAgentId !== agentId.value) return
       conversationId = createdConversation.id
-      selectedConversationId.value = conversationId
       conversations.value = [
         createdConversation,
         ...conversations.value.filter((item) => item.id !== createdConversation.id),
       ]
       autoSelectPending = false
+      if (selectedConversationId.value === '' && viewEpoch === viewEpochAtStart) {
+        selectedConversationId.value = conversationId
+        currentWorkspacePath.value = groupKey(createdConversation.workspace_path)
+      }
     }
 
-    messages.value.push({
-      id: `local-user-${Date.now()}`,
-      role: 'user',
-      content: text,
-      created_at: new Date().toISOString(),
-    })
-    draft.value = ''
-    attachments.value = []
-    messagesToken += 1
-    execution.value = null
-    resetLiveState()
-    liveStatus.value = 'pending'
+    if (selectedConversationId.value === conversationId && viewEpoch === viewEpochAtStart) {
+      messages.value.push({
+        id: localUserId,
+        role: 'user',
+        content: text,
+        created_at: new Date().toISOString(),
+      })
+      draft.value = ''
+      attachments.value = []
+      messagesToken += 1
+      execution.value = null
+      resetLiveState()
+      liveStatus.value = 'pending'
+    }
 
     const created = await executionsApi.create({
       agent_id: requestAgentId,
@@ -811,18 +1304,38 @@ async function send() {
       artifact_ids: artifactIds,
     })
     if (requestAgentId !== agentId.value) return
-    execution.value = created
-    liveStatus.value = created.status
-    startStream(created.id, 0)
-    if (created.status === 'queued' || created.status === 'pending') {
-      startQueuePolling(created.id)
+    latestExecutions.value = { ...latestExecutions.value, [conversationId]: created }
+    const runtime = ensureRuntime(conversationId, created)
+    runtime.executionId = created.id
+    runtime.execution = { ...created }
+    runtime.status = created.status
+    runtime.queuePosition = null
+    runtime.lastEventSeq = 0
+    runtime.assistantDraftId = ''
+    runtime.liveToolCalls = []
+    if (selectedConversationId.value === conversationId) {
+      execution.value = created
+      liveStatus.value = created.status
+      if (viewEpoch !== viewEpochAtStart) await loadMessages(conversationId)
+      if (selectedConversationId.value === conversationId && execution.value?.id === created.id) {
+        startStream(created.id, 0)
+        if (created.status === 'queued' || created.status === 'pending') {
+          startQueuePolling(created.id)
+        }
+      }
     }
+    scheduleStatusPolling()
     void loadConversations(false)
   } catch (err) {
-    messages.value = messages.value.filter((item) => !item.id.startsWith('local-user-'))
-    draft.value = text
-    attachments.value = uploaded
-    chatError.value = describeError(err)
+    const message = describeError(err)
+    if (selectedConversationId.value === conversationId) {
+      messages.value = messages.value.filter((item) => item.id !== localUserId)
+      draft.value = text
+      attachments.value = uploaded
+      chatError.value = message
+    } else {
+      ElMessage.error(`发送失败：${message}`)
+    }
   } finally {
     sending.value = false
   }
@@ -854,10 +1367,26 @@ function applySuggestion(prompt: string) {
 async function cancelGeneration() {
   const id = execution.value?.id
   if (!id || cancelLoading.value) return
+  const conversationId = selectedConversationId.value
   cancelLoading.value = true
   try {
     await executionsApi.cancel(id)
     liveStatus.value = 'cancelling'
+    if (conversationId) {
+      const runtime = runtimes[conversationId]
+      if (runtime && runtime.executionId === id) {
+        runtime.status = 'cancelling'
+        runtime.execution = { ...runtime.execution, status: 'cancelling' }
+      }
+      const latest = latestExecutions.value[conversationId]
+      if (latest?.id === id) {
+        latestExecutions.value = {
+          ...latestExecutions.value,
+          [conversationId]: { ...latest, status: 'cancelling' },
+        }
+      }
+    }
+    scheduleStatusPolling()
     ElMessage.success('已请求停止生成')
   } catch (err) {
     ElMessage.error(`停止失败：${describeError(err)}`)
@@ -866,44 +1395,10 @@ async function cancelGeneration() {
   }
 }
 
-function openPreviewFile(entry: UserFileEntry) {
+function openPreviewFile(entry: UserFileEntry, ownerId = '') {
   previewFile.value = entry
+  previewOwnerId.value = ownerId
   previewVisible.value = true
-}
-
-async function uploadToBrowser(files: File[]) {
-  if (!files.length || browserUploading.value) return
-  browserUploading.value = true
-  try {
-    for (const file of files) {
-      const target = browserPath.value ? `${browserPath.value}/${file.name}` : file.name
-      await filesApi.upload(file, { path: target })
-    }
-    browserRefreshKey.value += 1
-    ElMessage.success(`已上传 ${files.length} 个文件`)
-  } catch (err) {
-    ElMessage.error(`上传失败：${describeError(err)}`)
-  } finally {
-    browserUploading.value = false
-  }
-}
-
-async function downloadFromBrowser(entry: UserFileEntry) {
-  if (entry.type !== 'file') return
-  try {
-    const blob = await filesApi.download(entry.path || entry.name)
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = entry.name
-    link.rel = 'noopener'
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    window.setTimeout(() => URL.revokeObjectURL(url), 4000)
-  } catch (err) {
-    ElMessage.error(`下载失败：${describeError(err)}`)
-  }
 }
 
 function notifyCopied() {
@@ -929,6 +1424,13 @@ function endResize() {
   document.body.style.userSelect = ''
 }
 
+function clampPreviewWidth(width: number, containerWidth?: number): number {
+  const upper = containerWidth
+    ? Math.max(PANEL_MIN_WIDTH, Math.min(PANEL_MAX_WIDTH, containerWidth - CHAT_MIN_WIDTH))
+    : PANEL_MAX_WIDTH
+  return Math.min(upper, Math.max(PANEL_MIN_WIDTH, Math.round(width)))
+}
+
 function startResize(event: PointerEvent) {
   if (isCompactViewport()) return
   const row = contentRow.value
@@ -937,10 +1439,8 @@ function startResize(event: PointerEvent) {
   resizing.value = true
   document.body.style.userSelect = 'none'
   const rect = row.getBoundingClientRect()
-  const minRatio = Math.min(0.6, 360 / rect.width)
   const move = (pointer: PointerEvent) => {
-    const ratio = (rect.right - pointer.clientX) / rect.width
-    previewRatio.value = Math.min(0.6, Math.max(minRatio, ratio))
+    previewWidth.value = clampPreviewWidth(rect.right - pointer.clientX, rect.width)
   }
   const stop = () => endResize()
   window.addEventListener('pointermove', move)
@@ -958,10 +1458,16 @@ function onResizeKeydown(event: KeyboardEvent) {
   const row = contentRow.value
   if (!row) return
   event.preventDefault()
-  const minRatio = Math.min(0.6, 360 / row.getBoundingClientRect().width)
-  const step = event.key === 'ArrowLeft' ? 0.02 : -0.02
-  previewRatio.value = Math.min(0.6, Math.max(minRatio, previewRatio.value + step))
+  const step = event.key === 'ArrowLeft' ? 20 : -20
+  previewWidth.value = clampPreviewWidth(
+    previewWidth.value + step,
+    row.getBoundingClientRect().width,
+  )
 }
+
+watch(previewWidth, (width) => localStorage.setItem(PANEL_WIDTH_KEY, String(width)), {
+  flush: 'post',
+})
 
 function handleViewportChange(event: MediaQueryListEvent) {
   if (!event.matches) mobileOpen.value = false
@@ -984,6 +1490,7 @@ watch(
     if (next === previous) return
     if (next) persistAgent(next)
     clearChat()
+    resetRuntimes()
     autoSelectPending = true
     chatError.value = ''
     if (next) {
@@ -1001,6 +1508,7 @@ onMounted(async () => {
   mediaQuery = window.matchMedia('(max-width: 1279px)')
   mediaQuery.addEventListener('change', handleViewportChange)
   window.addEventListener('keydown', handleGlobalKeydown)
+  void loadWorkspaceFolders()
   await ensureDefaultAgent()
   if (agentId.value) {
     await loadConversations(autoSelectPending)
@@ -1010,6 +1518,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   clearQueuePolling()
+  clearStatusPolling()
   stopStream()
   endResize()
   mediaQuery?.removeEventListener('change', handleViewportChange)
@@ -1022,7 +1531,9 @@ onBeforeUnmount(() => {
     <AppSidebar
       :collapsed="sidebarCollapsed"
       :mobile-open="mobileOpen"
-      :sessions="sessions"
+      :groups="workspaceGroups"
+      :workspaces="availableWorkspaces"
+      :active-workspace-path="currentWorkspacePath"
       :active-session-id="selectedConversationId"
       :loading="conversationsLoading"
       :error="conversationsError"
@@ -1030,8 +1541,13 @@ onBeforeUnmount(() => {
       :user="auth.user"
       @toggle="toggleSidebar"
       @new-chat="handleNewChat"
+      @select-workspace="applyWorkspace"
+      @add-workspace="handleAddWorkspace"
+      @remove-workspace="handleRemoveWorkspace"
+      @new-chat-in-workspace="handleNewChatInWorkspace"
       @select-session="handleSelectSession"
-      @open-files="openFileManager"
+      @delete-session="handleDeleteSession"
+      @open-files="openSidebarFiles"
       @open-settings="handleSettings"
       @refresh="refreshConversations"
       @close-mobile="mobileOpen = false"
@@ -1067,6 +1583,29 @@ onBeforeUnmount(() => {
           @stop="cancelGeneration"
           @open-settings="handleSettings"
         />
+
+        <button
+          class="memory-entry"
+          type="button"
+          title="长期记忆"
+          aria-label="长期记忆"
+          @click="router.push({ name: 'memory' })"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            width="18"
+            height="18"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5z" />
+            <path d="M4 18.5A2.5 2.5 0 0 1 6.5 16H20" />
+          </svg>
+        </button>
       </div>
 
       <div ref="contentRow" class="content-row" :class="{ resizing }">
@@ -1111,6 +1650,9 @@ onBeforeUnmount(() => {
               :loading="messagesLoading"
               :streaming="isActive"
               :tool-calls="liveToolCalls"
+              :thinking-steps="thinkingSteps"
+              :thinking-hint="thinkingHint"
+              :usage="liveUsage"
               :error="chatAlert"
               @open-artifact="openArtifact"
               @copy="notifyCopied"
@@ -1151,17 +1693,7 @@ onBeforeUnmount(() => {
               @keydown="onResizeKeydown"
             />
 
-            <ArtifactPanel
-              v-if="activeArtifact"
-              :artifact="activeArtifact"
-              :siblings="panelArtifacts"
-              :open="true"
-              @close="closeArtifact"
-              @select="selectArtifact"
-            />
-
-            <template v-else>
-              <header class="preview-head">
+            <header class="preview-head">
                 <div class="preview-tabs" role="tablist" aria-label="预览类型">
                   <button
                     type="button"
@@ -1185,33 +1717,53 @@ onBeforeUnmount(() => {
                     <span v-if="panelArtifacts.length" class="tab-count">{{ panelArtifacts.length }}</span>
                   </button>
                 </div>
-                <button
-                  type="button"
-                  class="preview-close"
-                  aria-label="关闭预览"
-                  title="关闭预览"
-                  @click="closePreview"
-                >
-                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
-                    <path d="M5 5l10 10M15 5 5 15" />
-                  </svg>
-                </button>
-              </header>
+                <div class="preview-head-actions">
+                  <button
+                    type="button"
+                    class="preview-close"
+                    aria-label="在完整工作区打开"
+                    title="在完整工作区打开"
+                    @click="openPanelInManager"
+                  >
+                    <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M11 4h5v5M16 4l-6.5 6.5" />
+                      <path d="M15 12v3a1.5 1.5 0 0 1-1.5 1.5h-8A1.5 1.5 0 0 1 4 15V7a1.5 1.5 0 0 1 1.5-1.5H8" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    class="preview-close"
+                    aria-label="关闭预览"
+                    title="关闭预览"
+                    @click="closePreview"
+                  >
+                    <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+                      <path d="M5 5l10 10M15 5 5 15" />
+                    </svg>
+                  </button>
+                </div>
+            </header>
 
-              <div v-if="fileTab === 'files'" class="preview-body">
-                <FileBrowser
+            <ArtifactPanel
+              v-if="fileTab === 'artifacts' && activeArtifact"
+              :artifact="activeArtifact"
+              :siblings="panelArtifacts"
+              :open="true"
+              @close="closeArtifact"
+              @select="selectArtifact"
+            />
+
+            <div v-show="fileTab === 'files'" class="preview-body">
+                <FileExplorer
+                  ref="explorerRef"
+                  :key="currentWorkspacePath || 'root'"
                   class="preview-browser"
-                  :path="browserPath"
-                  :refresh-key="browserRefreshKey"
-                  @update:path="browserPath = $event"
-                  @open="openPreviewFile"
-                  @upload="uploadToBrowser"
-                  @download="downloadFromBrowser"
-                  @open-manager="openFileManager"
+                  :workspace-path="currentWorkspacePath"
+                  @open-file="openPreviewFile($event.entry, $event.ownerId)"
                 />
               </div>
 
-              <div v-else class="preview-body">
+              <div v-if="fileTab === 'artifacts' && !activeArtifact" class="preview-body">
                 <div v-if="panelArtifacts.length" class="artifact-list">
                   <button
                     v-for="artifact in panelArtifacts"
@@ -1238,7 +1790,6 @@ onBeforeUnmount(() => {
                   执行生成的产物与上传的附件会出现在这里，点击后在右侧预览。
                 </div>
               </div>
-            </template>
           </aside>
         </Transition>
       </div>
@@ -1280,7 +1831,7 @@ onBeforeUnmount(() => {
       @select="chooseAgentById"
     />
 
-    <FilePreviewDialog v-model="previewVisible" :file="previewFile" />
+    <FilePreviewDialog v-model="previewVisible" :file="previewFile" :owner-id="previewOwnerId" />
   </div>
 </template>
 
@@ -1336,6 +1887,31 @@ onBeforeUnmount(() => {
 .mobile-menu:hover {
   background: var(--surface);
   color: var(--text);
+}
+
+.memory-entry {
+  display: grid;
+  flex: 0 0 48px;
+  place-items: center;
+  width: 48px;
+  height: 56px;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.memory-entry:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.memory-entry:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .content-row {
@@ -1414,8 +1990,9 @@ onBeforeUnmount(() => {
   display: flex;
   flex: 0 0 auto;
   flex-direction: column;
-  min-width: 360px;
-  max-width: 60%;
+  width: 340px;
+  min-width: 280px;
+  max-width: 560px;
   min-height: 0;
   overflow: hidden;
   border-left: 1px solid var(--border);
@@ -1519,6 +2096,13 @@ onBeforeUnmount(() => {
   color: var(--muted);
   font-size: 11px;
   line-height: 1;
+}
+
+.preview-head-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 2px;
 }
 
 .preview-close {

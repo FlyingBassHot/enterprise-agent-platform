@@ -20,6 +20,8 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from app.core.config import get_settings
+from app.core.context import ContextEngine, ContextRequest
+from app.core.context.registry import get_context_inspector
 from app.core.contracts import (
     AgentLoader,
     AgentSnapshot,
@@ -36,7 +38,10 @@ from app.modules.runtime.context import (
     LLMCallRecord,
     accumulate_usage,
     build_system_prompt,
+    enforce_token_budget,
     mask_arguments,
+    model_profile_from_resolver,
+    to_chat_messages,
     truncate_tool_output,
 )
 from app.modules.workflow.schemas import WorkflowNode, WorkflowSnapshot
@@ -663,14 +668,50 @@ class _WorkflowExecutor:
         timeout_seconds = self._node_timeout(node) or float(snapshot.timeout_seconds or 0) or None
         usage = dict(state.get("usage") or {})
         final_text: str | None = None
+        settings = get_settings()
+        resolved_model: Any | None = None
+        try:
+            resolved_model = await self.model_gateway.resolve(snapshot.model.config_id)
+        except Exception:  # noqa: BLE001 - only the budget profile degrades here
+            resolved_model = None
+        profile = model_profile_from_resolver(resolved_model, snapshot, settings)
+        hard_input_limit = max(
+            0,
+            profile.context_window
+            - profile.max_output_tokens
+            - profile.safety_margin,
+        )
 
         for _ in range(max_iterations):
+            fitted, _tokens_saved = enforce_token_budget(
+                [message.model_dump(exclude_none=True) for message in messages],
+                budget_tokens=hard_input_limit,
+                keep_recent=int(settings.context_keep_recent_messages),
+            )
+            bundle = ContextEngine(
+                settings=settings, inspector=get_context_inspector()
+            ).build(
+                ContextRequest(
+                    model=profile,
+                    mandatory_messages=fitted,
+                    execution_id=self.execution_id,
+                )
+            )
+            await self.sink.emit(
+                "context_budget_report",
+                {
+                    "phase": "workflow",
+                    "node_id": node.id,
+                    "report": bundle.report.model_dump(),
+                },
+            )
+            call_messages = to_chat_messages(fitted)
             result = await self._with_retry(
                 node,
-                lambda: self._chat(
+                lambda call_messages=call_messages: self._chat(
                     node=node,
                     model_config_id=snapshot.model.config_id,
-                    messages=messages,
+                    messages=call_messages,
                     tools=tools,
                     temperature=snapshot.model.temperature,
                     max_tokens=snapshot.model.max_tokens,

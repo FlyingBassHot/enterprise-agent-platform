@@ -6,7 +6,8 @@ import { ArrowLeft, Link, Promotion, Refresh, Upload } from '@element-plus/icons
 import MessageBubble from '@/components/MessageBubble.vue'
 import ArtifactCard from '@/components/artifacts/ArtifactCard.vue'
 import ArtifactViewer from '@/components/artifacts/ArtifactViewer.vue'
-import ToolCallCard from '@/components/ToolCallCard.vue'
+import AgentThinkingPanel from '@/components/AgentThinkingPanel.vue'
+import type { ThinkingStep } from '@/components/thinking'
 import ApprovalDialog from '@/components/ApprovalDialog.vue'
 import KnowledgeCitations from '@/components/KnowledgeCitations.vue'
 import WebCitations from '@/components/WebCitations.vue'
@@ -54,16 +55,6 @@ interface ChatMessage {
   streaming?: boolean
   pending?: boolean
   artifacts?: ArtifactInfo[]
-}
-
-interface LiveToolCall {
-  id: string
-  name: string
-  status: string
-  ok?: boolean | null
-  durationMs?: number | null
-  arguments?: Record<string, unknown> | null
-  error?: string | null
 }
 
 interface LiveApproval {
@@ -126,7 +117,9 @@ const fileInput = ref<HTMLInputElement | null>(null)
 const execution = ref<ExecutionInfo | null>(null)
 const executionDetail = ref<ExecutionDetail | null>(null)
 const liveStatus = ref('')
-const liveToolCalls = ref<LiveToolCall[]>([])
+const thinkingSteps = ref<ThinkingStep[]>([])
+const thinkingHint = ref('')
+const liveUsage = ref<Record<string, number>>({})
 const liveApprovals = ref<LiveApproval[]>([])
 const knowledgeCitations = ref<KnowledgeCitation[]>([])
 const webCitations = ref<WebCitation[]>([])
@@ -210,6 +203,9 @@ const status = computed(
 )
 
 const isActive = computed(() => Boolean(execution.value) && ACTIVE_STATUSES.includes(status.value))
+const hasThinking = computed(
+  () => thinkingSteps.value.length > 0 || isActive.value || Object.keys(liveUsage.value).length > 0,
+)
 
 const canDecide = computed(() => {
   if (!auth.has('approvals:write')) return false
@@ -302,6 +298,10 @@ function usageFrom(value: unknown): Record<string, number> {
     }
   }
   return result
+}
+
+function mergeUsage(target: Record<string, number>, value: unknown): void {
+  for (const [key, parsed] of Object.entries(usageFrom(value))) target[key] = parsed
 }
 
 async function loadAgents() {
@@ -559,7 +559,9 @@ async function restoreConversationExecution(conversationId: string) {
 
 function resetLiveState() {
   appliedSeq = 0
-  liveToolCalls.value = []
+  thinkingSteps.value = []
+  thinkingHint.value = ''
+  liveUsage.value = {}
   liveApprovals.value = []
   knowledgeCitations.value = []
   webCitations.value = []
@@ -888,29 +890,39 @@ function stopDraftStreaming() {
   assistantDraftId.value = ''
 }
 
+function markThinkingSteps(status: 'success' | 'failed') {
+  for (const step of thinkingSteps.value) {
+    if (step.status === 'running') step.status = status
+    if (step.kind === 'thinking') {
+      step.title = status === 'success' ? '已完成思考' : '思考中断'
+    }
+  }
+}
+
 function upsertTool(payload: Record<string, unknown>, completed: boolean) {
   const key = String(
     payload.tool_call_id || `${payload.tool_name || 'tool'}-${streamSeq.value}`,
   )
-  const existing = liveToolCalls.value.find((item) => item.id === key)
-  const parsedArguments =
-    payload.arguments && typeof payload.arguments === 'object'
-      ? (payload.arguments as Record<string, unknown>)
-      : existing?.arguments || null
-  const next: LiveToolCall = {
-    id: key,
-    name: String(payload.tool_name || existing?.name || '工具'),
+  const stepId = `tool:${key}`
+  const existing = thinkingSteps.value.find((item) => item.id === stepId)
+  const stepData: ThinkingStep = {
+    id: stepId,
+    kind: 'tool',
+    title: String(payload.tool_name || existing?.title || '工具'),
     status: completed
       ? String(payload.status || (payload.ok ? 'success' : 'failed'))
       : 'running',
-    ok: completed ? Boolean(payload.ok) : null,
     durationMs:
       completed && typeof payload.duration_ms === 'number' ? payload.duration_ms : null,
-    arguments: parsedArguments,
+    arguments:
+      payload.arguments && typeof payload.arguments === 'object'
+        ? (payload.arguments as Record<string, unknown>)
+        : existing?.arguments || null,
     error: completed && payload.error ? String(payload.error) : null,
+    output: completed ? payload.output : existing?.output,
   }
-  if (existing) Object.assign(existing, next)
-  else liveToolCalls.value.push(next)
+  if (existing) Object.assign(existing, stepData)
+  else thinkingSteps.value.push(stepData)
 }
 
 function addApproval(payload: Record<string, unknown>) {
@@ -1019,10 +1031,22 @@ function handleStreamEvent(event: ExecutionEventDto) {
   switch (event.type) {
     case 'execution_started':
       liveStatus.value = 'running'
+      thinkingHint.value = '正在理解你的问题…'
+      if (!thinkingSteps.value.some((item) => item.id === 'thinking')) {
+        thinkingSteps.value.push({
+          id: 'thinking',
+          kind: 'thinking',
+          title: '正在理解问题…',
+          status: 'running',
+        })
+      }
       break
     case 'message_delta': {
       const delta = String(payload.delta ?? payload.content ?? '')
       if (!delta) break
+      thinkingHint.value = '正在生成回答…'
+      const thinking = thinkingSteps.value.find((item) => item.id === 'thinking')
+      if (thinking) thinking.title = '正在生成回答…'
       const message = ensureDraft()
       message.content += delta
       break
@@ -1053,13 +1077,35 @@ function handleStreamEvent(event: ExecutionEventDto) {
       break
     case 'tool_call_started':
       liveStatus.value = 'running'
+      thinkingHint.value = `正在调用工具 ${String(payload.tool_name || '')}…`
       upsertTool(payload, false)
       break
     case 'tool_call_completed':
+      thinkingHint.value = '正在整理工具结果…'
       upsertTool(payload, true)
       break
+    case 'llm_call_completed': {
+      const tokens = usageFrom(payload)
+      const stepId = `model:${event.seq}`
+      if (!thinkingSteps.value.some((item) => item.id === stepId)) {
+        thinkingSteps.value.push({
+          id: stepId,
+          kind: 'model',
+          title: `模型调用 · ${String(payload.model || payload.provider || '模型')}`,
+          status: String(payload.status || 'success'),
+          durationMs:
+            typeof payload.duration_ms === 'number' ? payload.duration_ms : null,
+          tokens,
+          error: payload.error ? String(payload.error) : null,
+        })
+      }
+      mergeUsage(liveUsage.value, payload.cumulative ?? payload)
+      thinkingHint.value = '正在思考下一步…'
+      break
+    }
     case 'approval_required':
       liveStatus.value = 'waiting_approval'
+      thinkingHint.value = '等待人工审批…'
       addApproval(payload)
       break
     case 'approval_resolved':
@@ -1085,6 +1131,9 @@ function handleStreamEvent(event: ExecutionEventDto) {
     }
     case 'execution_completed': {
       stopDraftStreaming()
+      thinkingHint.value = ''
+      markThinkingSteps('success')
+      mergeUsage(liveUsage.value, payload.usage)
       const output = String(payload.output ?? '')
       if (output && !messages.value.some((item) => item.role === 'assistant')) {
         messages.value.push({
@@ -1106,6 +1155,9 @@ function handleStreamEvent(event: ExecutionEventDto) {
     }
     case 'execution_incomplete': {
       stopDraftStreaming()
+      thinkingHint.value = ''
+      markThinkingSteps('failed')
+      mergeUsage(liveUsage.value, payload.usage)
       const stopReason = String(payload.stop_reason || '')
       if (stopReason === 'empty_response' && !chatError.value) {
         chatError.value = '模型未返回有效回答；本轮未完成，可直接发送下一条消息继续。'
@@ -1123,6 +1175,8 @@ function handleStreamEvent(event: ExecutionEventDto) {
     }
     case 'execution_failed': {
       stopDraftStreaming()
+      thinkingHint.value = ''
+      markThinkingSteps('failed')
       chatError.value = String(payload.error || '执行失败')
       liveStatus.value = 'failed'
       void finalizeExecution('failed')
@@ -1130,6 +1184,8 @@ function handleStreamEvent(event: ExecutionEventDto) {
     }
     case 'execution_cancelled':
       stopDraftStreaming()
+      thinkingHint.value = ''
+      markThinkingSteps('failed')
       liveStatus.value = 'cancelled'
       void finalizeExecution('cancelled')
       break
@@ -1713,19 +1769,13 @@ onMounted(async () => {
               compact
             />
 
-            <div v-if="liveToolCalls.length" class="tool-stack">
-              <div class="tool-stack-title">工具调用</div>
-              <ToolCallCard
-                v-for="call in liveToolCalls"
-                :key="call.id"
-                :name="call.name"
-                :status="call.status"
-                :ok="call.ok"
-                :duration-ms="call.durationMs"
-                :arguments="call.arguments"
-                :error="call.error"
-              />
-            </div>
+            <AgentThinkingPanel
+              v-if="hasThinking"
+              :steps="thinkingSteps"
+              :running="isActive"
+              :hint="thinkingHint"
+              :usage="liveUsage"
+            />
 
             <div v-if="dialogApproval && !approvalDialogVisible" class="approval-prompt">
               <div>
@@ -2176,22 +2226,6 @@ onMounted(async () => {
   font-size: 12px;
   color: var(--app-muted);
   max-width: 420px;
-}
-
-.tool-stack {
-  margin-top: 8px;
-  padding-top: 12px;
-  border-top: 1px dashed var(--app-border);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.tool-stack-title {
-  font-size: 11.5px;
-  font-weight: 650;
-  color: var(--app-muted);
-  letter-spacing: 0.4px;
 }
 
 .approval-prompt {

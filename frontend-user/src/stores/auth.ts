@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { authApi } from '@own/api/user'
+import { useFilesStore } from '@own/stores/files'
 import { describeError } from '@own/api/client'
 import type { UserProfile } from '@own/types'
 
@@ -45,6 +46,7 @@ export const useAuthStore = defineStore('user-auth', () => {
       const nextToken = data.access_token || data.token || ''
       if (!nextToken) throw new Error('登录响应缺少访问令牌')
       const profile = data.user || (await authApi.me())
+      useFilesStore().reset()
       persist(nextToken, profile)
       return profile
     } catch (err) {
@@ -73,6 +75,7 @@ export const useAuthStore = defineStore('user-auth', () => {
   }
 
   function logout() {
+    useFilesStore().reset()
     persist('', null)
   }
 

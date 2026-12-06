@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { Refresh, Search } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import PageGuide from '@/components/PageGuide.vue'
 import { capabilitiesApi } from '@/api/platform'
 import type {
   CapabilityCategory,
@@ -161,6 +162,20 @@ onMounted(() => {
         </el-button>
       </template>
     </PageHeader>
+
+    <PageGuide title="使用说明：能力状态怎么读">
+      <ul>
+        <li>
+          每条能力展示依赖项、所需权限、审批策略和当前状态；状态在查询时实时解析，不是启动时缓存。
+        </li>
+        <li>
+          “可用”只代表依赖满足，<strong>不授予权限</strong>；实际调用仍会检查角色权限、Agent 绑定、配额与审批。
+        </li>
+        <li>
+          显示不可用时查看“降级原因”（缺二进制、缺配置、服务未启用等）；本页只读，不能直接修改配置。
+        </li>
+      </ul>
+    </PageGuide>
 
     <el-alert
       type="info"

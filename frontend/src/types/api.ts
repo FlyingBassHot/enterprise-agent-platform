@@ -868,6 +868,8 @@ export interface CapabilityKernel {
   prompt: string
 }
 
+export type MemoryScope = 'user' | 'workspace' | 'agent'
+
 export interface MemoryInfo {
   id: string
   kind: string
@@ -875,4 +877,92 @@ export interface MemoryInfo {
   confidence: number
   conversation_id: string | null
   updated_at: string
+  scope: MemoryScope
+  workspace_id: string | null
+  agent_id: string | null
+  source_agent_id: string | null
+  source_session_id: string | null
+  status: string
+  importance: number | null
+  summary: string | null
+  revision: number | null
+  created_at: string | null
+}
+
+export type MemoryKindBreakdown = Record<string, number>
+export type MemoryScopeBreakdown = Record<string, number>
+
+export interface MemoryStats {
+  total: number
+  by_kind: MemoryKindBreakdown
+  by_scope?: MemoryScopeBreakdown
+  last_updated_at: string | null
+  read_enabled: boolean
+  write_enabled: boolean
+}
+
+export interface MemorySettings {
+  read_enabled: boolean
+  write_enabled: boolean
+  updated_at?: string | null
+}
+
+export interface AdminMemoryStats {
+  users: number
+  total_memories: number
+  by_kind: MemoryKindBreakdown
+  by_scope: MemoryScopeBreakdown
+  disabled_read: number
+  disabled_write: number
+}
+
+export interface AdminMemoryUser {
+  user_id: string
+  username?: string | null
+  display_name?: string | null
+  total: number
+  by_kind: MemoryKindBreakdown
+  by_scope?: MemoryScopeBreakdown
+  updated_at: string | null
+}
+
+export interface ContextInspectorSummary {
+  executions: number
+  total_input_tokens: number
+  total_saved_tokens: number
+  avg_candidates: number
+  avg_injected: number
+  last_updated_at: string | null
+}
+
+export interface ContextBudgetItem {
+  id?: string
+  kind?: string
+  source?: string
+  title?: string
+  tokens?: number
+  score?: number
+  relevance?: number
+  priority?: number
+  injected?: boolean
+  [key: string]: unknown
+}
+
+export interface ContextBudgetReport {
+  execution_id?: string
+  id?: string
+  created_at?: string
+  model: string
+  context_window: number
+  input_target: number
+  mandatory_tokens: number
+  remaining: number
+  candidate_items: number
+  injected_items: number
+  compressed_before_tokens: number
+  compressed_after_tokens: number
+  retrieval_latency_ms: number
+  cache_hit: boolean
+  warnings: string[]
+  items: ContextBudgetItem[]
 }

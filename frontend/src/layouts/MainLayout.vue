@@ -6,6 +6,7 @@ import {
   Collection,
   Cpu,
   DataAnalysis,
+  DataLine,
   Document,
   FolderOpened,
   Grid,
@@ -42,6 +43,12 @@ const menuItems = computed(() => [
     icon: Collection,
     permission: '',
   },
+  {
+    path: '/settings/context-inspector',
+    label: '上下文检查器',
+    icon: DataLine,
+    permission: '',
+  },
   { path: '/knowledge', label: '知识库', icon: FolderOpened, permission: 'knowledge:read' },
   { path: '/skills', label: 'Skill 管理', icon: Reading, permission: 'skills:read' },
   { path: '/workflows', label: '工作流', icon: Share, permission: 'workflows:read' },
@@ -59,6 +66,7 @@ const activeMenu = computed(() => {
   const path = route.path
   if (path.startsWith('/settings/file-roots')) return '/settings/file-roots'
   if (path.startsWith('/settings/memory')) return '/settings/memory'
+  if (path.startsWith('/settings/context-inspector')) return '/settings/context-inspector'
   if (path.startsWith('/agents')) return '/agents'
   if (path.startsWith('/workspaces')) return '/workspaces'
   if (path.startsWith('/executions')) return '/executions'
@@ -105,7 +113,7 @@ onMounted(() => {
       </div>
     </el-aside>
 
-    <el-container>
+    <el-container class="main-shell">
       <el-header class="topbar">
         <div>
           <div class="page-title">{{ route.meta.title }}</div>
@@ -141,13 +149,24 @@ onMounted(() => {
 
 <style scoped>
 .app-shell {
-  min-height: 100vh;
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
   background: var(--app-bg);
+}
+
+.main-shell {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .sidebar {
   display: flex;
   flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
   background: linear-gradient(180deg, #101828 0%, #0b1220 100%);
   border-right: 1px solid rgba(255, 255, 255, 0.06);
   padding: 18px 12px;
@@ -185,8 +204,11 @@ onMounted(() => {
 }
 
 .sidebar-menu {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   border-right: 0;
-  flex: 1;
+  scrollbar-width: thin;
 }
 
 .sidebar-menu :deep(.el-menu-item) {
@@ -218,6 +240,7 @@ onMounted(() => {
 }
 
 .topbar {
+  flex: 0 0 auto;
   height: 76px;
   display: flex;
   align-items: center;
@@ -266,6 +289,9 @@ onMounted(() => {
 }
 
 .content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   padding: 24px 28px 40px;
 }
 

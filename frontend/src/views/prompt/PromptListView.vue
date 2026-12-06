@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Plus, Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import PageGuide from '@/components/PageGuide.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import PromptVariableEditor from '@/components/PromptVariableEditor.vue'
 import { promptsApi } from '@/api/platform'
@@ -236,6 +237,27 @@ onMounted(loadPrompts)
         </el-button>
       </template>
     </PageHeader>
+
+    <PageGuide title="使用说明：Prompt、版本与变量">
+      <ul>
+        <li>
+          Prompt 是模板，版本是不可变快照。要改内容请<strong>新建版本</strong>，旧版本保留可回看；
+          发布新版本不会自动切换已绑定旧版本的 Agent，需要到 Agent 编辑页重新选择版本。
+        </li>
+        <li>
+          变量在模板中写 <code>&#123;&#123; variable_name &#125;&#125;</code>；
+          变量名需以字母或下划线开头，只含字母、数字、下划线。必填变量未填写会阻止渲染，默认值可自动带出。
+        </li>
+        <li>
+          System / Task / Tool Instructions 只影响模型行为，<strong>不授予工具权限</strong>；
+          工具能否调用由 Agent 绑定、工具权限范围与审批共同决定。
+        </li>
+        <li>
+          “渲染预览”只验证当前选中版本，不会发布或改动线上配置。版本记录里的“当前”表示该 Prompt 的
+          <code>current_version</code>，不代表所有 Agent 都已切换。
+        </li>
+      </ul>
+    </PageGuide>
 
     <el-alert v-if="error" type="error" :closable="false" show-icon :title="error">
       <el-button link type="primary" @click="loadPrompts">重试</el-button>

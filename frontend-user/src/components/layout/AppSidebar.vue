@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
 import {
   ChatDotRound,
   Close,
+  Collection,
   Expand,
   Fold,
   FolderOpened,
@@ -11,14 +13,16 @@ import {
   Setting,
   User,
 } from '@element-plus/icons-vue'
-import type { SessionItem, UserProfile } from '@own/types'
+import type { SessionWorkspace, UserProfile, WorkspaceSessionGroup } from '@own/types'
 import SidebarSessionList from './SidebarSessionList.vue'
 
 const props = withDefaults(
   defineProps<{
     collapsed?: boolean
     mobileOpen?: boolean
-    sessions: SessionItem[]
+    groups?: WorkspaceSessionGroup[]
+    workspaces?: SessionWorkspace[]
+    activeWorkspacePath?: string
     activeSessionId?: string
     loading?: boolean
     error?: string
@@ -28,6 +32,9 @@ const props = withDefaults(
   {
     collapsed: false,
     mobileOpen: false,
+    groups: () => [],
+    workspaces: () => [],
+    activeWorkspacePath: '',
     activeSessionId: '',
     loading: false,
     error: '',
@@ -39,7 +46,12 @@ const props = withDefaults(
 const emit = defineEmits<{
   toggle: []
   'new-chat': []
+  'select-workspace': [path: string]
+  'add-workspace': [path: string]
+  'remove-workspace': [path: string]
+  'new-chat-in-workspace': [path: string]
   'select-session': [id: string]
+  'delete-session': [id: string]
   'open-files': []
   'open-settings': [command: 'account' | 'agents']
   refresh: []
@@ -85,6 +97,21 @@ function handleSettings(command: string | number | Record<string, unknown>) {
 
 function handleSelectSession(id: string) {
   emit('select-session', id)
+}
+
+const addableWorkspaces = computed(() =>
+  props.workspaces
+    .filter(
+      (workspace) =>
+        workspace.path !== '' &&
+        !props.groups.some((group) => group.path === workspace.path),
+    )
+    .sort((a, b) => a.label.localeCompare(b.label, 'zh-CN')),
+)
+
+function handleAddWorkspace(command: string | number | Record<string, unknown>) {
+  const path = String(command)
+  if (path) emit('add-workspace', path)
 }
 
 function handleKeydown(event: KeyboardEvent) {
@@ -175,6 +202,38 @@ onBeforeUnmount(() => {
         <span v-if="!rail" class="new-chat-text">新建对话</span>
       </button>
 
+      <div class="workspace-add-row" :class="{ rail }">
+        <span v-if="!rail" class="workspace-caption">工作区</span>
+        <el-dropdown trigger="click" placement="bottom-start" max-height="320px" @command="handleAddWorkspace">
+          <button
+            type="button"
+            class="workspace-add"
+            :class="{ rail }"
+            title="添加工作区"
+            aria-label="添加工作区"
+          >
+            <el-icon aria-hidden="true"><Plus /></el-icon>
+          </button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item
+                v-for="workspace in addableWorkspaces"
+                :key="workspace.path"
+                :command="workspace.path"
+              >
+                <span class="add-option">
+                  <span class="add-name" :title="workspace.path">{{ workspace.label }}</span>
+                  <span class="add-count">{{ workspace.count ?? 0 }}</span>
+                </span>
+              </el-dropdown-item>
+              <el-dropdown-item v-if="!addableWorkspaces.length" disabled>
+                没有更多工作区
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+      </div>
+
       <div v-if="!rail" class="session-search">
         <el-icon class="search-icon" aria-hidden="true"><Search /></el-icon>
         <input
@@ -198,19 +257,34 @@ onBeforeUnmount(() => {
       </div>
 
       <SidebarSessionList
-        v-if="!rail"
         class="sidebar-list"
-        :sessions="sessions"
+        :groups="groups"
         :active-session-id="activeSessionId"
+        :active-workspace-path="activeWorkspacePath"
         :loading="loading"
         :error="error"
         :query="search"
+        :rail="rail"
         @select-session="handleSelectSession"
+        @select-workspace="emit('select-workspace', $event)"
+        @new-chat-in-workspace="emit('new-chat-in-workspace', $event)"
+        @remove-workspace="emit('remove-workspace', $event)"
+        @delete-session="emit('delete-session', $event)"
         @refresh="emit('refresh')"
       />
-      <div v-else class="sidebar-rail-spacer" />
 
       <div class="sidebar-foot" :class="{ 'is-rail': rail }">
+        <RouterLink
+          class="foot-button"
+          :to="{ name: 'memory' }"
+          title="长期记忆"
+          aria-label="长期记忆"
+          @click="emit('close-mobile')"
+        >
+          <el-icon aria-hidden="true"><Collection /></el-icon>
+          <span v-if="!rail" class="foot-text">长期记忆</span>
+        </RouterLink>
+
         <button
           type="button"
           class="foot-button"
@@ -446,6 +520,81 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
 }
 
+.workspace-add-row {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px 6px;
+}
+
+.workspace-add-row.rail {
+  justify-content: center;
+  padding: 2px 0 6px;
+}
+
+.workspace-caption {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+}
+
+.workspace-add {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--muted);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.workspace-add:hover {
+  border-color: var(--el-color-primary-light-5);
+  background: var(--surface);
+  color: var(--accent);
+}
+
+.workspace-add.rail {
+  width: 36px;
+  height: 32px;
+}
+
+.add-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 200px;
+  max-width: 280px;
+}
+
+.add-name {
+  flex: 1 1 auto;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.add-count {
+  flex: 0 0 auto;
+  min-width: 20px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 17px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
 .session-search {
   position: relative;
   flex: 0 0 auto;
@@ -517,11 +666,6 @@ onBeforeUnmount(() => {
 }
 
 .sidebar-list {
-  flex: 1 1 auto;
-  min-height: 0;
-}
-
-.sidebar-rail-spacer {
   flex: 1 1 auto;
   min-height: 0;
 }
@@ -645,7 +789,8 @@ onBeforeUnmount(() => {
   padding: 10px 0 0;
 }
 
-.app-sidebar button:focus-visible {
+.app-sidebar button:focus-visible,
+.app-sidebar a:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }

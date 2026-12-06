@@ -12,6 +12,61 @@ class ChunkDraft:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+_SECTION_TITLE_KEYS = ("title", "heading", "section")
+
+
+def _with_section_title(metadata: dict[str, Any]) -> dict[str, Any]:
+    enriched = dict(metadata)
+    if enriched.get("section_title"):
+        return enriched
+    for key in _SECTION_TITLE_KEYS:
+        value = enriched.get(key)
+        if isinstance(value, str) and value.strip():
+            enriched["section_title"] = value.strip()
+            break
+    return enriched
+
+
+def _is_table_line(line: str) -> bool:
+    stripped = line.strip()
+    return bool(stripped) and ("|" in stripped or "\t" in stripped)
+
+
+def _avoid_table_split(text: str, start: int, end: int) -> int:
+    """Move a cut out of a table row so ``|``/tabular lines stay intact."""
+    length = len(text)
+    if end <= start or end >= length or text[end - 1] == "\n":
+        return end
+    line_start = text.rfind("\n", start, end) + 1
+    line_end = text.find("\n", end)
+    if line_end == -1:
+        line_end = length
+    if not _is_table_line(text[line_start:line_end]):
+        return end
+
+    block_start = line_start
+    while block_start > start:
+        previous_end = block_start - 1
+        previous_start = text.rfind("\n", start, previous_end) + 1
+        if not _is_table_line(text[previous_start:previous_end]):
+            break
+        block_start = previous_start
+
+    block_end = line_end
+    while block_end < length:
+        next_start = block_end + 1
+        next_end = text.find("\n", next_start)
+        if next_end == -1:
+            next_end = length
+        if not _is_table_line(text[next_start:next_end]):
+            break
+        block_end = next_end
+
+    if block_start > start:
+        return block_start
+    return block_end
+
+
 def _preferred_cut(text: str, start: int, end: int) -> int:
     """Find the last paragraph/newline boundary near ``end``; falls back to ``end``."""
     window_start = max(start + 1, end - max(80, (end - start) // 4))
@@ -37,7 +92,7 @@ def chunk_text(
         return []
     size = max(1, int(chunk_size))
     overlap = max(0, min(int(chunk_overlap), size - 1))
-    base_metadata = dict(metadata or {})
+    base_metadata = _with_section_title(dict(metadata or {}))
     drafts: list[ChunkDraft] = []
     start = 0
     index = start_index
@@ -48,6 +103,7 @@ def chunk_text(
         end = min(start + size, length)
         if end < length:
             end = _preferred_cut(cleaned, start, end)
+            end = _avoid_table_split(cleaned, start, end)
         piece = cleaned[start:end].strip()
         if piece:
             chunk_metadata = {**base_metadata, "chunk_index": index}

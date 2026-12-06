@@ -93,6 +93,14 @@ class Settings(BaseSettings):
     embedding_base_url: str | None = None
     embedding_api_key: str | None = None
     knowledge_search_mode: str = "hybrid"
+    knowledge_top_k: int = 5
+    knowledge_relevance_threshold: float = 0.12
+    knowledge_vector_weight: float = 0.7
+    knowledge_keyword_weight: float = 0.3
+    knowledge_adjacent_merge: bool = True
+    knowledge_max_evidence_tokens: int = 3000
+    knowledge_rerank: bool = False
+    embedding_index_version: str = "1"
     knowledge_max_pages: int = 500
     knowledge_max_chunks: int = 5000
     knowledge_context_chars: int = 6000

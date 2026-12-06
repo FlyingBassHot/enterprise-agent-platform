@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh, VideoPlay } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import PageGuide from '@/components/PageGuide.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import JsonBlock from '@/components/JsonBlock.vue'
 import { workflowApi } from '@/api/platform'
@@ -545,6 +546,25 @@ onMounted(loadWorkflows)
         </el-button>
       </template>
     </PageHeader>
+
+    <PageGuide title="使用说明：工作流编排与发布">
+      <ul>
+        <li>
+          工作流把 LLM、Agent、工具、知识与审批节点串成固定流程；保存只是草稿，
+          <strong>发布</strong>后生成版本快照，用户执行的是已发布版本。
+        </li>
+        <li>
+          执行时可填写输入与变量 JSON；变量会传给节点，缺失必填变量会在执行前报错。
+          未发布的草稿不能直接执行。
+        </li>
+        <li>
+          停用只阻止新执行，不删除历史版本；修改后需要重新发布才会生效，版本记录可回看历史快照。
+        </li>
+        <li>
+          节点里的 Agent、工具与知识库仍受各自权限、绑定与审批约束，工作流本身不会绕过这些检查。
+        </li>
+      </ul>
+    </PageGuide>
 
     <el-alert v-if="error" type="error" :closable="false" show-icon :title="error">
       <el-button link type="primary" @click="loadWorkflows">重试</el-button>

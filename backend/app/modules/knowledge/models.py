@@ -30,6 +30,7 @@ class KnowledgeBase(UUIDMixin, TimestampMixin, Base):
     access_scope: Mapped[str] = mapped_column(String(16), default="private", nullable=False)
     status: Mapped[str] = mapped_column(String(16), default="active", nullable=False)
     embedding_model: Mapped[str] = mapped_column(String(120), default="hash-384", nullable=False)
+    index_version: Mapped[str] = mapped_column(String(64), default="1", nullable=False)
     chunk_size: Mapped[int] = mapped_column(Integer, default=900, nullable=False)
     chunk_overlap: Mapped[int] = mapped_column(Integer, default=120, nullable=False)
 
@@ -114,6 +115,7 @@ class EmbeddingRecord(UUIDMixin, Base):
     )
     model: Mapped[str] = mapped_column(String(120), nullable=False)
     dim: Mapped[int] = mapped_column(Integer, nullable=False)
+    index_version: Mapped[str] = mapped_column(String(64), default="1", nullable=False)
     vector: Mapped[list] = mapped_column(default=list, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False

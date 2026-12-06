@@ -263,7 +263,13 @@ async def test_agent_completes_without_tools(checkpointer) -> None:
     assert result.status == "completed"
     assert result.output_text == "hello world"
     assert result.usage == {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
-    assert sink.types()[0] == "message_delta"
+    assert "message_delta" in sink.types()
+    stream_types = [
+        event_type
+        for event_type in sink.types()
+        if event_type not in {"context_budget_report"}
+    ]
+    assert stream_types[0] == "message_delta"
     assert sink.types()[-1] == "message_completed"
     assert sink.events[-1]["payload"]["content"] == "hello world"
     assert len(sink.llm_calls) == 1

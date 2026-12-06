@@ -1,15 +1,9 @@
 <script setup lang="ts">
-import {
-  computed,
-  nextTick,
-  onBeforeUnmount,
-  onMounted,
-  ref,
-  watch,
-} from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDown, ChatDotRound } from '@element-plus/icons-vue'
 import MessageItem from './MessageItem.vue'
-import TaskStatus from './TaskStatus.vue'
+import AgentThinkingPanel from '@shared/components/AgentThinkingPanel.vue'
+import type { ThinkingStep } from '@shared/components/thinking'
 import type { ArtifactInfo, ChatMessage, ToolCallView } from '@own/types'
 
 const props = defineProps<{
@@ -17,6 +11,9 @@ const props = defineProps<{
   loading: boolean
   streaming: boolean
   toolCalls: ToolCallView[]
+  thinkingSteps: ThinkingStep[]
+  thinkingHint: string
+  usage: Record<string, number>
   error?: string
 }>()
 
@@ -37,11 +34,6 @@ const showJump = ref(false)
 let rafId = 0
 let resizeObserver: ResizeObserver | null = null
 
-const hasRunningTool = computed(() =>
-  props.toolCalls.some(
-    (call) => call.status === 'running' || call.status === 'pending',
-  ),
-)
 
 function syncPosition() {
   const el = scroller.value
@@ -81,7 +73,9 @@ watch(
     props.messages.length,
     lastKey(),
     props.toolCalls.length,
+    props.thinkingSteps.length,
     props.streaming,
+    props.thinkingHint,
     props.streaming ? props.toolCalls[props.toolCalls.length - 1]?.status : '',
   ],
   follow,
@@ -152,10 +146,12 @@ onBeforeUnmount(() => {
             @open-artifact="emit('open-artifact', $event)"
           />
 
-          <TaskStatus
-            v-if="toolCalls.length"
-            :calls="toolCalls"
-            :running="streaming && hasRunningTool"
+          <AgentThinkingPanel
+            v-if="thinkingSteps.length || toolCalls.length || streaming"
+            :steps="thinkingSteps"
+            :running="streaming"
+            :hint="thinkingHint"
+            :usage="usage"
           />
 
           <el-alert

@@ -35,6 +35,7 @@ class ExecutionRepository:
         user_id: str,
         root_id: str | None = None,
         title: str = "",
+        workspace_path: str = "",
         conversation_id: str | None = None,
         parent_conversation_id: str | None = None,
         branch_from_message_id: str | None = None,
@@ -45,6 +46,7 @@ class ExecutionRepository:
             user_id=user_id,
             root_id=root_id,
             title=title,
+            workspace_path=workspace_path,
             parent_conversation_id=parent_conversation_id,
             branch_from_message_id=branch_from_message_id,
         )

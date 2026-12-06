@@ -181,6 +181,47 @@ async def test_conversations_are_scoped_to_path_agent(
     assert messages.status_code == 200, messages.text
 
 
+async def test_conversation_workspace_path_is_stored_and_validated(
+    client: AsyncClient, admin: dict[str, str]
+) -> None:
+    agent = await published_agent(client, admin)
+    base = f"{WORKSPACES}/agents/{agent['id']}/conversations"
+
+    created = await client.post(
+        base, headers=admin, json={"title": "foldered", "workspace_path": "项目A"}
+    )
+    assert created.status_code == 201, created.text
+    conversation = created.json()
+    assert conversation["workspace_path"] == "项目A"
+
+    listed = await client.get(base, headers=admin)
+    assert listed.status_code == 200, listed.text
+    entry = next(row for row in listed.json() if row["id"] == conversation["id"])
+    assert entry["workspace_path"] == "项目A"
+
+    defaulted = await client.post(base, headers=admin, json={"title": "default"})
+    assert defaulted.status_code == 201, defaulted.text
+    assert defaulted.json()["workspace_path"] == ""
+
+    implicit = await client.post(base, headers=admin)
+    assert implicit.status_code == 201, implicit.text
+    assert implicit.json()["workspace_path"] == ""
+
+    before = {row["id"] for row in (await client.get(base, headers=admin)).json()}
+    for title, bad_path in (
+        ("traversal", "../x"),
+        ("absolute", "/abs"),
+        ("backslash", "a\\b"),
+    ):
+        rejected = await client.post(
+            base, headers=admin, json={"title": title, "workspace_path": bad_path}
+        )
+        assert rejected.status_code == 422, rejected.text
+    after = (await client.get(base, headers=admin)).json()
+    assert {row["id"] for row in after} == before
+    assert not {row["title"] for row in after} & {"traversal", "absolute", "backslash"}
+
+
 async def test_executions_and_tasks_are_agent_scoped(
     client: AsyncClient, admin: dict[str, str], db: AsyncSession
 ) -> None:
@@ -1428,3 +1469,26 @@ async def wait_for_status(
             return detail
         await asyncio.sleep(0.05)
     raise AssertionError(f"execution {execution_id} stayed {status}, wanted {statuses}")
+
+
+async def test_delete_conversation_is_owner_scoped(
+    client: AsyncClient, admin: dict[str, str]
+) -> None:
+    agent = await published_agent(client, admin)
+    base = f"{WORKSPACES}/agents/{agent['id']}/conversations"
+    created = await client.post(base, headers=admin, json={"title": "delete me"})
+    assert created.status_code == 201, created.text
+    conversation = created.json()
+
+    _, developer_headers, _ = await create_user(client, admin, role="developer")
+    denied = await client.delete(f"{base}/{conversation['id']}", headers=developer_headers)
+    assert denied.status_code in {403, 404}, denied.text
+    still_there = await client.get(f"{base}/{conversation['id']}", headers=admin)
+    assert still_there.status_code == 200, still_there.text
+
+    deleted = await client.delete(f"{base}/{conversation['id']}", headers=admin)
+    assert deleted.status_code == 204, deleted.text
+    gone = await client.get(f"{base}/{conversation['id']}", headers=admin)
+    assert gone.status_code == 404, gone.text
+    listed = await client.get(base, headers=admin)
+    assert conversation["id"] not in {row["id"] for row in listed.json()}

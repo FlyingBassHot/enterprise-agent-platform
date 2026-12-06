@@ -4,6 +4,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import type { UploadFile, UploadInstance } from 'element-plus'
 import { Plus, Refresh, Search, Upload } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import PageGuide from '@/components/PageGuide.vue'
 import JsonBlock from '@/components/JsonBlock.vue'
 import { knowledgeApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
@@ -408,6 +409,30 @@ onBeforeUnmount(stopPolling)
         </el-button>
       </template>
     </PageHeader>
+
+    <PageGuide title="使用说明：知识库、入库与检索">
+      <ul>
+        <li>
+          先新建知识库并选择访问范围：<code>public</code> 所有用户、<code>department</code> 同部门用户、
+          <code>private</code> 仅创建者（可再通过资源授权单独开放）。范围决定哪些用户与 Agent 能检索。
+        </li>
+        <li>
+          支持 PDF / Word / Excel / CSV / TXT / Markdown。上传后自动解析、切片并生成向量，
+          状态变为 ready 后才参与检索；重新上传同一文档会生成新版本并重建切片。
+        </li>
+        <li>
+          删除文档会同时删除其切片与向量；删除知识库会级联删除名下全部文档与版本，操作不可恢复。
+        </li>
+        <li>
+          Agent 需要在配置里勾选该知识库并开启检索，命中片段才会注入上下文；
+          只建库不绑定不会影响任何 Agent。
+        </li>
+        <li>
+          “检索测试”为只读验证：可调 Top K 与 <code>metadata_filter</code>，不会修改索引；
+          分数只用于比较当前查询下的相关性。
+        </li>
+      </ul>
+    </PageGuide>
 
     <el-alert v-if="basesError" type="error" :closable="false" show-icon :title="basesError">
       <el-button link type="primary" @click="loadBases">重试</el-button>

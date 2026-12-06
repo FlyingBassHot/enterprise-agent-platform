@@ -57,17 +57,39 @@ _CHUNK_SIZE = 1024 * 1024
 _ARTIFACT_MARKER = re.compile(r"artifact_id=([0-9A-Za-z-]+)")
 
 
+def normalize_workspace_path(raw: str | None) -> str:
+    """Validate a virtual folder path; ``""`` means the default directory."""
+
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    if "\\" in value:
+        raise ValidationError("Backslashes are not allowed in workspace paths")
+    try:
+        normalized = normalize_relative(value)
+    except AppError as exc:
+        raise ValidationError(exc.message) from exc
+    text = normalized.as_posix()
+    return "" if text == "." else text
+
+
 @dataclass(frozen=True, slots=True)
 class WorkspaceFacts:
     """The file-root workspace visible to one execution, if any.
 
-    ``path`` stays ``None`` whenever the execution, conversation, agent grant
-    or user ACL does not authorize a workspace. Callers must treat that as
-    "unbound" and never fall back to a default directory.
+    ``path`` and ``workspace_id`` stay ``None`` whenever the execution,
+    conversation, agent grant or user ACL does not authorize a workspace.
+    Callers must treat that as "unbound" and never fall back to a default
+    directory. ``workspace_id`` is ``FileRoot.id`` and is the only value memory
+    may use as a workspace scope; ``path`` is never a security boundary.
     """
 
     path: str | None = None
     writable: bool = False
+    # FileRoot.id, the only namespace memory may use as its workspace scope.
+    # ``None`` whenever any authorization link is missing or revoked; never
+    # populate this from ``path``.
+    workspace_id: str | None = None
 
     @property
     def bound(self) -> bool:
@@ -121,6 +143,7 @@ class WorkspaceService:
         *,
         title: str = "",
         root_id: str | None = None,
+        workspace_path: str = "",
     ) -> ConversationOut:
         agent = await self._usable_agent(agent_id, actor)
         if root_id:
@@ -131,6 +154,7 @@ class WorkspaceService:
             user_id=actor.user_id,
             root_id=root_id or None,
             title=title.strip() or "新对话",
+            workspace_path=normalize_workspace_path(workspace_path),
         )
         await self.db.commit()
         return ConversationOut.model_validate(conversation)
@@ -200,7 +224,11 @@ class WorkspaceService:
             owner_id=root.owner_id,
         )
         try:
-            return WorkspaceFacts(path=str(self.root_path(root)), writable=writable)
+            return WorkspaceFacts(
+                path=str(self.root_path(root)),
+                writable=writable,
+                workspace_id=root.id,
+            )
         except AppError:
             return WorkspaceFacts()
 
@@ -227,6 +255,31 @@ class WorkspaceService:
     ) -> ConversationOut:
         conversation = await self._conversation_for_agent(actor, agent_id, conversation_id)
         return ConversationOut.model_validate(conversation)
+
+    async def delete_conversation(
+        self, actor: UserContext, agent_id: str, conversation_id: str
+    ) -> None:
+        """Delete a conversation and its messages.
+
+        Executions, tasks and branch links are detached by the database
+        (``ON DELETE SET NULL``); they stay in the execution centre as audit
+        history. Only the owner (or a superuser) may delete a conversation.
+        """
+
+        conversation = await self._conversation_for_agent(actor, agent_id, conversation_id)
+        if not actor.is_superuser and conversation.user_id != actor.user_id:
+            raise PermissionDeniedError("Only the conversation owner can delete it")
+        await self._audit(
+            actor,
+            "conversation.delete",
+            conversation.id,
+            details={
+                "agent_id": conversation.agent_id,
+                "workspace_path": conversation.workspace_path,
+            },
+        )
+        await self.db.delete(conversation)
+        await self.db.commit()
 
     async def list_messages(
         self,
@@ -280,6 +333,7 @@ class WorkspaceService:
             user_id=source.user_id,
             root_id=source.root_id,
             title=branch_title,
+            workspace_path=source.workspace_path,
             parent_conversation_id=source.id,
             branch_from_message_id=message_id,
         )
