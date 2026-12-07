@@ -41,6 +41,9 @@ class ChatImage(BaseModel):
     artifact_id: str | None = None
     filename: str = ""
     size: int = 0
+    # True means ``url`` is Fernet ciphertext while the message sits in a
+    # LangGraph checkpoint. Runtime decrypts it only for the provider call.
+    encrypted: bool = False
 
 
 class ChatMessage(BaseModel):
@@ -58,6 +61,8 @@ class ChatMessage(BaseModel):
         if self.content:
             blocks.append({"type": "text", "text": self.content})
         for image in self.images:
+            if image.encrypted:
+                raise ValueError("encrypted image must be decrypted before provider use")
             blocks.append({"type": "image_url", "image_url": {"url": image.url}})
         return blocks
 

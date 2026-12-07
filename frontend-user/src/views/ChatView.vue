@@ -1249,14 +1249,47 @@ function handleStreamEvent(event: ExecutionEventDto) {
       void finalizeRun('completed')
       break
     }
-    case 'execution_incomplete':
+    case 'execution_incomplete': {
       stopDraftStreaming()
       thinkingHint.value = ''
       stopReasoning(reasoning)
       markThinkingSteps('failed')
       mergeUsage(liveUsage.value, payload.usage)
+      const stopReason = String(payload.stop_reason || '')
+      const payloadError = String(payload.error || '')
+      const output = String(payload.output || '')
+      if (output && !messages.value.some((item) => item.role === 'assistant' && item.content)) {
+        messages.value.push({
+          id: `local-assistant-${Date.now()}`,
+          role: 'assistant',
+          content: output,
+          created_at: new Date().toISOString(),
+        })
+      }
+      if (!chatError.value) {
+        if (payloadError) chatError.value = payloadError
+        else if (stopReason === 'empty_response')
+          chatError.value = '模型未返回有效回答；本轮未完成，可直接发送下一条消息继续。'
+        else if (stopReason === 'reasoning_exhausted')
+          chatError.value =
+            '模型把输出预算用于内部推理，没有产生正文或工具调用；请降低 reasoning effort 或换用非推理模型。'
+        else if (stopReason === 'output_limit')
+          chatError.value =
+            '模型连续达到输出上限，已用完两次续接；请拆分任务或降低 reasoning effort 后重试。'
+        else if (stopReason === 'output_truncated')
+          chatError.value =
+            '模型输出或工具参数被截断，平台已停止本轮；请拆分任务或改用分块写入工作区后重试。'
+        else if (stopReason === 'token_budget')
+          chatError.value = '本轮 token 预算已用完；请提高预算或拆分任务后重试。'
+        else if (stopReason === 'phase_token_budget')
+          chatError.value = '当前阶段 token 预算已用完；请提高预算或拆分任务后重试。'
+        else if (stopReason)
+          chatError.value = `本轮未完成（${stopReason}），可继续发送下一条消息。`
+        else chatError.value = '本轮未完成，可继续发送下一条消息。'
+      }
       void finalizeRun('incomplete')
       break
+    }
     case 'execution_failed':
       stopDraftStreaming()
       thinkingHint.value = ''

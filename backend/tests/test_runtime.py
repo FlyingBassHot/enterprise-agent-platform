@@ -324,7 +324,10 @@ def test_build_initial_messages_preserves_images() -> None:
         make_snapshot(), user_text="look", images=[image]
     )
 
-    assert messages[-1]["images"] == [image.model_dump()]
+    stored = messages[-1]["images"][0]
+    assert stored["encrypted"] is True
+    assert stored["url"] != image.url
+    assert "data:" not in stored["url"]
     restored = to_chat_messages(messages)
     assert restored[-1].images == [image]
     assert restored[-1].to_provider()["content"][1]["type"] == "image_url"

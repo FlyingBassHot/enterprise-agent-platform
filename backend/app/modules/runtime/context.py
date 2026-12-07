@@ -28,6 +28,7 @@ from app.core.contracts import (
     SkillContext,
     UserContext,
 )
+from app.core.security import decrypt_secret, encrypt_secret
 from app.modules.runtime.identity import (
     build_environment_snapshot,
     render_environment_line,
@@ -317,6 +318,27 @@ def build_system_prompt(
     return "\n\n".join(part for part in parts if part)
 
 
+def encrypt_image_for_checkpoint(image: ChatImage) -> ChatImage:
+    """Keep image bytes out of plaintext checkpoint storage."""
+
+    if image.encrypted or not image.url:
+        return image
+    return image.model_copy(
+        update={"url": encrypt_secret(image.url), "encrypted": True}
+    )
+
+
+def decrypt_image_for_provider(image: ChatImage) -> ChatImage | None:
+    if not image.encrypted:
+        return image
+    try:
+        return image.model_copy(
+            update={"url": decrypt_secret(image.url), "encrypted": False}
+        )
+    except Exception:  # noqa: BLE001 - a rotated/corrupt key must fail closed
+        return None
+
+
 def build_initial_messages(
     snapshot: AgentSnapshot,
     *,
@@ -346,9 +368,10 @@ def build_initial_messages(
         messages.append(message.model_dump(exclude_none=True))
     user_message: dict[str, Any] = {"role": "user", "content": user_text}
     if images:
-        # Keep the bounded data URIs on the message itself; they are only ever
-        # handed to the model adapter, never logged or copied into events.
-        user_message["images"] = [image.model_dump() for image in images]
+        # Keep only encrypted image payloads in the checkpointed message.
+        user_message["images"] = [
+            encrypt_image_for_checkpoint(image).model_dump() for image in images
+        ]
     messages.append(user_message)
     return messages
 
@@ -645,11 +668,16 @@ def to_chat_messages(messages: Sequence[dict[str, Any]]) -> list[ChatMessage]:
         role = raw.get("role") or "user"
         if role not in ("system", "user", "assistant", "tool"):
             role = "user"
+        images = [
+            decrypted
+            for image in (ChatImage.model_validate(item) for item in raw.get("images") or [])
+            if (decrypted := decrypt_image_for_provider(image)) is not None
+        ]
         result.append(
             ChatMessage(
                 role=role,  # type: ignore[arg-type]
                 content=raw.get("content") or "",
-                images=list(raw.get("images") or []),
+                images=images,
                 tool_calls=list(raw.get("tool_calls") or []),
                 tool_call_id=raw.get("tool_call_id"),
                 name=raw.get("name"),
@@ -1037,6 +1065,8 @@ __all__ = [
     "build_initial_messages",
     "build_system_prompt",
     "enforce_hard_input_limit",
+    "decrypt_image_for_provider",
+    "encrypt_image_for_checkpoint",
     "enforce_token_budget",
     "model_profile_from_resolver",
     "render_memory_block",

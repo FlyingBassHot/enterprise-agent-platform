@@ -309,6 +309,8 @@ Phase E  Provider 方言矩阵
 - 只有模型声明视觉能力时才走原生图片路径；否则保持 OCR/工具降级
 - 事件：`vision_input` / `vision_input_skipped`，只记录 artifact id、MIME、大小
 - 真实回归：执行 `1f67a0f2` 对 PNG 截图直接识图，未调用 OCR，模型正确描述菜单位置
+- 敏感图片：data URI 在进入 graph checkpoint 前用 Fernet 加密，模型调用时内存解密；`ChatImage.encrypted` 防止密文误发给 provider
+- 验证：新 vision 执行 `5d92e038` 的 checkpoint/writes 中无 `data:image` 明文；历史测试线程的明文已清理
 - 回归测试：`633 passed, 2 skipped`（一个任务测试偶发超时，单独重跑通过）
 
 ---
