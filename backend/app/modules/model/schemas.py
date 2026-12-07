@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, Literal
 
@@ -62,11 +63,35 @@ class ModelCapabilities(BaseModel):
         default_factory=list
     )
     reasoning_field: str = Field(default="reasoning_content", min_length=1, max_length=64)
-    thinking_format: Literal["none", "reasoning_content", "think_tags"] = "none"
+    thinking_format: Literal[
+        "none", "reasoning_content", "think_tags", "anthropic_thinking"
+    ] = "none"
     # Optional top-level request field for providers that accept a token
     # budget (for example ``thinking_budget``). Empty means never send one.
     thinking_budget_field: str = Field(default="", max_length=64)
     reserve_tokens: int = Field(default=16384, ge=0, le=1_000_000)
+
+    @field_validator("thinking_budget_field")
+    @classmethod
+    def _safe_budget_field(cls, value: str) -> str:
+        if not value:
+            return value
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", value):
+            raise ValueError("thinking_budget_field must be a safe key")
+        reserved = {
+            "model",
+            "messages",
+            "temperature",
+            "max_tokens",
+            "top_p",
+            "stream",
+            "stream_options",
+            "tools",
+            "tool_choice",
+        }
+        if value in reserved:
+            raise ValueError("thinking_budget_field cannot override a core field")
+        return value
 
     @model_validator(mode="after")
     def _validate_output_budget(self) -> ModelCapabilities:

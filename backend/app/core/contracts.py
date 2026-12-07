@@ -208,6 +208,8 @@ class AgentSnapshot(BaseModel):
     # phase before the normal Build loop and verifier.
     strategy: str = "direct"
     plan_max_steps: int = 3
+    plan_token_budget: int | None = 8000
+    build_token_budget: int | None = None
     model: AgentModelSettings = Field(default_factory=AgentModelSettings)
     system_prompt: str = "You are a helpful enterprise assistant."
     task_prompt: str = ""

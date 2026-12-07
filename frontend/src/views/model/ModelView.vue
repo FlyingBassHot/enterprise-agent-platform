@@ -54,7 +54,12 @@ const configForm = ref({
   supports_reasoning: false,
   reasoning_efforts: [] as string[],
   reasoning_field: 'reasoning_content',
-  thinking_format: 'none' as 'none' | 'reasoning_content' | 'think_tags',
+  thinking_format: 'none' as
+    | 'none'
+    | 'reasoning_content'
+    | 'think_tags'
+    | 'anthropic_thinking',
+  thinking_budget_field: '',
   enabled: true,
   is_default: false,
   description: '',
@@ -208,6 +213,7 @@ function openConfigDialog(config?: ModelConfig) {
       reasoning_efforts: [...(config.capabilities.reasoning_efforts || [])],
       reasoning_field: config.capabilities.reasoning_field || 'reasoning_content',
       thinking_format: config.capabilities.thinking_format || 'none',
+      thinking_budget_field: config.capabilities.thinking_budget_field || '',
       enabled: config.enabled,
       is_default: config.is_default,
       description: config.description,
@@ -233,6 +239,7 @@ function openConfigDialog(config?: ModelConfig) {
       reasoning_efforts: [],
       reasoning_field: 'reasoning_content',
       thinking_format: 'none',
+      thinking_budget_field: '',
       enabled: true,
       is_default: false,
       description: '',
@@ -303,6 +310,7 @@ async function saveConfig() {
       reasoning_efforts: configForm.value.reasoning_efforts,
       reasoning_field: configForm.value.reasoning_field,
       thinking_format: configForm.value.thinking_format,
+      thinking_budget_field: configForm.value.thinking_budget_field,
     },
     enabled: configForm.value.enabled,
     is_default: configForm.value.is_default,
@@ -715,7 +723,14 @@ onMounted(load)
               <el-option label="不启用" value="none" />
               <el-option label="reasoning_content" value="reasoning_content" />
               <el-option label="think 标签" value="think_tags" />
+              <el-option label="Anthropic thinking block" value="anthropic_thinking" />
             </el-select>
+          </el-form-item>
+          <el-form-item label="Thinking Budget 字段">
+            <el-input
+              v-model="configForm.thinking_budget_field"
+              placeholder="例如 thinking_budget；留空不发送"
+            />
           </el-form-item>
         </div>
         <el-form-item label="描述">

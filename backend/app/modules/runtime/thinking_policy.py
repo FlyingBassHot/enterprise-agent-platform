@@ -27,11 +27,10 @@ class ThinkingSelection:
 
 
 def _nearest_supported(requested: str, allowed: set[str]) -> str:
-    if "default" in allowed:
-        # ``default`` means "send no explicit effort".
-        return ""
     candidates = [item for item in allowed if item in _LEVEL_ORDER]
     if not candidates:
+        # ``default`` means "send no explicit effort"; use it only when no
+        # explicit level is advertised.
         return ""
     target = _LEVEL_ORDER.get(requested, _LEVEL_ORDER["medium"])
     return min(

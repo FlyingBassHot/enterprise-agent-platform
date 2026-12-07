@@ -170,6 +170,8 @@ function emptyConfig(): AgentConfig {
       workflow_id: null,
       strategy: 'direct',
       plan_max_steps: 3,
+      plan_token_budget: 8000,
+      build_token_budget: null,
       max_iterations: 12,
       timeout_seconds: 600,
       approval_risk_levels: ['high', 'critical'],
@@ -865,6 +867,29 @@ onMounted(async () => {
               :max="20"
               class="full"
             />
+          </el-form-item>
+          <el-form-item
+            v-if="config.execution.strategy === 'plan_build'"
+            label="Plan token 预算"
+          >
+            <el-input-number
+              v-model="config.execution.plan_token_budget"
+              :min="0"
+              :step="1000"
+              class="full"
+            />
+          </el-form-item>
+          <el-form-item
+            v-if="config.execution.strategy === 'plan_build'"
+            label="Build token 预算"
+          >
+            <el-input-number
+              v-model="config.execution.build_token_budget"
+              :min="0"
+              :step="1000"
+              class="full"
+            />
+            <div class="inline-hint muted">留空表示不额外限制</div>
           </el-form-item>
           <el-form-item label="最大迭代次数">
             <el-input-number

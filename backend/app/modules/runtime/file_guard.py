@@ -91,6 +91,7 @@ def record_success(
     tool_name: str,
     arguments: dict[str, Any],
     versions: dict[str, str],
+    truncated: bool = False,
 ) -> dict[str, str]:
     """Update the observed-version map after a successful file tool call."""
 
@@ -98,6 +99,10 @@ def record_success(
         return versions
     relative = relative_workspace_path(arguments.get("path"))
     if relative is None:
+        return versions
+    if truncated:
+        # A partial read did not observe the tail; a whole-file write must
+        # still be rejected until the full file is read.
         return versions
     if tool_name == READ_TOOL or tool_name in WRITE_TOOLS:
         digest = file_digest(Path(workspace_path).resolve(), relative)

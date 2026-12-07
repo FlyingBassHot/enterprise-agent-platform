@@ -20,20 +20,51 @@ from app.core.contracts import (
 from app.core.exceptions import ModelError
 from app.infrastructure.model_gateway.base import BaseModelProvider
 
-_THINK_TAG_RE = re.compile(r"\s*<(?:think|thinking)>(.*?)</(?:think|thinking)>\s*", re.S)
+_THINK_BLOCK_RE = re.compile(
+    r"<(?:think|thinking)>(.*?)(?:</(?:think|thinking)>|$)", re.S
+)
+
+
+def _anthropic_parts(raw_message: dict[str, Any], reasoning_field: str) -> tuple[str, str]:
+    """Extract text and thinking blocks from Anthropic-style messages."""
+
+    content = raw_message.get("content")
+    reasoning = raw_message.get("thinking") or raw_message.get(reasoning_field) or ""
+    if not isinstance(content, list):
+        return str(content or ""), str(reasoning)
+    visible: list[str] = []
+    thinking: list[str] = [str(reasoning)] if reasoning else []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        block_type = str(block.get("type") or "")
+        if block_type == "thinking":
+            value = block.get("thinking") or block.get("text")
+            if value:
+                thinking.append(str(value))
+        elif block_type in {"text", "output_text"}:
+            value = block.get("text")
+            if value:
+                visible.append(str(value))
+    return "".join(visible), "\n".join(item for item in thinking if item)
 
 
 def _split_think_tags(text: str) -> tuple[str, str]:
-    """Return (visible content, reasoning) for inline think-tag dialects."""
+    """Return (visible content, reasoning) for inline think-tag dialects.
 
+    An unterminated opening tag is treated as reasoning to its end, never as
+    visible content: a truncated model stream must not leak private reasoning.
+    """
+
+    visible: list[str] = []
     reasoning: list[str] = []
-
-    def _take(match: re.Match[str]) -> str:
+    position = 0
+    for match in _THINK_BLOCK_RE.finditer(text):
+        visible.append(text[position : match.start()])
         reasoning.append(match.group(1).strip())
-        return ""
-
-    visible = _THINK_TAG_RE.sub(_take, text).strip()
-    return visible, "\n".join(item for item in reasoning if item)
+        position = match.end()
+    visible.append(text[position:])
+    return "".join(visible).strip(), "\n".join(item for item in reasoning if item)
 
 
 class OpenAICompatibleProvider(BaseModelProvider):
@@ -135,18 +166,21 @@ class OpenAICompatibleProvider(BaseModelProvider):
                 )
             )
         raw_content = str(raw_message.get("content") or "")
-        tag_reasoning = ""
+        reasoning = str(raw_message.get(reasoning_field) or "")
         if self.resolved.thinking_format == "think_tags":
             raw_content, tag_reasoning = _split_think_tags(raw_content)
+            if tag_reasoning:
+                reasoning = "\n".join(item for item in (reasoning, tag_reasoning) if item)
+        elif self.resolved.thinking_format == "anthropic_thinking" or isinstance(
+            raw_message.get("content"), list
+        ):
+            raw_content, reasoning = _anthropic_parts(raw_message, reasoning_field)
         message = ChatMessage(
             role="assistant",
             content=raw_content,
             tool_calls=[call for call in tool_calls if call.name],
         )
         usage = data.get("usage") or {}
-        reasoning = str(raw_message.get(reasoning_field) or "")
-        if tag_reasoning:
-            reasoning = "\n".join(item for item in (reasoning, tag_reasoning) if item)
         return ChatResult(
             message=message,
             finish_reason=choice.get("finish_reason") or "stop",
@@ -235,7 +269,10 @@ class OpenAICompatibleProvider(BaseModelProvider):
                         finish_reason = choice.get("finish_reason") or finish_reason
                         delta = choice.get("delta") or {}
                         reasoning_field = self.resolved.reasoning_field or "reasoning_content"
-                        reasoning = delta.get(reasoning_field)
+                        if self.resolved.thinking_format == "anthropic_thinking":
+                            reasoning = delta.get("thinking") or delta.get(reasoning_field)
+                        else:
+                            reasoning = delta.get(reasoning_field)
                         if reasoning:
                             estimated_completion += max(1, len(str(reasoning)) // 4)
                             yield ModelStreamEvent(kind="thinking", content=str(reasoning))

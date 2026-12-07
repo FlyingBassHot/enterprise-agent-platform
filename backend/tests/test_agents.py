@@ -212,6 +212,8 @@ async def test_agent_publish_and_version_immutability(
     assert first_version["snapshot"]["mode"] == "agent"
     assert first_version["snapshot"]["strategy"] == "direct"
     assert first_version["snapshot"]["plan_max_steps"] == 3
+    assert first_version["snapshot"]["plan_token_budget"] == 8000
+    assert first_version["snapshot"]["build_token_budget"] is None
     assert first_version["snapshot"]["prompt_variables"] == {"department": "finance"}
     assert first_version["snapshot"]["max_iterations"] == 6
     assert first_version["snapshot"]["model"]["config_id"] == config_id

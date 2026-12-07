@@ -172,6 +172,8 @@ flowchart TD
 - 工具结果在单次 20k 截断之外，增加当前阶段的聚合字符预算
 - 预算按模型输入窗口动态计算，默认上限 60k 字符
 - 超出预算保留头尾并发出 `tool_result_budget_exceeded`
+- 单次结果超过 20k、工作区可写且 Agent 绑定了 `platform_read_file` 时，完整结果落盘到 `.platform/tool-results/`，模型只拿预览和路径
+- 落盘事件：`tool_result_spilled`；无读取工具时不落盘，避免模型拿到无法读取的路径
 - 阶段切换时重置预算
 
 **验收：**
@@ -205,6 +207,7 @@ flowchart TD
 - `platform_write_file` / `platform_replace_in_file` / `platform_delete_file` 执行前校验
 - 未读、外部改动、路径越界返回 `file_write_blocked`
 - 新建文件允许；目录删除继续走审批，不要求文件级 read
+- 截断读取不登记完整 hash；同一批次重复写同一路径会被拒绝
 
 **验收：**
 
@@ -239,11 +242,13 @@ flowchart TD
 **已实现（Phase E 第一批）：**
 
 - `thinking_format=think_tags` 支持非流式与流式解析，split tag 也能识别
+- `thinking_format=anthropic_thinking` 支持 content block 与流式 `thinking` delta
 - think 内容进入 reasoning，不污染最终回答
 - `reasoning_field` 继续由模型能力驱动
-- `thinking_budget_field` 只在配置时发送
+- `thinking_budget_field` 只在配置时发送；字段名校验并拒绝覆盖 `model/messages/tools` 等核心字段
+- 已有 think-tag / 未闭合 tag / Anthropic block / budget field 协议级 fixture
 
-**仍待补：** Anthropic 原生 thinking block、更多方言 fixture。
+**仍待补：** 更多真实 provider 方言回归样本。
 
 **验收：**
 
@@ -290,11 +295,28 @@ Phase E  Provider 方言矩阵
 | Agent 编辑器策略选择 | 已完成 |
 | 快照兼容测试 | 已完成 |
 | Verify 阶段复用现有 verifier | 已完成 |
-| 分阶段 token / tool 调用配额 | Phase B/C |
+| 分阶段 token / tool 调用配额 | 已完成 |
 
 ---
 
-## 6. 回滚策略
+## 6. OpenCode Review 修复记录
+
+2026-12-07 使用现有 OpenCode 会话审查后修复：
+
+- 未闭合 think tag 不再把推理内容泄漏到正文
+- Anthropic content block 在非 Anthropic 格式下也不再被字符串化成可见文本
+- 工具结果落盘只在 Agent 有读取工具时启用，文件名增加 hash 防碰撞
+- 截断读取不授权整文件覆盖；同批重复写同一路径拒绝
+- Plan token 预算耗尽改为 handoff 到 Build，不再终止整个执行
+- Build 预算与全局预算取小；`budget=0` 不再被 `or` 绕过
+- `thinking_budget_field` 增加安全校验与模型管理 UI
+- 工具结果零预算/超预算标记不再越界
+
+仍待补：think-tag 流式增量显示、Anthropic 完整 tool_use block、workflow 文件守卫复用。
+
+---
+
+## 7. 回滚策略
 
 - `strategy` 默认 `direct`，旧 Agent 不变。
 - 新事件仅新增，不修改已有事件 schema。

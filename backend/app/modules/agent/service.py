@@ -151,6 +151,8 @@ class AgentService:
             mode=config.execution.mode,
             strategy=config.execution.strategy,
             plan_max_steps=config.execution.plan_max_steps,
+            plan_token_budget=config.execution.plan_token_budget,
+            build_token_budget=config.execution.build_token_budget,
             model={
                 "config_id": config.model.config_id,
                 "temperature": config.model.temperature,

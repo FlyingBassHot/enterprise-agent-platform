@@ -312,6 +312,29 @@ async def test_chat_extracts_think_tags_from_content(monkeypatch: pytest.MonkeyP
     assert result.reasoning == "先想一下"
 
 
+async def test_unterminated_think_tag_is_not_visible(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _provider(
+        monkeypatch,
+        FakeResponse(
+            payload={
+                "choices": [
+                    {
+                        "message": {"content": "answer " + chr(60) + "think" + chr(62) + "secret"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
+        ),
+    )
+    provider.resolved.thinking_format = "think_tags"
+
+    result = await provider.chat(MESSAGES)
+
+    assert result.message.content == "answer"
+    assert result.reasoning == "secret"
+
+
 async def test_stream_extracts_split_think_tags(monkeypatch: pytest.MonkeyPatch) -> None:
     provider = _provider(
         monkeypatch,
@@ -326,6 +349,59 @@ async def test_stream_extracts_split_think_tags(monkeypatch: pytest.MonkeyPatch)
         ),
     )
     provider.resolved.thinking_format = "think_tags"
+
+    events = [event async for event in provider.stream_chat(MESSAGES)]
+
+    assert "".join(event.content for event in events if event.kind == "thinking") == "plan"
+    assert "".join(event.content for event in events if event.kind == "delta") == "hello"
+
+
+async def test_chat_extracts_anthropic_thinking_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _provider(
+        monkeypatch,
+        FakeResponse(
+            payload={
+                "choices": [
+                    {
+                        "message": {
+                            "content": [
+                                {"type": "text", "text": "答案"},
+                                {"type": "thinking", "thinking": "先分析"},
+                            ]
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
+        ),
+    )
+    provider.resolved.thinking_format = "anthropic_thinking"
+
+    result = await provider.chat(MESSAGES)
+
+    assert result.message.content == "答案"
+    assert result.reasoning == "先分析"
+
+
+async def test_stream_extracts_anthropic_thinking_delta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _provider(
+        monkeypatch,
+        FakeResponse(
+            content_type="text/event-stream",
+            lines=(
+                'data: {"choices": [{"delta": {"thinking": "plan"}}]}',
+                'data: {"choices": [{"delta": {"content": "hello"}}]}',
+                'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}',
+                "data: [DONE]",
+            ),
+        ),
+    )
+    provider.resolved.thinking_format = "anthropic_thinking"
 
     events = [event async for event in provider.stream_chat(MESSAGES)]
 

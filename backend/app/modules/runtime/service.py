@@ -76,6 +76,14 @@ def _interrupt_payload(value: Any) -> dict[str, Any]:
     return {}
 
 
+def _phase_budget(value: int | None, global_budget: int | None) -> int | None:
+    if value is None:
+        return None
+    if global_budget is not None:
+        return min(int(value), int(global_budget))
+    return int(value)
+
+
 def _memory_hit_id(hit: Any) -> str:
     return str(getattr(hit, "id", "") or "")
 
@@ -469,6 +477,12 @@ class RuntimeService:
             else STRATEGY_DIRECT
         )
         phase = PHASE_PLAN if strategy == STRATEGY_PLAN_BUILD else PHASE_BUILD
+        initial_phase_budget = _phase_budget(
+            snapshot.plan_token_budget
+            if phase == PHASE_PLAN
+            else snapshot.build_token_budget,
+            snapshot.token_budget,
+        )
         if phase == PHASE_PLAN:
             # Keep the phase contract next to the system prompt, but do not
             # mutate the agent-owned prompt text itself.
@@ -515,6 +529,8 @@ class RuntimeService:
             "phase": phase,
             "phase_start_steps": 0,
             "plan_max_steps": int(snapshot.plan_max_steps or 3),
+            "phase_token_budget": initial_phase_budget,
+            "phase_start_tokens": 0,
             "plan": plan,
             "stop_reason": None,
             "verification_status": None,
@@ -778,6 +794,7 @@ class RuntimeService:
                 "length",
                 "output_limit",
                 "reasoning_exhausted",
+                "phase_token_budget",
             }
         if state.get("token_budget"):
             output_payload["token_budget"] = int(state["token_budget"])
@@ -831,10 +848,19 @@ class RuntimeService:
                 usage=usage,
                 error="token_budget: execution stopped at the token cap before producing an answer",
             )
+        if stop_reason == "phase_token_budget" and final_output is None:
+            return RuntimeResult(
+                status="incomplete",
+                output_text=None,
+                output_payload=output_payload,
+                usage=usage,
+                error="阶段 token 预算已用完，尚未产生可返回的内容。",
+            )
         if stop_reason in {
             "max_iterations",
             "verification_failed",
             "token_budget",
+            "phase_token_budget",
         } and final_output is not None:
             return RuntimeResult(
                 status="incomplete",

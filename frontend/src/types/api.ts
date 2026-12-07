@@ -59,7 +59,7 @@ export interface ModelCapabilities {
   supports_reasoning: boolean
   reasoning_efforts: string[]
   reasoning_field: string
-  thinking_format: 'none' | 'reasoning_content' | 'think_tags'
+  thinking_format: 'none' | 'reasoning_content' | 'think_tags' | 'anthropic_thinking'
   thinking_budget_field: string
   reserve_tokens: number
 }
@@ -153,6 +153,8 @@ export interface AgentExecutionSettings {
   workflow_id?: string | null
   strategy: 'direct' | 'plan_build'
   plan_max_steps: number
+  plan_token_budget?: number | null
+  build_token_budget?: number | null
   max_iterations: number
   timeout_seconds: number
   approval_risk_levels: string[]

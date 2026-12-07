@@ -75,6 +75,7 @@ from app.modules.runtime.execution_phase import (
 )
 from app.modules.runtime.file_guard import check_write, record_success
 from app.modules.runtime.thinking_policy import resolve_thinking_effort
+from app.modules.runtime.tool_results import spill_tool_output
 from app.modules.runtime.turn_policy import (
     LENGTH_CONTINUATION_PROMPT,
     TurnOutcome,
@@ -362,6 +363,7 @@ def build_agent_graph(
         snapshot = AgentSnapshot.model_validate(state["agent_snapshot"])
         execution_id = state.get("execution_id", "")
         steps = int(state.get("steps", 0))
+        phase = str(state.get("phase") or PHASE_BUILD)
         max_iterations = int(
             state.get("max_iterations")
             or snapshot.max_iterations
@@ -383,6 +385,54 @@ def build_agent_graph(
                 "pending_tool_calls": [],
                 "final_output": partial,
                 "stop_reason": "token_budget",
+            }
+        phase_budget = state.get("phase_token_budget")
+        phase_used = used_tokens - int(state.get("phase_start_tokens", 0) or 0)
+        if phase_budget is not None and phase_used >= int(phase_budget):
+            await sink.emit(
+                "budget_exhausted",
+                {
+                    "kind": "phase_tokens",
+                    "phase": phase,
+                    "used": phase_used,
+                    "limit": int(phase_budget),
+                },
+            )
+            if phase == PHASE_PLAN:
+                # A plan budget stop is a handoff, not a terminal failure:
+                # Build must get a chance to execute with its own budget.
+                build_budget = snapshot.build_token_budget
+                if build_budget is not None and snapshot.token_budget is not None:
+                    build_budget = min(int(build_budget), int(snapshot.token_budget))
+                messages = list(state.get("messages", []))
+                messages.append({"role": "system", "content": BUILD_PHASE_PROMPT})
+                await sink.emit(
+                    "execution_phase_changed",
+                    {
+                        "from": PHASE_PLAN,
+                        "to": PHASE_BUILD,
+                        "reason": "plan_token_budget",
+                        "step": steps,
+                    },
+                )
+                return {
+                    "error": None,
+                    "steps": steps,
+                    "pending_tool_calls": [],
+                    "final_output": None,
+                    "phase": PHASE_BUILD,
+                    "phase_start_steps": steps,
+                    "phase_start_tokens": used_tokens,
+                    "phase_token_budget": build_budget,
+                    "messages": messages,
+                    "empty_response_retry": True,
+                }
+            return {
+                "error": None,
+                "steps": steps,
+                "pending_tool_calls": [],
+                "final_output": partial,
+                "stop_reason": "phase_token_budget",
             }
         if steps >= max_iterations:
             # The loop is out of budget. A partial answer is still worth
@@ -428,7 +478,6 @@ def build_agent_graph(
 
         model_max_tokens = int(getattr(resolved, "max_tokens", 0) or 0)
         resolved_extra = getattr(resolved, "extra", {}) or {}
-        phase = str(state.get("phase") or PHASE_BUILD)
         strategy = str(state.get("strategy") or "direct")
         base_reasoning_effort = str(
             resolved_extra.get("reasoning_effort") or ""
@@ -1304,6 +1353,7 @@ def build_agent_graph(
         plan_changed = False
         tool_counts = dict(state.get("tool_call_counts") or {})
         file_versions = dict(state.get("file_versions") or {})
+        pending_write_paths: set[str] = set()
         web_citations = list(state.get("web_citations") or [])
         web_urls = {str(citation.get("url") or "") for citation in web_citations}
         web_changed = False
@@ -1355,7 +1405,7 @@ def build_agent_graph(
                     "phase_blocked": True,
                 }
                 continue
-            _, file_reason = check_write(
+            relative, file_reason = check_write(
                 workspace_path=state.get("workspace_path"),
                 tool_name=name,
                 arguments=dict(call.get("arguments") or {}),
@@ -1368,6 +1418,18 @@ def build_agent_graph(
                     "file_blocked": True,
                 }
                 continue
+            if relative is not None:
+                if relative in pending_write_paths:
+                    decisions[call_index] = {
+                        "approved": False,
+                        "comment": (
+                            f"multiple writes to {relative} in one batch; "
+                            "apply them sequentially"
+                        ),
+                        "file_blocked": True,
+                    }
+                    continue
+                pending_write_paths.add(relative)
             # One decision function for availability, binding, access and
             # approval. Agent config may add approvals; it can never weaken
             # the platform floor.
@@ -1731,6 +1793,29 @@ def build_agent_graph(
                 content_obj = tool_error_content(
                     status, error=result_error, output=output, tool=name
                 )
+            spilled = (
+                await spill_tool_output(
+                    workspace_path=state.get("workspace_path"),
+                    workspace_writable=bool(state.get("workspace_writable")),
+                    execution_id=execution_id,
+                    call_id=call_id,
+                    output=output,
+                )
+                if "platform_read_file" in bound_tools
+                else None
+            )
+            if spilled is not None:
+                content_obj["output"] = spilled
+                content_obj["spilled"] = True
+                await sink.emit(
+                    "tool_result_spilled",
+                    {
+                        "tool_call_id": call_id,
+                        "tool_name": name,
+                        "path": spilled["path"],
+                        "original_chars": spilled["original_chars"],
+                    },
+                )
             tool_counts[signature] = tool_counts.get(signature, 0) + 1
             tool_messages.append(
                 {
@@ -1760,6 +1845,9 @@ def build_agent_graph(
                     tool_name=name,
                     arguments=arguments,
                     versions=file_versions,
+                    truncated=bool(
+                        isinstance(output, dict) and output.get("truncated")
+                    ),
                 )
             if ok and name in _WEB_CITATION_TOOLS and isinstance(output, dict):
                 for candidate in _web_citations_from_tool(name, output):
@@ -1827,9 +1915,11 @@ def build_agent_graph(
             "discovered_tool_names": discovered,
         }
         used_chars = int(state.get("tool_result_chars", 0) or 0)
-        phase_budget = int(
-            state.get("tool_result_budget_chars")
-            or MAX_TOOL_RESULT_CHARS_PER_PHASE
+        configured_budget = state.get("tool_result_budget_chars")
+        phase_budget = (
+            int(configured_budget)
+            if configured_budget is not None
+            else MAX_TOOL_RESULT_CHARS_PER_PHASE
         )
         for message in tool_messages:
             original_chars = len(str(message.get("content") or ""))
@@ -1875,9 +1965,15 @@ def build_agent_graph(
                 "step": step,
             },
         )
+        snapshot = AgentSnapshot.model_validate(state["agent_snapshot"])
+        build_budget = snapshot.build_token_budget
+        if build_budget is not None and snapshot.token_budget is not None:
+            build_budget = min(int(build_budget), int(snapshot.token_budget))
         return {
             "phase": PHASE_BUILD,
             "phase_start_steps": step,
+            "phase_token_budget": build_budget,
+            "phase_start_tokens": int((state.get("usage") or {}).get("total_tokens", 0)),
             "tool_result_chars": 0,
             "messages": messages,
         }
@@ -1964,6 +2060,7 @@ def build_agent_graph(
             "output_truncated",
             "length",
             "output_limit",
+            "phase_token_budget",
         }:
             # A truncated/empty answer is not a completion claim: keep the
             # reason and do not spend a verification retry on it.

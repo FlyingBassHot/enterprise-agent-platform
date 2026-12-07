@@ -92,6 +92,8 @@ class AgentState(TypedDict, total=False):
     phase: Annotated[str, _last_update]
     phase_start_steps: Annotated[int, _last_update]
     plan_max_steps: int
+    phase_token_budget: int | None
+    phase_start_tokens: int
     # Model-maintained plan, re-injected on every model call.
     plan: list[dict[str, str]]
     # Why the loop stopped early; "max_iterations" / "verification_failed"
@@ -981,7 +983,7 @@ def truncate_tool_output_to_budget(text: str, remaining: int) -> tuple[str, bool
     """
 
     if remaining <= 0:
-        return "[tool result omitted: phase tool-result budget exhausted]", True
+        return "", True
     if len(text) <= remaining:
         return text, False
     marker = "\n…[phase tool-result budget reached; result truncated]\n"

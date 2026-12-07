@@ -29,6 +29,7 @@ const BADGES: Record<string, { label: string; type: TagType; mark?: string }> = 
   execution_started: { label: '开始', type: 'primary' },
   execution_phase_changed: { label: '阶段切换', type: 'info' },
   tool_result_budget_exceeded: { label: '工具结果裁剪', type: 'warning' },
+  tool_result_spilled: { label: '结果落盘', type: 'info' },
   file_write_blocked: { label: '写入拦截', type: 'warning' },
   model_capability_downgraded: { label: '能力降级', type: 'warning' },
   message_delta: { label: '文本增量', type: 'info' },
