@@ -222,12 +222,41 @@ class LLMCall(UUIDMixin, Base):
     )
 
 
+class CompactionEntry(UUIDMixin, Base):
+    """Persisted semantic compaction for one execution.
+
+    ``first_kept_entry_id`` is an opaque boundary identifier for the source
+    projection; the checkpoint remains the runtime's authoritative transcript.
+    """
+
+    __tablename__ = "compaction_entries"
+
+    execution_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("agent_executions.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    first_kept_entry_id: Mapped[str | None] = mapped_column(
+        String(128), nullable=True
+    )
+    boundary_index: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    tokens_before: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    tokens_after: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    usage: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
 __all__ = [
     "AgentExecution",
     "AgentTask",
     "TaskStep",
     "ApprovalRequest",
     "Artifact",
+    "CompactionEntry",
     "Conversation",
     "ExecutionEvent",
     "LLMCall",

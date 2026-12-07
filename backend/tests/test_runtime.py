@@ -26,6 +26,7 @@ from app.core.contracts import (
 from app.modules.runtime.checkpoint import close_checkpointer, create_checkpointer
 from app.modules.runtime.context import (
     ApprovalHandle,
+    CompactionRecord,
     LLMCallRecord,
     model_profile_from_resolver,
 )
@@ -72,6 +73,7 @@ class FakeSink:
     def __init__(self, approvals: dict[str, dict[str, Any]] | None = None) -> None:
         self.events: list[dict[str, Any]] = []
         self.llm_calls: list[LLMCallRecord] = []
+        self.compactions: list[CompactionRecord] = []
         self.approvals: dict[str, dict[str, Any]] = approvals if approvals is not None else {}
         self.interrupt_ids: dict[str, str] = {}
         self._counter = 0
@@ -83,6 +85,9 @@ class FakeSink:
 
     async def record_llm_call(self, record: LLMCallRecord) -> None:
         self.llm_calls.append(record)
+
+    async def record_compaction(self, record: CompactionRecord) -> None:
+        self.compactions.append(record)
 
     async def request_approval(
         self,
@@ -1198,6 +1203,10 @@ async def test_llm_compaction_replaces_old_transcript_before_the_model_call() ->
     ]
     assert len(compacted_events) == 1
     assert compacted_events[0]["payload"]["mode"] == "llm_summary"
+    assert len(sink.compactions) == 1
+    assert sink.compactions[0].summary == "final answer"
+    assert sink.compactions[0].first_kept_entry_id.startswith("index:")
+    assert sink.compactions[0].tokens_before > sink.compactions[0].tokens_after
 
 
 def test_model_profile_clamps_output_and_honors_typed_reserve() -> None:
@@ -1225,3 +1234,56 @@ def test_model_profile_falls_back_to_legacy_extra_window() -> None:
     assert profile.context_window == 8192
     assert profile.reserve_tokens == 2048
     assert profile.max_output_tokens == 4096
+
+
+async def test_truncated_tool_call_is_not_executed_and_retries_once(
+    checkpointer,
+) -> None:
+    sink = FakeSink()
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "name": "create_artifact",
+                        "arguments": {
+                            "_raw": '{"filename":"俄罗斯方块.html","format":"html","content":{"html":"<!DOCTYPE html>'
+                        },
+                    }
+                ]
+            },
+            {"content": "recovered without inline artifact"},
+        ],
+        finish_reason="length",
+    )
+    tools = FakeTools()
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-truncated-tool",
+        snapshot=make_snapshot(tool_names=["create_artifact"]),
+        user=USER,
+        user_text="make a large file",
+    )
+
+    assert result.status == "completed"
+    assert result.output_text == "recovered without inline artifact"
+    assert tools.invocations == []
+    assert len(model.calls) == 2
+    retry_messages = model.calls[1]["messages"]
+    assert any(
+        message.role == "system" and "platform_write_file" in message.content
+        for message in retry_messages
+    )
+    truncated = [
+        event for event in sink.events if event["type"] == "model_output_truncated"
+    ]
+    assert len(truncated) == 2
+    assert truncated[0]["payload"]["retry"] is True
+    assert truncated[0]["payload"]["recovery"] == "chunked_file_write"
+    assert truncated[1]["payload"]["retry"] is False

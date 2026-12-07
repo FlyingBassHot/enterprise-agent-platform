@@ -35,6 +35,7 @@ from app.modules.execution.schemas import (
     ApprovalDecision,
     ApprovalOut,
     ArtifactOut,
+    CompactionEntryOut,
     ConversationCreate,
     ConversationOut,
     ExecutionCreate,
@@ -122,6 +123,18 @@ async def list_execution_events(
     service: ExecutionService = Depends(get_execution_service),
 ):
     return await service.list_events(actor, execution_id, after_seq=after_seq, limit=limit)
+
+
+@router.get(
+    "/executions/{execution_id}/compactions",
+    response_model=list[CompactionEntryOut],
+)
+async def list_execution_compactions(
+    execution_id: str,
+    actor: UserContext = Depends(require_permission("executions:read")),
+    service: ExecutionService = Depends(get_execution_service),
+):
+    return await service.list_compactions(actor, execution_id)
 
 
 @router.get("/executions/{execution_id}/queue", response_model=ExecutionQueueOut)

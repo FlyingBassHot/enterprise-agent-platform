@@ -14,6 +14,7 @@ from app.modules.execution.models import (
     AgentTask,
     ApprovalRequest,
     Artifact,
+    CompactionEntry,
     Conversation,
     ExecutionEvent,
     LLMCall,
@@ -203,6 +204,14 @@ class ExecutionRepository:
             ExecutionEvent.execution_id == execution_id
         )
         return int((await self.db.execute(stmt)).scalar_one())
+
+    async def list_compactions(self, execution_id: str) -> list[CompactionEntry]:
+        stmt = (
+            select(CompactionEntry)
+            .where(CompactionEntry.execution_id == execution_id)
+            .order_by(CompactionEntry.created_at.asc())
+        )
+        return list((await self.db.execute(stmt)).scalars().all())
 
     # ---------------------------------------------------------------- approvals
 

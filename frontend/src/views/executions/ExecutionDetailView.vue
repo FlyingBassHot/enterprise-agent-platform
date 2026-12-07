@@ -37,6 +37,7 @@ import type {
   ApprovalInfo,
   CapabilityCategorySummary,
   CapabilityDescriptor,
+  CompactionEntryInfo,
   ExecutionDetail,
   ExecutionEventInfo,
   ToolCallRecord,
@@ -82,6 +83,7 @@ const auth = useAuthStore()
 
 const detail = ref<ExecutionDetail | null>(null)
 const events = ref<ExecutionEventInfo[]>([])
+const compactions = ref<CompactionEntryInfo[]>([])
 const toolCalls = ref<ToolCallRecord[]>([])
 const knowledgeCitations = ref<KnowledgeCitation[]>([])
 const webCitations = ref<WebCitation[]>([])
@@ -473,13 +475,15 @@ async function load() {
   error.value = ''
   stopStream()
   try {
-    const [detailData, eventList] = await Promise.all([
+    const [detailData, eventList, compactionList] = await Promise.all([
       executionsApi.get(id),
       executionsApi.events(id, 0, 2000),
+      executionsApi.compactions(id),
     ])
     if (token !== loadToken || executionId.value !== id) return
     detail.value = detailData
     events.value = eventList
+    compactions.value = compactionList
     knowledgeCitations.value = mergeKnowledgeCitations(
       citationsFromDetail(detailData),
       citationsFromEvents(eventList),
@@ -494,6 +498,7 @@ async function load() {
     if (token !== loadToken) return
     detail.value = null
     events.value = []
+    compactions.value = []
     toolCalls.value = []
     knowledgeCitations.value = []
     webCitations.value = []
@@ -506,6 +511,7 @@ async function load() {
 function resetAndLoad() {
   detail.value = null
   events.value = []
+  compactions.value = []
   toolCalls.value = []
   knowledgeCitations.value = []
   webCitations.value = []
@@ -988,6 +994,37 @@ onBeforeUnmount(() => {
               max-height="620px"
               :auto-scroll="!isTerminal"
             />
+          </el-tab-pane>
+
+          <el-tab-pane :label="`上下文压缩 (${compactions.length})`" name="compactions">
+            <el-table :data="compactions" row-key="id" size="small">
+              <el-table-column type="expand">
+                <template #default="{ row }">
+                  <pre class="compaction-summary">{{ row.summary }}</pre>
+                </template>
+              </el-table-column>
+              <el-table-column label="时间" width="170">
+                <template #default="{ row }">{{ formatDate(row.created_at) }}</template>
+              </el-table-column>
+              <el-table-column label="保留边界" min-width="180">
+                <template #default="{ row }">
+                  <span class="mono">{{ row.first_kept_entry_id || `index:${row.boundary_index}` }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="Token 变化" width="150">
+                <template #default="{ row }">
+                  {{ row.tokens_before }} → {{ row.tokens_after }}
+                </template>
+              </el-table-column>
+              <el-table-column label="摘要" min-width="260">
+                <template #default="{ row }">
+                  <span class="compaction-preview">{{ row.summary }}</span>
+                </template>
+              </el-table-column>
+              <template #empty>
+                <el-empty description="本次执行没有触发上下文压缩" :image-size="80" />
+              </template>
+            </el-table>
           </el-tab-pane>
 
           <el-tab-pane :label="`工具调用 (${toolCalls.length})`" name="tools">
@@ -1532,5 +1569,26 @@ onBeforeUnmount(() => {
 .approval-actions {
   display: flex;
   gap: 8px;
+}
+
+.compaction-summary {
+  margin: 0;
+  padding: 12px 16px;
+  border-radius: 8px;
+  background: var(--app-bg, #f7f8fa);
+  color: var(--app-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.compaction-preview {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--app-muted);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 </style>

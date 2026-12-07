@@ -413,6 +413,18 @@ export interface ExecutionEventInfo {
   created_at: string
 }
 
+export interface CompactionEntryInfo {
+  id: string
+  execution_id: string
+  summary: string
+  first_kept_entry_id: string | null
+  boundary_index: number
+  tokens_before: number
+  tokens_after: number
+  usage: Record<string, number>
+  created_at: string
+}
+
 export interface LLMCallInfo {
   id: string
   execution_id: string

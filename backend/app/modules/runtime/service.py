@@ -719,6 +719,7 @@ class RuntimeService:
                 "verification_failed",
                 "no_progress",
                 "token_budget",
+                "output_truncated",
             }
         if state.get("token_budget"):
             output_payload["token_budget"] = int(state["token_budget"])
@@ -790,6 +791,17 @@ class RuntimeService:
                 output_payload=output_payload,
                 usage=usage,
                 error="模型未返回有效回答；本轮未完成，可继续发送下一条消息。",
+            )
+        if stop_reason == "output_truncated":
+            return RuntimeResult(
+                status="incomplete",
+                output_text=str(final_output) if final_output else None,
+                output_payload=output_payload,
+                usage=usage,
+                error=(
+                    "工具参数被 max_tokens 截断，平台未执行该调用；"
+                    "请重试或改用分块写入工作区后生成文件。"
+                ),
             )
         if final_output is None:
             return RuntimeResult(

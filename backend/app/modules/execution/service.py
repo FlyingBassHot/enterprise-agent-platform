@@ -53,6 +53,7 @@ from app.modules.execution.repository import ExecutionRepository
 from app.modules.execution.scheduler import configure_scheduler, get_scheduler
 from app.modules.execution.schemas import (
     ApprovalOut,
+    CompactionEntryOut,
     ConversationCreate,
     ConversationOut,
     ExecutionCreate,
@@ -866,6 +867,15 @@ class ExecutionService:
         await self._require_execution_read(actor, execution)
         rows = await self.repo.list_events(execution_id, after_seq=after_seq, limit=limit)
         return [ExecutionEventOut.model_validate(row) for row in rows]
+
+    async def list_compactions(
+        self, actor: UserContext, execution_id: str
+    ) -> list[CompactionEntryOut]:
+        self._require(actor, "executions:read")
+        execution = await self._load_execution(execution_id)
+        await self._require_execution_read(actor, execution)
+        rows = await self.repo.list_compactions(execution_id)
+        return [CompactionEntryOut.model_validate(row) for row in rows]
 
     # --------------------------------------------------------------- cancel/resume
 

@@ -10,9 +10,13 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.ids import new_id
-from app.modules.execution.models import ApprovalRequest, LLMCall
+from app.modules.execution.models import ApprovalRequest, CompactionEntry, LLMCall
 from app.modules.execution.repository import ExecutionRepository
-from app.modules.runtime.context import ApprovalHandle, LLMCallRecord
+from app.modules.runtime.context import (
+    ApprovalHandle,
+    CompactionRecord,
+    LLMCallRecord,
+)
 
 APPROVAL_EVENT_TYPES = {"approval_required", "approval_resolved"}
 
@@ -126,6 +130,21 @@ class ExecutionEventSink:
                     latency_ms=record.latency_ms,
                     status=record.status,
                     error=record.error,
+                )
+            )
+            await db.commit()
+
+    async def record_compaction(self, record: CompactionRecord) -> None:
+        async with self.session_factory() as db:
+            db.add(
+                CompactionEntry(
+                    execution_id=self.execution_id,
+                    summary=record.summary,
+                    first_kept_entry_id=record.first_kept_entry_id,
+                    boundary_index=record.boundary_index,
+                    tokens_before=record.tokens_before,
+                    tokens_after=record.tokens_after,
+                    usage=dict(record.usage),
                 )
             )
             await db.commit()

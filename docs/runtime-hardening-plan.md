@@ -49,7 +49,7 @@
 
 | 缺口 | 当前表现 |
 |---|---|
-| LLM 摘要式 compaction | 已有触发、摘要与 checkpoint 替换；`CompactionEntry` 持久化与历史重放未做 |
+| LLM 摘要式 compaction | 已有触发、摘要、checkpoint 替换与 `CompactionEntry`；历史 reasoning 重放未做 |
 | Length / overflow 自动恢复 | 无“压缩后重试一次”的统一策略 |
 | Provider 故障策略 | 5xx/429/timeout 直接失败，没有退避和 failover |
 | 模型能力标准化 | 已进入模型目录与 resolver；reasoning variants 尚未运行时校验 |
@@ -215,13 +215,16 @@ input_budget = context_window
 - 重复压缩只保留真实 system prompt，旧摘要会被新摘要替换而不是累积
 - 摘要 usage 计入本次执行 usage，并写入 `context_compacted` 事件
 - 摘要调用失败或未缩小时 emit `context_compaction_degraded`，继续走确定性压缩
+- 独立 `compaction_entries` 表：summary、first_kept_entry_id、boundary、tokens、usage
+- `GET /executions/{id}/compactions` 受执行读权限保护
+- 执行详情页新增“上下文压缩”历史页签
 - 前端执行时间线识别降级事件
 
 **仍待补：**
 
-- 独立 `CompactionEntry` 表：summary、first_kept_entry_id、tokens_before、usage
 - 从任意历史 boundary 继续压缩，而不是只依赖当前 checkpoint
-- 已结束执行重新打开时从压缩事件重建上下文摘要
+- 已结束执行重新打开时从历史事件重建 reasoning 面板
+- compaction 摘要的脱敏/保留策略与清理任务
 
 **验收：**
 
@@ -261,6 +264,14 @@ input_budget = context_window
 - Provider failover 可选：主模型失败后切换备用模型
 - 恢复后必须走新的 execution attempt，不复用旧失败上下文
 - 失败时返回明确 `stop_reason`，不伪造完成
+
+**已实现（tool_truncated）：**
+
+- 截断的工具参数不会进入 tool 执行；平台丢弃无效调用并发出 `model_output_truncated(retry=true)`
+- 一次恢复提示要求改用 `platform_write_file` 分块写入 + `create_artifact(source_path=...)`
+- `platform_write_file` 支持 `append=true`；`create_artifact` 支持 md/html/csv/json 的 `source_path`
+- 恢复失败返回 `stop_reason=output_truncated`，执行标记 incomplete，不伪造完成
+- 仍未覆盖 length/overflow/provider transient 的统一策略
 
 **验收：**
 
@@ -424,7 +435,7 @@ Phase 7 商业化验收
 
 ## 6. 当前立即可做的下一步
 
-1. 补 Phase 2 的 `CompactionEntry` 持久化、历史 boundary 与前端重放
+1. 补已结束执行的 reasoning 历史重放与压缩摘要脱敏/清理
 2. 把 `length/overflow` 接到 compact-and-retry
 3. 补 Phase 1 剩余项：reasoning variant 校验与模型配置版本化
 4. 再进入 Plan / Build / Verify

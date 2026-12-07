@@ -71,6 +71,7 @@ class CompactionResult:
     tokens_after: int
     summarized_messages: int
     kept_messages: int
+    boundary_index: int
     usage: dict[str, int] = field(default_factory=dict)
 
     @property
@@ -266,6 +267,7 @@ async def compact_messages(
         tokens_after=count_messages_tokens(compacted_messages),
         summarized_messages=len(plan.messages_to_summarize),
         kept_messages=len(plan.recent_messages),
+        boundary_index=plan.boundary_index,
         usage=usage,
     )
 

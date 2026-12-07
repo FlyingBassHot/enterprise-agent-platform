@@ -47,6 +47,7 @@ from app.modules.runtime.compaction import (
 )
 from app.modules.runtime.context import (
     AgentState,
+    CompactionRecord,
     ExecutionSink,
     LLMCallRecord,
     accumulate_usage,
@@ -112,6 +113,13 @@ _EMPTY_RESPONSE_FEEDBACK = (
     "上一次模型调用没有产生最终回答，可能只产生了推理内容。"
     "请直接给出最终答案，不要输出推理过程；"
     "如果信息不足，请明确说明缺少什么，而不是返回空内容。"
+)
+_TRUNCATED_TOOL_FEEDBACK = (
+    "上一次工具调用参数在生成过程中被截断，平台没有执行该调用。"
+    "不要再次一次性输出大段文件内容。需要生成大文件时，先用 "
+    "platform_write_file 分块写入当前工作区（首块 append=false，后续块 "
+    "append=true），再用 create_artifact 的 source_path 引用该文件；"
+    "小文件才直接使用 content。只重新生成失败的工具调用，不要重复已完成的步骤。"
 )
 
 
@@ -255,15 +263,28 @@ def extract_artifact_tool_call(
             continue
         if not isinstance(payload, dict):
             continue
-        if set(payload) - {"filename", "format", "content"}:
+        if set(payload) - {"filename", "format", "content", "source_path"}:
             continue
-        if not {"filename", "format", "content"} <= set(payload):
+        if not {"filename", "format"} <= set(payload):
             continue
         if not isinstance(payload["filename"], str) or not payload["filename"].strip():
             continue
-        if payload["format"] not in {"md", "html", "docx", "pdf", "xlsx"}:
+        if payload["format"] not in {
+            "md",
+            "html",
+            "docx",
+            "pdf",
+            "xlsx",
+            "csv",
+            "json",
+        }:
             continue
-        if not isinstance(payload["content"], dict):
+        has_content = isinstance(payload.get("content"), dict)
+        has_source = (
+            isinstance(payload.get("source_path"), str)
+            and bool(payload["source_path"].strip())
+        )
+        if not (has_content or has_source):
             continue
         return ToolCall(
             id=f"structured_artifact_{step}",
@@ -449,6 +470,18 @@ def build_agent_graph(
                 if summary_result is not None and summary_result.compacted:
                     messages = summary_result.messages
                     compaction_usage = dict(summary_result.usage)
+                    await sink.record_compaction(
+                        CompactionRecord(
+                            summary=summary_result.summary,
+                            first_kept_entry_id=(
+                                f"index:{summary_result.boundary_index}"
+                            ),
+                            boundary_index=summary_result.boundary_index,
+                            tokens_before=summary_result.tokens_before,
+                            tokens_after=summary_result.tokens_after,
+                            usage=dict(summary_result.usage),
+                        )
+                    )
                     await sink.emit(
                         "context_compacted",
                         {
@@ -684,6 +717,20 @@ def build_agent_graph(
         truncated = (
             finish_reason in {"length", "max_tokens"} or has_incomplete_arguments
         )
+        truncated_tool_calls = has_incomplete_arguments and bool(tool_calls)
+        already_retried_truncation = any(
+            message.get("role") == "system"
+            and message.get("content") == _TRUNCATED_TOOL_FEEDBACK
+            for message in messages
+        )
+        retry_truncated = (
+            truncated_tool_calls
+            and not already_retried_truncation
+            and steps + 1 < max_iterations
+            and not (
+                token_budget and int(usage.get("total_tokens", 0)) >= int(token_budget)
+            )
+        )
         if truncated:
             truncated_tools = sorted(
                 {call.name for call in tool_calls if "_raw" in (call.arguments or {})}
@@ -691,8 +738,8 @@ def build_agent_graph(
             hint = (
                 f"模型输出达到 max_tokens={max_tokens or 'unknown'} 上限"
                 + (f"，工具 {', '.join(truncated_tools)} 的参数被截断" if truncated_tools else "，正文可能不完整")
-                + "。请在模型管理中调整模型 max_tokens（当前 "
-                + f"{max_tokens or 'unknown'}），或缩小本次文件内容/参数后重试。"
+                + "。大文件应分块写入工作区后用 source_path 生成；"
+                "也可在模型管理中提高 max_tokens，或缩小本次内容/参数后重试。"
             )
             await sink.emit(
                 "model_output_truncated",
@@ -701,9 +748,48 @@ def build_agent_graph(
                     "max_tokens": max_tokens,
                     "completion_tokens": call_completion_tokens,
                     "tool_names": truncated_tools,
+                    "retry": retry_truncated,
+                    "recovery": (
+                        "chunked_file_write"
+                        if retry_truncated and truncated_tool_calls
+                        else None
+                    ),
                     "hint": hint,
                 },
             )
+        if truncated_tool_calls:
+            # Never enqueue a partial JSON tool call: its arguments cannot be
+            # validated and executing it would only produce a confusing error.
+            # Keep only the assistant text, pair nothing, and retry once with
+            # a chunked-file recovery instruction.
+            messages.append({"role": "assistant", "content": text})
+            next_steps = steps + 1
+            if retry_truncated:
+                messages.append({"role": "system", "content": _TRUNCATED_TOOL_FEEDBACK})
+                return {
+                    "messages": messages,
+                    "steps": next_steps,
+                    "error": None,
+                    "pending_tool_calls": [],
+                    "final_output": None,
+                    "stop_reason": None,
+                    "usage": usage,
+                    "empty_response_retry": True,
+                    "reasoning_effort_retry": (
+                        base_reasoning_effort in {"high", "medium"}
+                        and not state.get("reasoning_effort_retry")
+                    ),
+                }
+            return {
+                "messages": messages,
+                "steps": next_steps,
+                "error": None,
+                "pending_tool_calls": [],
+                "final_output": text or None,
+                "stop_reason": "output_truncated",
+                "usage": usage,
+                "empty_response_retry": False,
+            }
 
         assistant_message: dict[str, Any] = {"role": "assistant", "content": text}
         if tool_calls:
@@ -1430,7 +1516,12 @@ def build_agent_graph(
             return END
         if state.get("pending_tool_calls"):
             return "tools"
-        if state.get("stop_reason") in {"max_iterations", "token_budget", "empty_response"}:
+        if state.get("stop_reason") in {
+            "max_iterations",
+            "token_budget",
+            "empty_response",
+            "output_truncated",
+        }:
             # A truncated/empty answer is not a completion claim: keep the
             # reason and do not spend a verification retry on it.
             return END

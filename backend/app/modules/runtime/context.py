@@ -115,6 +115,18 @@ class LLMCallRecord:
 
 
 @dataclass(slots=True)
+class CompactionRecord:
+    """One persisted context compaction, separate from the visible transcript."""
+
+    summary: str
+    first_kept_entry_id: str | None
+    boundary_index: int
+    tokens_before: int
+    tokens_after: int
+    usage: dict[str, int]
+
+
+@dataclass(slots=True)
 class ApprovalHandle:
     id: str
     created: bool
@@ -126,6 +138,8 @@ class ExecutionSink(Protocol):
     async def emit(self, event_type: str, payload: dict[str, Any] | None = None) -> int: ...
 
     async def record_llm_call(self, record: LLMCallRecord) -> None: ...
+
+    async def record_compaction(self, record: CompactionRecord) -> None: ...
 
     async def request_approval(
         self,
@@ -193,11 +207,15 @@ PLATFORM_OUTPUT_RULES = """## 平台输出规范（平台内置，优先级高�
 - 数学公式使用 LaTeX（行内 $...$，块级 $$...$$），流程图/时序图使用 ```mermaid 代码块。
 - 需要独立成果文件（报告、表格、网页等）时调用平台内置 `create_artifact` 工具，
   由平台真实生成并持久化；普通回答不要为聊天文本额外创建 .md 文件。
+- 大段 md/html/csv/json 内容不要一次性塞进工具参数：先用 `platform_write_file`
+  分块写入当前工作区（首块 append=false，后续块 append=true），再用
+  `create_artifact` 的 `source_path` 引用文件。小文件才直接使用 `content`。
 - 不得虚构文件 ID、路径或下载地址；只有 `create_artifact` 返回成功后，
   才能向用户声明文件已生成，并只引用工具返回的 filename / preview_url / download_url。
 - 不要生成或执行 Python、Shell 等任意代码来创建文件；文件内容以结构化 JSON 交给工具。
 - 如果当前模型不支持工具调用，需要生成文件时只输出一个 ```artifact 代码块，
-  内容为 JSON：{"filename": "...", "format": "md|html|docx|pdf|xlsx", "content": {...}}。
+  内容为 JSON：{"filename": "...", "format": "md|html|docx|pdf|xlsx|csv|json", "content": {...}}
+  或 {"filename": "...", "format": "md|html|csv|json", "source_path": "..."}。
   平台会校验后再生成；该 JSON 不会直接当作指令执行。
 """
 

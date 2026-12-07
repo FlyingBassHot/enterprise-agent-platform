@@ -26,6 +26,8 @@ from app.modules.permission.service import PermissionService
 from app.modules.runtime.context import PLATFORM_OUTPUT_RULES
 from app.modules.runtime.graph import extract_artifact_tool_call
 from app.modules.tool.builtin import build_descriptors
+from app.modules.tool.builtin.create_artifact import create_artifact_tool
+from app.modules.tool.builtin.files import write_file_tool
 from app.modules.tool.service import ToolService
 
 API = "/api/v1"
@@ -88,7 +90,11 @@ def test_platform_rules_and_artifact_tool_are_builtin() -> None:
         "csv",
         "json",
     ]
-    assert descriptor.input_schema["required"] == ["filename", "format", "content"]
+    assert descriptor.input_schema["required"] == ["filename", "format"]
+    assert descriptor.input_schema["anyOf"] == [
+        {"required": ["content"]},
+        {"required": ["source_path"]},
+    ]
 
 
 def test_structured_artifact_adapter_only_accepts_exact_blocks() -> None:
@@ -917,3 +923,73 @@ async def test_preview_infers_legacy_format_and_sets_active_content_csp(
         await download_artifact_legacy(artifact_id, actor, service),
     ):
         assert response.headers["cache-control"] == "private, no-store"
+
+
+async def test_create_artifact_can_read_source_path_from_workspace(
+    client: AsyncClient,
+    admin: dict[str, str],
+    db: AsyncSession,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    actor, _conversation, _execution = await _execution_context(db)
+    source = tmp_path / "page.html"
+    source.write_text("<!doctype html><title>ok</title>", encoding="utf-8")
+    captured: dict[str, object] = {}
+
+    async def fake_create(self, ctx, *, filename, format, content):  # noqa: ANN001
+        captured.update(filename=filename, format=format, content=content)
+        return {"id": "artifact-1", "status": "ready", "filename": filename}
+
+    monkeypatch.setattr(ArtifactManager, "create_from_tool", fake_create)
+    ctx = ToolContext(
+        user=actor,
+        tool_name="create_artifact",
+        execution_id=_execution.id,
+        workspace_path=str(tmp_path),
+        workspace_writable=True,
+    )
+    result = await create_artifact_tool(
+        {
+            "filename": "page.html",
+            "format": "html",
+            "source_path": "page.html",
+        },
+        ctx,
+    )
+    assert result["status"] == "ready"
+    assert captured["content"] == {"html": "<!doctype html><title>ok</title>"}
+
+    with pytest.raises(ToolError):
+        await create_artifact_tool(
+            {
+                "filename": "escape.html",
+                "format": "html",
+                "source_path": "../outside.html",
+            },
+            ctx,
+        )
+
+
+async def test_write_file_append_keeps_existing_content(
+    client: AsyncClient, admin: dict[str, str], db: AsyncSession, tmp_path: Path
+) -> None:
+    actor, _conversation, _execution = await _execution_context(db)
+    ctx = ToolContext(
+        user=actor,
+        tool_name="platform_write_file",
+        execution_id=_execution.id,
+        workspace_path=str(tmp_path),
+        workspace_writable=True,
+    )
+    first = await write_file_tool(
+        {"path": "chunk.html", "content": "<html>", "append": False}, ctx
+    )
+    second = await write_file_tool(
+        {"path": "chunk.html", "content": "<body>ok</body></html>", "append": True}, ctx
+    )
+    assert first["created"] is True
+    assert second["appended"] is True
+    assert (tmp_path / "chunk.html").read_text(encoding="utf-8") == (
+        "<html><body>ok</body></html>"
+    )

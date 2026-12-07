@@ -23,6 +23,7 @@ import type {
   ExecutionInfo,
   ExecutionDetail,
   ExecutionEventInfo,
+  CompactionEntryInfo,
   ConversationInfo,
   ConversationBranchInfo,
   MessageInfo,
@@ -206,6 +207,8 @@ export const executionsApi = {
       .then((r) => r.data),
   toolCalls: (id: string) =>
     client.get<ToolCallRecord[]>(`/executions/${id}/tool-calls`).then((r) => r.data),
+  compactions: (id: string) =>
+    client.get<CompactionEntryInfo[]>(`/executions/${id}/compactions`).then((r) => r.data),
 }
 
 export const workflowApi = {

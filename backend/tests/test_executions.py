@@ -9,8 +9,9 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.contracts import ChatMessage, ChatResult, Usage
-from app.infrastructure.database.session import get_db
+from app.infrastructure.database.session import get_db, get_session_factory
 from app.main import app
+from app.modules.execution.models import CompactionEntry
 from app.modules.execution.router import get_execution_service
 from app.modules.execution.service import (
     _MEMORY_TASKS,
@@ -283,6 +284,43 @@ async def test_execution_completes_and_streams_events(
     assert f"id: {resume_after}\n" not in resumed_body
     assert f"id: {events[2]['seq']}" in resumed_body
     assert "event: execution_completed" in resumed_body
+
+
+async def test_execution_compactions_are_persisted_and_scoped(
+    client: AsyncClient, admin: dict[str, str], install_runtime
+) -> None:
+    install_runtime()
+    execution = await _create_execution(client, admin, input="compact me")
+    await _wait_for_status(client, admin, execution["id"], {"completed"})
+    async with get_session_factory()() as session:
+        session.add(
+            CompactionEntry(
+                execution_id=execution["id"],
+                summary="## Goal\ncontinue",
+                first_kept_entry_id="index:3",
+                boundary_index=3,
+                tokens_before=1200,
+                tokens_after=300,
+                usage={"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
+            )
+        )
+        await session.commit()
+
+    response = await client.get(
+        f"{API}/executions/{execution['id']}/compactions", headers=admin
+    )
+    assert response.status_code == 200, response.text
+    entries = response.json()
+    assert len(entries) == 1
+    assert entries[0]["summary"].startswith("## Goal")
+    assert entries[0]["boundary_index"] == 3
+    assert entries[0]["tokens_after"] < entries[0]["tokens_before"]
+
+    viewer = await _create_viewer(client, admin)
+    denied = await client.get(
+        f"{API}/executions/{execution['id']}/compactions", headers=viewer
+    )
+    assert denied.status_code == 403
 
 
 async def test_tool_call_events_and_final_answer(
