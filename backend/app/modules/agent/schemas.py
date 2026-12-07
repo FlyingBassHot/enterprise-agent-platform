@@ -30,6 +30,8 @@ class VerificationSettings(BaseModel):
 class ExecutionSettings(BaseModel):
     mode: Literal["agent", "workflow", "hybrid"] = "agent"
     workflow_id: str | None = None
+    strategy: Literal["direct", "plan_build"] = "direct"
+    plan_max_steps: int = Field(default=3, ge=1, le=20)
     max_iterations: int = Field(default=12, ge=1, le=200)
     timeout_seconds: int = Field(default=600, ge=1, le=86400)
     approval_risk_levels: list[Literal["low", "medium", "high", "critical"]] = Field(

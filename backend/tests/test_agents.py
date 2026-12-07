@@ -116,6 +116,8 @@ def agent_config(
     skill_names: list[str] | None = None,
     temperature: float = 0.1,
     mode: str = "agent",
+    strategy: str = "direct",
+    plan_max_steps: int = 3,
     approval_risk_levels: list[str] | None = None,
 ) -> dict:
     return {
@@ -135,6 +137,8 @@ def agent_config(
         "skill_names": skill_names or [],
         "execution": {
             "mode": mode,
+            "strategy": strategy,
+            "plan_max_steps": plan_max_steps,
             "max_iterations": 6,
             "timeout_seconds": 300,
             "approval_risk_levels": approval_risk_levels or ["high", "critical"],
@@ -202,6 +206,8 @@ async def test_agent_publish_and_version_immutability(
     assert first_version["snapshot"]["system_prompt"] == "You are a finance analyst."
     assert first_version["snapshot"]["agent_id"] == agent_id
     assert first_version["snapshot"]["mode"] == "agent"
+    assert first_version["snapshot"]["strategy"] == "direct"
+    assert first_version["snapshot"]["plan_max_steps"] == 3
     assert first_version["snapshot"]["prompt_variables"] == {"department": "finance"}
     assert first_version["snapshot"]["max_iterations"] == 6
     assert first_version["snapshot"]["model"]["config_id"] == config_id

@@ -148,6 +148,8 @@ export interface AgentPromptBinding {
 export interface AgentExecutionSettings {
   mode: 'agent' | 'workflow' | 'hybrid'
   workflow_id?: string | null
+  strategy: 'direct' | 'plan_build'
+  plan_max_steps: number
   max_iterations: number
   timeout_seconds: number
   approval_risk_levels: string[]

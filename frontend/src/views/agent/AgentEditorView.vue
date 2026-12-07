@@ -162,6 +162,8 @@ function emptyConfig(): AgentConfig {
     execution: {
       mode: 'agent',
       workflow_id: null,
+      strategy: 'direct',
+      plan_max_steps: 3,
       max_iterations: 12,
       timeout_seconds: 600,
       approval_risk_levels: ['high', 'critical'],
@@ -827,6 +829,23 @@ onMounted(async () => {
               <el-option label="工作流执行" value="workflow" />
               <el-option label="混合模式" value="hybrid" />
             </el-select>
+          </el-form-item>
+          <el-form-item label="执行策略">
+            <el-select v-model="config.execution.strategy" class="full">
+              <el-option label="直接执行（direct）" value="direct" />
+              <el-option label="先规划再构建（plan_build）" value="plan_build" />
+            </el-select>
+          </el-form-item>
+          <el-form-item
+            v-if="config.execution.strategy === 'plan_build'"
+            label="Plan 阶段最大步数"
+          >
+            <el-input-number
+              v-model="config.execution.plan_max_steps"
+              :min="1"
+              :max="20"
+              class="full"
+            />
           </el-form-item>
           <el-form-item label="最大迭代次数">
             <el-input-number

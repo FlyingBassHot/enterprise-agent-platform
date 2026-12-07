@@ -197,6 +197,10 @@ class AgentSnapshot(BaseModel):
     version: int
     owner_id: str
     mode: str = "agent"
+    # direct preserves the pre-phase loop; plan_build uses a read-only Plan
+    # phase before the normal Build loop and verifier.
+    strategy: str = "direct"
+    plan_max_steps: int = 3
     model: AgentModelSettings = Field(default_factory=AgentModelSettings)
     system_prompt: str = "You are a helpful enterprise assistant."
     task_prompt: str = ""

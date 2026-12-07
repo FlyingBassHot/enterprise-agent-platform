@@ -1615,3 +1615,59 @@ async def test_reasoning_only_length_retries_with_direct_feedback(checkpointer) 
         if item["type"] == "model_output_limit_continuation"
     )
     assert continuation["payload"]["attempt"] == 1
+
+
+async def test_plan_build_phase_blocks_writes_until_handoff(checkpointer) -> None:
+    sink = FakeSink()
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "id": "call-plan-write",
+                        "name": "platform_write_file",
+                        "arguments": {"filename": "blocked.txt", "content": "nope"},
+                    }
+                ]
+            },
+            {"content": "plan complete"},
+            {"content": "built"},
+        ]
+    )
+    tools = FakeTools([make_tool("platform_write_file", risk_level="high")])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-plan-build",
+        snapshot=make_snapshot(
+            strategy="plan_build",
+            plan_max_steps=2,
+            tool_names=["platform_write_file"],
+        ),
+        user=USER,
+        user_text="build a file",
+    )
+
+    assert result.status == "completed", result.error
+    assert result.output_text == "built"
+    assert result.output_payload["strategy"] == "plan_build"
+    assert result.output_payload["phase"] == "build"
+    assert "platform_write_file" not in model.calls[0]["tools"]
+    assert "platform_write_file" in model.calls[2]["tools"]
+    assert tools.invocations == []
+    blocked = [
+        event
+        for event in sink.events
+        if event["type"] == "tool_call_completed"
+        and event["payload"].get("error_code") == "phase_blocked"
+    ]
+    assert len(blocked) == 1
+    handoff = [
+        event for event in sink.events if event["type"] == "execution_phase_changed"
+    ]
+    assert [event["payload"]["to"] for event in handoff] == ["plan", "build"]

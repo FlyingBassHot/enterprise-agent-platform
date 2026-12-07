@@ -65,6 +65,12 @@ from app.modules.runtime.context import (
 from app.modules.runtime.context import (
     compact_messages as trim_messages,
 )
+from app.modules.runtime.execution_phase import (
+    BUILD_PHASE_PROMPT,
+    PHASE_BUILD,
+    PHASE_PLAN,
+    phase_allows_tool,
+)
 from app.modules.runtime.turn_policy import (
     LENGTH_CONTINUATION_PROMPT,
     TurnOutcome,
@@ -451,7 +457,12 @@ def build_agent_graph(
                     }
         else:
             descriptors = [ToolDescriptor.model_validate(item) for item in stored]
-        specs = [descriptor.to_spec() for descriptor in descriptors if descriptor.enabled]
+        phase = str(state.get("phase") or PHASE_BUILD)
+        specs = [
+            descriptor.to_spec()
+            for descriptor in descriptors
+            if descriptor.enabled and phase_allows_tool(phase, descriptor.name)
+        ]
         tool_payloads = (
             [spec.model_dump(exclude_none=True) for spec in specs]
             if supports_tools
@@ -1303,6 +1314,16 @@ def build_agent_graph(
                 continue
             seen_call_ids.add(call_id)
             descriptor = descriptor_map.get(name)
+            if not phase_allows_tool(str(state.get("phase") or PHASE_BUILD), name):
+                decisions[call_index] = {
+                    "approved": False,
+                    "comment": (
+                        f"plan phase is read-only; {name} is not available. "
+                        "Finish the plan and wait for the Build handoff."
+                    ),
+                    "phase_blocked": True,
+                }
+                continue
             # One decision function for availability, binding, access and
             # approval. Agent config may add approvals; it can never weaken
             # the platform floor.
@@ -1407,6 +1428,17 @@ def build_agent_graph(
                     "code": "invalid_call",
                     "error": str(decision.get("comment") or "invalid tool call"),
                     "hint": "同一轮工具调用 id 重复或为空；请重新规划并只提交一次。",
+                }
+                continue
+            if decision.get("phase_blocked"):
+                outcomes_by_index[call_index] = {
+                    "kind": "denied",
+                    "call_id": call_id,
+                    "name": name,
+                    "code": "phase_blocked",
+                    "error": str(decision.get("comment") or "blocked by phase"),
+                    "hint": "Plan 阶段只读；完成计划后平台会进入 Build 阶段再执行写入。",
+                    "content_status": "phase_blocked",
                 }
                 continue
             policy = decision.get("policy")
@@ -1729,6 +1761,29 @@ def build_agent_graph(
             update["stop_reason"] = "no_progress"
         return update
 
+    async def advance_phase_node(state: AgentState) -> dict[str, Any]:
+        """Move from Plan to Build exactly once, preserving transcript state."""
+
+        if str(state.get("phase") or PHASE_BUILD) != PHASE_PLAN:
+            return {}
+        messages = list(state.get("messages", []))
+        messages.append({"role": "system", "content": BUILD_PHASE_PROMPT})
+        step = int(state.get("steps", 0))
+        await sink.emit(
+            "execution_phase_changed",
+            {
+                "from": PHASE_PLAN,
+                "to": PHASE_BUILD,
+                "reason": "plan_complete",
+                "step": step,
+            },
+        )
+        return {
+            "phase": PHASE_BUILD,
+            "phase_start_steps": step,
+            "messages": messages,
+        }
+
     async def verify_node(state: AgentState) -> dict[str, Any]:
         snapshot = AgentSnapshot.model_validate(state["agent_snapshot"])
         execution_id = state.get("execution_id", "")
@@ -1817,6 +1872,8 @@ def build_agent_graph(
             return END
         if state.get("empty_response_retry"):
             return "agent"
+        if str(state.get("phase") or PHASE_BUILD) == PHASE_PLAN:
+            return "advance_phase"
         return "verify"
 
     def route_after_verify(state: AgentState) -> str:
@@ -1831,19 +1888,35 @@ def build_agent_graph(
             return END
         if state.get("stop_reason") == "no_progress":
             return END
+        if str(state.get("phase") or PHASE_BUILD) == PHASE_PLAN:
+            used = int(state.get("steps", 0)) - int(state.get("phase_start_steps", 0))
+            if used >= int(state.get("plan_max_steps") or 3):
+                return "advance_phase"
         return "agent"
 
     graph = StateGraph(AgentState)
     graph.add_node("agent", agent_node)
     graph.add_node("tools", tools_node)
+    graph.add_node("advance_phase", advance_phase_node)
     graph.add_node("verify", verify_node)
     graph.add_edge(START, "agent")
     graph.add_conditional_edges(
         "agent",
         route_after_agent,
-        {"agent": "agent", "tools": "tools", "verify": "verify", END: END},
+        {
+            "agent": "agent",
+            "tools": "tools",
+            "advance_phase": "advance_phase",
+            "verify": "verify",
+            END: END,
+        },
     )
-    graph.add_conditional_edges("tools", route_after_tools, {"agent": "agent", END: END})
+    graph.add_edge("advance_phase", "agent")
+    graph.add_conditional_edges(
+        "tools",
+        route_after_tools,
+        {"agent": "agent", "advance_phase": "advance_phase", END: END},
+    )
     graph.add_conditional_edges(
         "verify", route_after_verify, {"agent": "agent", END: END}
     )

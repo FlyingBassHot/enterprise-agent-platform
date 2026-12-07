@@ -45,6 +45,14 @@ from app.modules.runtime.context import (
     model_profile_from_resolver,
     render_memory_block,
 )
+from app.modules.runtime.execution_phase import (
+    EXECUTION_STRATEGIES,
+    PHASE_BUILD,
+    PHASE_PLAN,
+    PLAN_PHASE_PROMPT,
+    STRATEGY_DIRECT,
+    STRATEGY_PLAN_BUILD,
+)
 from app.modules.runtime.graph import build_agent_graph
 from app.modules.tool.builtin import with_baseline_tools
 
@@ -442,6 +450,25 @@ class RuntimeService:
             knowledge_context_chars=settings.knowledge_context_chars,
             environment=environment,
         )
+        strategy = (
+            snapshot.strategy
+            if snapshot.strategy in EXECUTION_STRATEGIES
+            else STRATEGY_DIRECT
+        )
+        phase = PHASE_PLAN if strategy == STRATEGY_PLAN_BUILD else PHASE_BUILD
+        if phase == PHASE_PLAN:
+            # Keep the phase contract next to the system prompt, but do not
+            # mutate the agent-owned prompt text itself.
+            messages.insert(1, {"role": "system", "content": PLAN_PHASE_PROMPT})
+            await self.sink.emit(
+                "execution_phase_changed",
+                {
+                    "from": "start",
+                    "to": PHASE_PLAN,
+                    "reason": "strategy",
+                    "step": 0,
+                },
+            )
         await self.sink.emit(
             "context_budget_report",
             {
@@ -471,6 +498,10 @@ class RuntimeService:
             "max_iterations": int(
                 snapshot.max_iterations or settings.execution_max_iterations
             ),
+            "strategy": strategy,
+            "phase": phase,
+            "phase_start_steps": 0,
+            "plan_max_steps": int(snapshot.plan_max_steps or 3),
             "plan": plan,
             "stop_reason": None,
             "verification_status": None,
@@ -712,6 +743,8 @@ class RuntimeService:
             "knowledge_citations": state.get("knowledge_citations") or [],
             "web_citations": state.get("web_citations") or [],
             "plan": state.get("plan") or [],
+            "strategy": state.get("strategy") or "direct",
+            "phase": state.get("phase") or "build",
             "verification": {
                 "status": verification_status or "skipped",
                 "attempts": state.get("verification_attempts", 0),

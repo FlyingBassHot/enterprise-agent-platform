@@ -149,6 +149,8 @@ class AgentService:
             version=version_number,
             owner_id=agent.owner_id,
             mode=config.execution.mode,
+            strategy=config.execution.strategy,
+            plan_max_steps=config.execution.plan_max_steps,
             model={
                 "config_id": config.model.config_id,
                 "temperature": config.model.temperature,

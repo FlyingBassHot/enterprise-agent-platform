@@ -84,6 +84,11 @@ class AgentState(TypedDict, total=False):
     max_iterations: int
     # Last-resort token cap for this execution; resume may raise it.
     token_budget: int | None
+    # Execution strategy and durable phase (plan -> build -> verify).
+    strategy: str
+    phase: Annotated[str, _last_update]
+    phase_start_steps: Annotated[int, _last_update]
+    plan_max_steps: int
     # Model-maintained plan, re-injected on every model call.
     plan: list[dict[str, str]]
     # Why the loop stopped early; "max_iterations" / "verification_failed"

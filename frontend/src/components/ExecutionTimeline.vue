@@ -27,6 +27,7 @@ const container = ref<HTMLElement | null>(null)
 
 const BADGES: Record<string, { label: string; type: TagType; mark?: string }> = {
   execution_started: { label: '开始', type: 'primary' },
+  execution_phase_changed: { label: '阶段切换', type: 'info' },
   message_delta: { label: '文本增量', type: 'info' },
   message_completed: { label: '消息完成', type: 'success' },
   tool_call_started: { label: '工具开始', type: 'warning' },
