@@ -67,6 +67,61 @@ def _split_think_tags(text: str) -> tuple[str, str]:
     return "".join(visible).strip(), "\n".join(item for item in reasoning if item)
 
 
+
+
+class _ThinkTagStream:
+    """Incremental splitter for inline think tags across stream chunks."""
+
+    _OPEN_TAGS = ("<think>", "<thinking>")
+    _CLOSE_TAGS = ("</think>", "</thinking>")
+
+    def __init__(self) -> None:
+        self.buffer = ""
+        self.in_think = False
+
+    @staticmethod
+    def _suffix_len(text: str, tags: tuple[str, ...]) -> int:
+        keep = 0
+        for tag in tags:
+            for size in range(1, len(tag)):
+                if text.endswith(tag[:size]):
+                    keep = max(keep, size)
+        return keep
+
+    def feed(self, text: str) -> list[tuple[str, str]]:
+        self.buffer += text
+        events: list[tuple[str, str]] = []
+        while self.buffer:
+            tags = self._CLOSE_TAGS if self.in_think else self._OPEN_TAGS
+            positions = [
+                (self.buffer.find(tag), tag)
+                for tag in tags
+                if self.buffer.find(tag) >= 0
+            ]
+            if positions:
+                index, tag = min(positions, key=lambda item: item[0])
+                before = self.buffer[:index]
+                if before:
+                    events.append(("thinking" if self.in_think else "delta", before))
+                self.buffer = self.buffer[index + len(tag) :]
+                self.in_think = not self.in_think
+                continue
+            keep = self._suffix_len(self.buffer, tags)
+            emit = self.buffer[:-keep] if keep else self.buffer
+            if emit:
+                events.append(("thinking" if self.in_think else "delta", emit))
+                self.buffer = self.buffer[-keep:] if keep else ""
+            break
+        return events
+
+    def flush(self) -> list[tuple[str, str]]:
+        if not self.buffer:
+            return []
+        event = ("thinking" if self.in_think else "delta", self.buffer)
+        self.buffer = ""
+        return [event]
+
+
 class OpenAICompatibleProvider(BaseModelProvider):
     """vLLM / LiteLLM / OpenAI-compatible `/chat/completions` client."""
 
@@ -208,8 +263,11 @@ class OpenAICompatibleProvider(BaseModelProvider):
             thinking_budget_tokens=thinking_budget_tokens,
         )
         tool_calls: dict[int, dict[str, str]] = {}
-        buffered_content = ""
-        think_tags = self.resolved.thinking_format == "think_tags"
+        think_parser = (
+            _ThinkTagStream()
+            if self.resolved.thinking_format == "think_tags"
+            else None
+        )
         usage = Usage()
         estimated_prompt = count_messages_tokens(
             [message.model_dump(exclude_none=True) for message in messages]
@@ -278,8 +336,9 @@ class OpenAICompatibleProvider(BaseModelProvider):
                             yield ModelStreamEvent(kind="thinking", content=str(reasoning))
                         content = delta.get("content")
                         if content:
-                            if think_tags:
-                                buffered_content += str(content)
+                            if think_parser is not None:
+                                for kind, chunk in think_parser.feed(str(content)):
+                                    yield ModelStreamEvent(kind=kind, content=chunk)
                             else:
                                 yield ModelStreamEvent(kind="delta", content=str(content))
                             usage.completion_tokens += max(1, len(content) // 4)
@@ -304,12 +363,9 @@ class OpenAICompatibleProvider(BaseModelProvider):
         if not saw_choice:
             raise ModelError("Model provider stream contained no completion choices")
 
-        if think_tags and buffered_content:
-            visible, reasoning = _split_think_tags(buffered_content)
-            if reasoning:
-                yield ModelStreamEvent(kind="thinking", content=reasoning)
-            if visible:
-                yield ModelStreamEvent(kind="delta", content=visible)
+        if think_parser is not None:
+            for kind, chunk in think_parser.flush():
+                yield ModelStreamEvent(kind=kind, content=chunk)
 
         for index in sorted(tool_calls):
             slot = tool_calls[index]
