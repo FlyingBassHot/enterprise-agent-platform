@@ -485,6 +485,7 @@ class RuntimeService:
             "reasoning_effort_retry": False,
             "model_retry_attempts": 0,
             "context_compact_retry": False,
+            "length_continuations": 0,
             "token_budget": snapshot.token_budget,
             "usage": {},
             "knowledge_citations": [
@@ -561,6 +562,7 @@ class RuntimeService:
             "reasoning_effort_retry": False,
             "model_retry_attempts": 0,
             "context_compact_retry": False,
+            "length_continuations": 0,
             "stop_reason": None,
         }
         if (extra_iterations or extra_tokens) and decision is None and interrupt_id is None:
@@ -725,6 +727,7 @@ class RuntimeService:
                 "token_budget",
                 "output_truncated",
                 "length",
+                "output_limit",
                 "reasoning_exhausted",
             }
         if state.get("token_budget"):
@@ -807,6 +810,17 @@ class RuntimeService:
                 error=(
                     "工具参数被 max_tokens 截断，平台未执行该调用；"
                     "请重试或改用分块写入工作区后生成文件。"
+                ),
+            )
+        if stop_reason == "output_limit":
+            return RuntimeResult(
+                status="incomplete",
+                output_text=str(final_output) if final_output else None,
+                output_payload=output_payload,
+                usage=usage,
+                error=(
+                    "模型连续达到输出上限，已用完两次续接；"
+                    "请拆分任务或降低 reasoning effort 后重试。"
                 ),
             )
         if stop_reason == "reasoning_exhausted":

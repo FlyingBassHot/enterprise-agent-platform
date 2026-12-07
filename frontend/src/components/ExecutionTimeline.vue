@@ -46,6 +46,8 @@ const BADGES: Record<string, { label: string; type: TagType; mark?: string }> = 
   context_compacted: { label: '上下文压缩', type: 'info' },
   context_compaction_degraded: { label: '上下文压缩降级', type: 'warning' },
   model_output_truncated: { label: '输出截断', type: 'warning' },
+  model_output_limit_continuation: { label: '输出续接', type: 'warning' },
+  model_output_limit_exhausted: { label: '续接耗尽', type: 'danger' },
   model_empty_response: { label: '空回答', type: 'warning' },
   model_call_failed: { label: '模型调用失败', type: 'danger' },
   model_retry: { label: '模型重试', type: 'warning' },

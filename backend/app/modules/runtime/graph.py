@@ -65,6 +65,11 @@ from app.modules.runtime.context import (
 from app.modules.runtime.context import (
     compact_messages as trim_messages,
 )
+from app.modules.runtime.turn_policy import (
+    LENGTH_CONTINUATION_PROMPT,
+    TurnOutcome,
+    bounded_length_outcome,
+)
 from app.modules.tool.builtin import BASELINE_TOOL_NAMES, SEARCH_TOOL_NAME
 
 if TYPE_CHECKING:
@@ -1000,22 +1005,59 @@ def build_agent_graph(
                 "usage": usage,
                 "empty_response_retry": False,
             }
-        length_stop = (
-            finish_reason in {"length", "max_tokens"}
-            and bool(text or tool_calls)
-        )
-        if length_stop:
-            # A length stop is never a successful completion. Preserve the
-            # partial text for resumability, but do not execute tool calls
-            # whose semantics may have been cut even if their JSON parsed.
-            messages.append({"role": "assistant", "content": text})
+        if finish_reason in {"length", "max_tokens"}:
+            # OpenCode-style output-limit continuation: the attempt is
+            # preserved, but no possibly-cut tool call is executed. The next
+            # turn gets a synthetic instruction to break work into pieces.
+            continuations = int(state.get("length_continuations", 0) or 0)
+            decision = bounded_length_outcome(continuations)
+            if text:
+                messages.append({"role": "assistant", "content": text})
+            if decision is TurnOutcome.LENGTH_CONTINUATION and steps + 1 < max_iterations:
+                messages.append(
+                    {"role": "user", "content": LENGTH_CONTINUATION_PROMPT}
+                )
+                await sink.emit(
+                    "model_output_limit_continuation",
+                    {
+                        "step": steps,
+                        "attempt": continuations + 1,
+                        "max_attempts": 2,
+                        "partial_chars": len(text),
+                        "tool_calls_dropped": len(tool_calls),
+                    },
+                )
+                return {
+                    "messages": messages,
+                    "steps": steps + 1,
+                    "error": None,
+                    "pending_tool_calls": [],
+                    "final_output": None,
+                    "stop_reason": None,
+                    "usage": usage,
+                    "empty_response_retry": True,
+                    "length_continuations": continuations + 1,
+                    "reasoning_effort_retry": bool(
+                        state.get("reasoning_effort_retry")
+                    )
+                    or base_reasoning_effort in {"high", "medium"},
+                }
+            await sink.emit(
+                "model_output_limit_exhausted",
+                {
+                    "step": steps,
+                    "continuations": continuations,
+                    "partial_chars": len(text),
+                    "tool_calls_dropped": len(tool_calls),
+                },
+            )
             return {
                 "messages": messages,
                 "steps": steps + 1,
                 "error": None,
                 "pending_tool_calls": [],
                 "final_output": text or None,
-                "stop_reason": "length",
+                "stop_reason": "output_limit",
                 "usage": usage,
                 "empty_response_retry": False,
             }
@@ -1768,6 +1810,7 @@ def build_agent_graph(
             "reasoning_exhausted",
             "output_truncated",
             "length",
+            "output_limit",
         }:
             # A truncated/empty answer is not a completion claim: keep the
             # reason and do not spend a verification retry on it.

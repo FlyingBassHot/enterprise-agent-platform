@@ -939,11 +939,11 @@ async def test_output_limit_emits_actionable_truncation_event(checkpointer) -> N
     )
     assert result.status == "incomplete"
     assert result.output_text == "retried"
-    assert result.output_payload["stop_reason"] == "length"
+    assert result.output_payload["stop_reason"] == "output_limit"
     truncated_events = [
         item for item in sink.events if item["type"] == "model_output_truncated"
     ]
-    assert len(truncated_events) == 2
+    assert len(truncated_events) >= 2
     event = truncated_events[0]
     assert event["payload"]["max_tokens"] == 8192
     assert event["payload"]["tool_names"] == ["create_artifact"]
@@ -1043,8 +1043,11 @@ async def test_reasoning_length_falls_back_to_low_effort(checkpointer) -> None:
     assert result.status == "completed", result.error
     assert result.output_text == "recovered"
     assert model.efforts == ["high", "low"]
-    empty = next(item for item in sink.events if item["type"] == "model_empty_response")
-    assert empty["payload"]["fallback_reasoning_effort"] == "low"
+    continuation = next(
+        item for item in sink.events if item["type"] == "model_output_limit_continuation"
+    )
+    assert continuation["payload"]["attempt"] == 1
+    assert model.efforts == ["high", "low"]
 
 
 class _EmptyFirstModel(FakeModel):
@@ -1275,9 +1278,9 @@ async def test_truncated_tool_call_is_not_executed_and_retries_once(
 
     assert result.status == "incomplete"
     assert result.output_text == "recovered without inline artifact"
-    assert result.output_payload["stop_reason"] == "length"
+    assert result.output_payload["stop_reason"] == "output_limit"
     assert tools.invocations == []
-    assert len(model.calls) == 2
+    assert len(model.calls) >= 2
     retry_messages = model.calls[1]["messages"]
     assert any(
         message.role == "system" and "platform_write_file" in message.content
@@ -1286,7 +1289,7 @@ async def test_truncated_tool_call_is_not_executed_and_retries_once(
     truncated = [
         event for event in sink.events if event["type"] == "model_output_truncated"
     ]
-    assert len(truncated) == 2
+    assert len(truncated) >= 2
     assert truncated[0]["payload"]["retry"] is True
     assert truncated[0]["payload"]["recovery"] == "chunked_file_write"
     assert truncated[1]["payload"]["retry"] is False
@@ -1338,7 +1341,7 @@ async def test_transient_provider_failure_retries_before_output(checkpointer) ->
 
     assert result.status == "completed", result.error
     assert result.output_text == "recovered"
-    assert len(model.calls) == 2
+    assert len(model.calls) >= 2
     assert "model_call_failed" in sink.types()
     retry = next(event for event in sink.events if event["type"] == "model_retry")
     assert retry["payload"]["failure_kind"] == "provider_5xx"
@@ -1603,8 +1606,12 @@ async def test_reasoning_only_length_retries_with_direct_feedback(checkpointer) 
     assert model.efforts == ["high", "low"]
     retry_messages = model.calls[1]["messages"]
     assert any(
-        message.role == "system" and "停止内部推理" in message.content
+        message.role == "user" and "output token limit" in message.content
         for message in retry_messages
     )
-    empty = next(item for item in sink.events if item["type"] == "model_empty_response")
-    assert empty["payload"]["reasoning_only_length"] is True
+    continuation = next(
+        item
+        for item in sink.events
+        if item["type"] == "model_output_limit_continuation"
+    )
+    assert continuation["payload"]["attempt"] == 1

@@ -1220,6 +1220,10 @@ function handleStreamEvent(event: ExecutionEventDto) {
         chatError.value =
           '模型把输出预算用于内部推理，没有产生正文或工具调用；请降低 reasoning effort 或换用非推理模型。'
       }
+      if (stopReason === 'output_limit' && !chatError.value) {
+        chatError.value =
+          '模型连续达到输出上限，已用完两次续接；请拆分任务或降低 reasoning effort 后重试。'
+      }
       if (execution.value) {
         execution.value = {
           ...execution.value,

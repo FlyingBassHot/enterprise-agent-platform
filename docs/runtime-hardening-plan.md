@@ -267,7 +267,7 @@ input_budget = context_window
 
 **已实现：**
 
-- `finish_reason=length` 返回 `stop_reason=length` + incomplete，不再执行可能被截断的工具调用
+- `finish_reason=length` 不执行可能被截断的工具调用；按 OpenCode 语义续接 2 次（`model_output_limit_continuation`），第三次才返回 `output_limit` + incomplete
 - 截断的工具参数不会进入 tool 执行；一次恢复提示要求分块写入 + `source_path`
 - 输入预算计入 tool schema 与 transient platform context；`hard<=0` / mandatory 超限在调用前 fail clear
 - 无输出前的 provider 5xx/429/timeout 最多退避重试 2 次，发 `model_call_failed` / `model_retry`
@@ -275,7 +275,7 @@ input_budget = context_window
 - usage 分离为单次调用与累计；流式无 usage 时按内容估算 prompt/completion
 - `reserve=0` 字面生效；profile 为输入保留最低 headroom；创建/更新校验 `max_tokens + reserve < context_window`
 - compaction 摘要改为带标记的 user message，不再获得 system 权限
-- **仍待补：** LLM-summary overflow retry（当前为确定性裁剪）、provider failover、`thinking_format=think_tags` 方言
+- **仍待补：** LLM-summary overflow retry（当前为确定性裁剪）、provider failover、`thinking_format=think_tags` 方言、thinking token budget 字段
 
 **验收：**
 

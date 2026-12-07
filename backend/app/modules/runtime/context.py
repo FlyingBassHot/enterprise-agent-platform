@@ -103,6 +103,8 @@ class AgentState(TypedDict, total=False):
     model_retry_attempts: Annotated[int, _last_update]
     # One deterministic compact-and-retry after a provider context overflow.
     context_compact_retry: Annotated[bool, _last_update]
+    # Number of bounded continuations after finish_reason=length.
+    length_continuations: Annotated[int, _last_update]
 
 
 @dataclass(slots=True)
