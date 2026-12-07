@@ -407,3 +407,59 @@ async def test_stream_extracts_anthropic_thinking_delta(
 
     assert "".join(event.content for event in events if event.kind == "thinking") == "plan"
     assert "".join(event.content for event in events if event.kind == "delta") == "hello"
+
+
+async def test_chat_extracts_anthropic_tool_use_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _provider(
+        monkeypatch,
+        FakeResponse(
+            payload={
+                "choices": [
+                    {
+                        "message": {
+                            "content": [
+                                {"type": "text", "text": "checking"},
+                                {
+                                    "type": "tool_use",
+                                    "id": "toolu_1",
+                                    "name": "platform_read_file",
+                                    "input": {"path": "notes.txt"},
+                                },
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
+        ),
+    )
+    provider.resolved.thinking_format = "anthropic_thinking"
+
+    result = await provider.chat(MESSAGES)
+
+    assert result.message.content == "checking"
+    assert result.message.tool_calls[0].id == "toolu_1"
+    assert result.message.tool_calls[0].name == "platform_read_file"
+    assert result.message.tool_calls[0].arguments == {"path": "notes.txt"}
+
+
+def test_payload_merges_safe_local_request_body() -> None:
+    provider = OpenAICompatibleProvider(
+        ModelConfigResolver(
+            model="qwen3-local",
+            base_url="http://llm.test/v1",
+            extra={
+                "request_body": {
+                    "chat_template_kwargs": {"enable_thinking": True},
+                    "max_tokens": 1,
+                }
+            },
+        )
+    )
+    payload = provider._payload(MESSAGES, (), None, 2048, stream=False)
+
+    assert payload["chat_template_kwargs"] == {"enable_thinking": True}
+    assert payload["max_tokens"] == 2048

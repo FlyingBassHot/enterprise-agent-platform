@@ -255,6 +255,45 @@ function openConfigDialog(config?: ModelConfig) {
   configVisible.value = true
 }
 
+function applyModelPreset(kind: 'deepseek' | 'qwen' | 'qwen_vl') {
+  configForm.value.supports_tools = true
+  configForm.value.supports_streaming = true
+  configForm.value.supports_json = true
+  configForm.value.supports_reasoning = true
+  configForm.value.reasoning_field = 'reasoning_content'
+  configForm.value.thinking_format = 'reasoning_content'
+  configForm.value.reasoning_efforts = ['low', 'medium', 'high']
+  if (kind === 'qwen_vl') {
+    configForm.value.supports_vision = true
+    configForm.value.vision_formats = ['png', 'jpeg', 'webp', 'gif']
+  }
+  const extra = parseExtra(configForm.value.extraText)
+  if (!extra) return
+  if (kind === 'qwen' || kind === 'qwen_vl') {
+    const body = (
+      typeof extra.request_body === 'object' && extra.request_body !== null
+        ? { ...(extra.request_body as Record<string, unknown>) }
+        : {}
+    )
+    const template = (
+      typeof body.chat_template_kwargs === 'object' &&
+      body.chat_template_kwargs !== null
+        ? { ...(body.chat_template_kwargs as Record<string, unknown>) }
+        : {}
+    )
+    body.chat_template_kwargs = { ...template, enable_thinking: true }
+    extra.request_body = body
+  }
+  configForm.value.extraText = JSON.stringify(extra, null, 2)
+  ElMessage.success(
+    kind === 'deepseek'
+      ? '已应用 DeepSeek 本地预设'
+      : kind === 'qwen_vl'
+        ? '已应用 Qwen-VL 本地预设'
+        : '已应用 Qwen3 本地预设',
+  )
+}
+
 function parseExtra(text: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(text || '{}')
@@ -627,6 +666,14 @@ onMounted(load)
             <el-input v-model="configForm.display_name" placeholder="用于界面展示" />
           </el-form-item>
         </div>
+        <el-form-item label="本地模型预设">
+          <el-button size="small" @click="applyModelPreset('deepseek')">DeepSeek 本地</el-button>
+          <el-button size="small" @click="applyModelPreset('qwen')">Qwen3 本地</el-button>
+          <el-button size="small" @click="applyModelPreset('qwen_vl')">Qwen-VL 本地</el-button>
+          <div class="inline-hint muted">
+            只填充能力与请求参数；Base URL、模型名、上下文窗口仍需按本地部署填写。
+          </div>
+        </el-form-item>
         <div class="grid-2">
           <el-form-item label="供应商" required>
             <el-select v-model="configForm.provider_id" class="full" placeholder="选择供应商">

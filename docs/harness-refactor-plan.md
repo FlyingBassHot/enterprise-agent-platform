@@ -347,7 +347,20 @@ Phase E  Provider 方言矩阵
 
 ---
 
-## 9. OpenCode Review 修复记录
+## 9. Qwen / DeepSeek 本地模型适配
+
+后期部署以本地开源模型为主，优先适配 Qwen 与 DeepSeek：
+
+- 模型管理增加 `DeepSeek 本地`、`Qwen3 本地`、`Qwen-VL 本地` 预设
+- 预设填充 reasoning field / thinking format / reasoning efforts / vision formats
+- Qwen3 预设写入 `request_body.chat_template_kwargs.enable_thinking=true`
+- OpenAI 兼容 adapter 支持 `request_body` 合并，但拒绝覆盖 `model/messages/tools/max_tokens` 等协议字段
+- Anthropic content block 的 `tool_use` 已兼容解析，作为非主路径保留
+- 后续 provider 验收优先使用 vLLM + Qwen/DeepSeek 的 OpenAI 兼容端点
+
+---
+
+## 10. OpenCode Review 修复记录
 
 2026-12-07 使用现有 OpenCode 会话审查后修复：
 
@@ -364,7 +377,7 @@ Phase E  Provider 方言矩阵
 
 ---
 
-## 10. 回滚策略
+## 11. 回滚策略
 
 - `strategy` 默认 `direct`，旧 Agent 不变。
 - 新事件仅新增，不修改已有事件 schema。

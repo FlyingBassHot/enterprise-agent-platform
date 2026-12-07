@@ -53,6 +53,34 @@ def _anthropic_parts(raw_message: dict[str, Any], reasoning_field: str) -> tuple
     return "".join(visible), "\n".join(item for item in thinking if item)
 
 
+def _anthropic_tool_calls(raw_message: dict[str, Any]) -> list[ToolCall]:
+    """Extract tool_use blocks from an Anthropic-style content array."""
+
+    content = raw_message.get("content")
+    if not isinstance(content, list):
+        return []
+    calls: list[ToolCall] = []
+    for index, block in enumerate(content):
+        if not isinstance(block, dict) or block.get("type") != "tool_use":
+            continue
+        name = str(block.get("name") or "").strip()
+        if not name:
+            continue
+        arguments = block.get("input")
+        if isinstance(arguments, str):
+            arguments = _parse_arguments(arguments)
+        if not isinstance(arguments, dict):
+            arguments = {}
+        calls.append(
+            ToolCall(
+                id=str(block.get("id") or f"toolu_{index}"),
+                name=name,
+                arguments=arguments,
+            )
+        )
+    return calls
+
+
 def _split_think_tags(text: str) -> tuple[str, str]:
     """Return (visible content, reasoning) for inline think-tag dialects.
 
@@ -172,6 +200,25 @@ class OpenAICompatibleProvider(BaseModelProvider):
         if tools:
             payload["tools"] = [tool.to_provider() for tool in tools]
             payload["tool_choice"] = "auto"
+        # Local vLLM/Qwen deployments often need provider-specific request
+        # fields (for example chat_template_kwargs). Model admins can supply a
+        # bounded request_body object, but it can never replace protocol fields.
+        request_body = self.resolved.extra.get("request_body")
+        if isinstance(request_body, dict):
+            forbidden = {
+                "model",
+                "messages",
+                "temperature",
+                "max_tokens",
+                "top_p",
+                "stream",
+                "stream_options",
+                "tools",
+                "tool_choice",
+            }
+            for key, value in request_body.items():
+                if isinstance(key, str) and key not in forbidden:
+                    payload[key] = value
         return payload
 
     async def chat(
@@ -234,6 +281,13 @@ class OpenAICompatibleProvider(BaseModelProvider):
             raw_message.get("content"), list
         ):
             raw_content, reasoning = _anthropic_parts(raw_message, reasoning_field)
+        if isinstance(raw_message.get("content"), list):
+            known_ids = {call.id for call in tool_calls}
+            tool_calls.extend(
+                call
+                for call in _anthropic_tool_calls(raw_message)
+                if call.id not in known_ids
+            )
         message = ChatMessage(
             role="assistant",
             content=raw_content,
