@@ -287,3 +287,47 @@ def test_payload_sends_thinking_budget_only_for_configured_field() -> None:
         MESSAGES, (), None, None, stream=False, thinking_budget_tokens=2048
     )
     assert "thinking_budget" not in other
+
+
+async def test_chat_extracts_think_tags_from_content(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _provider(
+        monkeypatch,
+        FakeResponse(
+            payload={
+                "choices": [
+                    {
+                        "message": {"content": "\x3cthink\x3e先想一下\x3c/think\x3e答案"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
+        ),
+    )
+    provider.resolved.thinking_format = "think_tags"
+
+    result = await provider.chat(MESSAGES)
+
+    assert result.message.content == "答案"
+    assert result.reasoning == "先想一下"
+
+
+async def test_stream_extracts_split_think_tags(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _provider(
+        monkeypatch,
+        FakeResponse(
+            content_type="text/event-stream",
+            lines=(
+                'data: {\"choices\": [{\"delta\": {\"content\": \"\u003cthi\"}}]}',
+                'data: {\"choices\": [{\"delta\": {\"content\": \"nk\u003eplan\u003c/think\u003ehello\"}}]}',
+                'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}',
+                "data: [DONE]",
+            ),
+        ),
+    )
+    provider.resolved.thinking_format = "think_tags"
+
+    events = [event async for event in provider.stream_chat(MESSAGES)]
+
+    assert "".join(event.content for event in events if event.kind == "thinking") == "plan"
+    assert "".join(event.content for event in events if event.kind == "delta") == "hello"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
@@ -18,6 +19,21 @@ from app.core.contracts import (
 )
 from app.core.exceptions import ModelError
 from app.infrastructure.model_gateway.base import BaseModelProvider
+
+_THINK_TAG_RE = re.compile(r"\s*<(?:think|thinking)>(.*?)</(?:think|thinking)>\s*", re.S)
+
+
+def _split_think_tags(text: str) -> tuple[str, str]:
+    """Return (visible content, reasoning) for inline think-tag dialects."""
+
+    reasoning: list[str] = []
+
+    def _take(match: re.Match[str]) -> str:
+        reasoning.append(match.group(1).strip())
+        return ""
+
+    visible = _THINK_TAG_RE.sub(_take, text).strip()
+    return visible, "\n".join(item for item in reasoning if item)
 
 
 class OpenAICompatibleProvider(BaseModelProvider):
@@ -118,16 +134,23 @@ class OpenAICompatibleProvider(BaseModelProvider):
                     arguments=_parse_arguments(function.get("arguments")),
                 )
             )
+        raw_content = str(raw_message.get("content") or "")
+        tag_reasoning = ""
+        if self.resolved.thinking_format == "think_tags":
+            raw_content, tag_reasoning = _split_think_tags(raw_content)
         message = ChatMessage(
             role="assistant",
-            content=raw_message.get("content") or "",
+            content=raw_content,
             tool_calls=[call for call in tool_calls if call.name],
         )
         usage = data.get("usage") or {}
+        reasoning = str(raw_message.get(reasoning_field) or "")
+        if tag_reasoning:
+            reasoning = "\n".join(item for item in (reasoning, tag_reasoning) if item)
         return ChatResult(
             message=message,
             finish_reason=choice.get("finish_reason") or "stop",
-            reasoning=str(raw_message.get(reasoning_field) or ""),
+            reasoning=reasoning,
             usage=Usage(
                 prompt_tokens=int(usage.get("prompt_tokens") or 0),
                 completion_tokens=int(usage.get("completion_tokens") or 0),
@@ -151,6 +174,8 @@ class OpenAICompatibleProvider(BaseModelProvider):
             thinking_budget_tokens=thinking_budget_tokens,
         )
         tool_calls: dict[int, dict[str, str]] = {}
+        buffered_content = ""
+        think_tags = self.resolved.thinking_format == "think_tags"
         usage = Usage()
         estimated_prompt = count_messages_tokens(
             [message.model_dump(exclude_none=True) for message in messages]
@@ -216,7 +241,10 @@ class OpenAICompatibleProvider(BaseModelProvider):
                             yield ModelStreamEvent(kind="thinking", content=str(reasoning))
                         content = delta.get("content")
                         if content:
-                            yield ModelStreamEvent(kind="delta", content=content)
+                            if think_tags:
+                                buffered_content += str(content)
+                            else:
+                                yield ModelStreamEvent(kind="delta", content=str(content))
                             usage.completion_tokens += max(1, len(content) // 4)
                         for raw_call in delta.get("tool_calls") or []:
                             index = int(raw_call.get("index", 0))
@@ -238,6 +266,13 @@ class OpenAICompatibleProvider(BaseModelProvider):
             raise ModelError("Model provider returned an empty stream (no data events)")
         if not saw_choice:
             raise ModelError("Model provider stream contained no completion choices")
+
+        if think_tags and buffered_content:
+            visible, reasoning = _split_think_tags(buffered_content)
+            if reasoning:
+                yield ModelStreamEvent(kind="thinking", content=reasoning)
+            if visible:
+                yield ModelStreamEvent(kind="delta", content=visible)
 
         for index in sorted(tool_calls):
             slot = tool_calls[index]

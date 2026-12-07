@@ -236,6 +236,15 @@ flowchart TD
 - 未知字段降级为纯文本，不把 reasoning 混入正文。
 - 每个 adapter 增加协议级 fixture 测试。
 
+**已实现（Phase E 第一批）：**
+
+- `thinking_format=think_tags` 支持非流式与流式解析，split tag 也能识别
+- think 内容进入 reasoning，不污染最终回答
+- `reasoning_field` 继续由模型能力驱动
+- `thinking_budget_field` 只在配置时发送
+
+**仍待补：** Anthropic 原生 thinking block、更多方言 fixture。
+
 **验收：**
 
 - 同一 runtime 可接 OpenAI 兼容、Anthropic 风格、think-tag 风格。
