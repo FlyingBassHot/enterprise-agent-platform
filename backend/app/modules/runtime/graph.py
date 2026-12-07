@@ -134,6 +134,12 @@ _EMPTY_RESPONSE_FEEDBACK = (
     "请直接给出最终答案，不要输出推理过程；"
     "如果信息不足，请明确说明缺少什么，而不是返回空内容。"
 )
+_REASONING_LENGTH_FEEDBACK = (
+    "上一次调用把全部输出预算用于内部推理，没有产生正文或工具调用。"
+    "下一次调用必须停止内部推理，直接执行下一步：优先调用 platform_write_file "
+    "分块写入工作区（append=true），不要先在 reasoning 中写完整文件。"
+    "只输出一个必要的工具调用或简短最终答案。"
+)
 _TRUNCATED_TOOL_FEEDBACK = (
     "上一次工具调用参数在生成过程中被截断，平台没有执行该调用。"
     "不要再次一次性输出大段文件内容。需要生成大文件时，先用 "
@@ -705,6 +711,7 @@ def build_agent_graph(
         error: str | None = None
         reasoning_started: float | None = None
         reasoning_chars = 0
+        reasoning_total_chars = 0
 
         async def close_reasoning() -> None:
             """Close the current reasoning segment with timing for the UI."""
@@ -742,6 +749,7 @@ def build_agent_graph(
                         if reasoning_started is None:
                             reasoning_started = time.perf_counter()
                         reasoning_chars += len(event.content)
+                        reasoning_total_chars += len(event.content)
                         for chunk in _thinking_chunks(str(event.content)):
                             await sink.emit(
                                 "model_thinking_delta",
@@ -809,6 +817,7 @@ def build_agent_graph(
                 "status": "failed" if error else "success",
                 "error": error,
                 "failure_kind": failure_kind,
+                "reasoning_chars": reasoning_total_chars,
             },
         )
         if error and failure_kind:
@@ -1043,6 +1052,11 @@ def build_agent_graph(
 
         next_steps = steps + 1
         empty_response = not text.strip() and not tool_calls and not error
+        reasoning_only_length = (
+            empty_response
+            and finish_reason in {"length", "max_tokens"}
+            and reasoning_total_chars > 0
+        )
         if empty_response and not (
             token_budget and int(usage.get("total_tokens", 0)) >= int(token_budget)
         ):
@@ -1066,21 +1080,32 @@ def build_agent_graph(
                     "prompt_tokens": usage.get("prompt_tokens", 0),
                     "completion_tokens": usage.get("completion_tokens", 0),
                     "total_tokens": usage.get("total_tokens", 0),
+                    "reasoning_chars": reasoning_total_chars,
+                    "reasoning_only_length": reasoning_only_length,
                     "message": (
-                        "模型未返回有效回答，正在以 low reasoning effort 重试一次。"
+                        "模型把输出预算用于推理，正在以 low reasoning effort 重试一次。"
                         if fallback_to_low
                         else (
                             "模型未返回有效回答，正在以简短提示重试一次。"
                             if retry
-                            else "模型未返回有效回答；本轮标记为未完成，可继续发送下一条消息。"
+                            else (
+                                "模型把输出预算用于推理且没有正文；本轮标记为未完成。"
+                                if reasoning_only_length
+                                else "模型未返回有效回答；本轮标记为未完成，可继续发送下一条消息。"
+                            )
                         )
                     ),
                 },
             )
             if retry:
+                feedback = (
+                    _REASONING_LENGTH_FEEDBACK
+                    if reasoning_only_length
+                    else _EMPTY_RESPONSE_FEEDBACK
+                )
                 return {
                     "messages": messages
-                    + [{"role": "system", "content": _EMPTY_RESPONSE_FEEDBACK}],
+                    + [{"role": "system", "content": feedback}],
                     "steps": next_steps,
                     "error": None,
                     "pending_tool_calls": [],
@@ -1099,7 +1124,7 @@ def build_agent_graph(
                 "error": None,
                 "pending_tool_calls": [],
                 "final_output": None,
-                "stop_reason": "empty_response",
+                "stop_reason": "reasoning_exhausted" if reasoning_only_length else "empty_response",
                 "usage": usage,
                 "empty_response_attempts": attempt + 1,
                 "empty_response_retry": False,
@@ -1740,6 +1765,7 @@ def build_agent_graph(
             "max_iterations",
             "token_budget",
             "empty_response",
+            "reasoning_exhausted",
             "output_truncated",
             "length",
         }:

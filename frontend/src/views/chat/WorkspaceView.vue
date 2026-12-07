@@ -1216,6 +1216,10 @@ function handleStreamEvent(event: ExecutionEventDto) {
       if (stopReason === 'empty_response' && !chatError.value) {
         chatError.value = '模型未返回有效回答；本轮未完成，可直接发送下一条消息继续。'
       }
+      if (stopReason === 'reasoning_exhausted' && !chatError.value) {
+        chatError.value =
+          '模型把输出预算用于内部推理，没有产生正文或工具调用；请降低 reasoning effort 或换用非推理模型。'
+      }
       if (execution.value) {
         execution.value = {
           ...execution.value,

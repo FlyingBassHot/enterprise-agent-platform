@@ -725,6 +725,7 @@ class RuntimeService:
                 "token_budget",
                 "output_truncated",
                 "length",
+                "reasoning_exhausted",
             }
         if state.get("token_budget"):
             output_payload["token_budget"] = int(state["token_budget"])
@@ -806,6 +807,17 @@ class RuntimeService:
                 error=(
                     "工具参数被 max_tokens 截断，平台未执行该调用；"
                     "请重试或改用分块写入工作区后生成文件。"
+                ),
+            )
+        if stop_reason == "reasoning_exhausted":
+            return RuntimeResult(
+                status="incomplete",
+                output_text=str(final_output) if final_output else None,
+                output_payload=output_payload,
+                usage=usage,
+                error=(
+                    "模型把全部输出预算用于内部推理，没有产生正文或工具调用；"
+                    "请降低 reasoning effort、换用非推理模型，或拆分任务后重试。"
                 ),
             )
         if stop_reason == "length":

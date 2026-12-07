@@ -1545,3 +1545,66 @@ async def test_truncated_recovery_preserves_low_reasoning_effort(checkpointer) -
     assert result.output_text == "recovered"
     assert model.efforts == ["high", "low"]
     assert tools.invocations == []
+
+
+class _ReasoningOnlyLengthModel(FakeModel):
+    def __init__(self) -> None:
+        super().__init__([{"content": "done"}])
+        self.efforts: list[str | None] = []
+
+    async def resolve(self, model_config_id: str | None) -> ModelConfigResolver:
+        resolved = await super().resolve(model_config_id)
+        return resolved.model_copy(
+            update={"max_tokens": 8192, "extra": {"reasoning_effort": "high"}}
+        )
+
+    def stream_chat(self, **kwargs: Any) -> AsyncIterator[ModelStreamEvent]:
+        self.efforts.append(kwargs.get("reasoning_effort"))
+        self.calls.append({"messages": list(kwargs["messages"])})
+
+        async def generator() -> AsyncIterator[ModelStreamEvent]:
+            if len(self.efforts) == 1:
+                yield ModelStreamEvent(kind="thinking", content="plan " * 500)
+                yield ModelStreamEvent(
+                    kind="done",
+                    finish_reason="length",
+                    usage=Usage(prompt_tokens=10, completion_tokens=8192, total_tokens=8202),
+                )
+                return
+            yield ModelStreamEvent(kind="delta", content="done")
+            yield ModelStreamEvent(
+                kind="done",
+                finish_reason="stop",
+                usage=Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12),
+            )
+
+        return generator()
+
+
+async def test_reasoning_only_length_retries_with_direct_feedback(checkpointer) -> None:
+    sink = FakeSink()
+    model = _ReasoningOnlyLengthModel()
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-reasoning-length",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="build it",
+    )
+
+    assert result.status == "completed", result.error
+    assert result.output_text == "done"
+    assert model.efforts == ["high", "low"]
+    retry_messages = model.calls[1]["messages"]
+    assert any(
+        message.role == "system" and "停止内部推理" in message.content
+        for message in retry_messages
+    )
+    empty = next(item for item in sink.events if item["type"] == "model_empty_response")
+    assert empty["payload"]["reasoning_only_length"] is True
