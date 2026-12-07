@@ -23,6 +23,10 @@ from app.infrastructure.model_gateway.base import BaseModelProvider
 _THINK_BLOCK_RE = re.compile(
     r"<(?:think|thinking)>(.*?)(?:</(?:think|thinking)>|$)", re.S
 )
+# Conservative fixed allowance for one native image in prompt estimates. Real
+# providers tile images; the exact number only affects the fallback usage
+# estimate when the provider omits usage data.
+VISION_PROMPT_TOKENS_PER_IMAGE = 1024
 
 
 def _anthropic_parts(raw_message: dict[str, Any], reasoning_field: str) -> tuple[str, str]:
@@ -269,8 +273,17 @@ class OpenAICompatibleProvider(BaseModelProvider):
             else None
         )
         usage = Usage()
+        # Image data URIs are huge but cost roughly one fixed budget per image;
+        # never feed base64 bytes into the text token estimator.
         estimated_prompt = count_messages_tokens(
-            [message.model_dump(exclude_none=True) for message in messages]
+            [
+                message.model_dump(exclude_none=True, exclude={"images"})
+                for message in messages
+            ]
+        ) + sum(
+            VISION_PROMPT_TOKENS_PER_IMAGE
+            for message in messages
+            for _image in message.images
         ) + count_tokens(
             json.dumps([tool.to_provider() for tool in tools], ensure_ascii=False, default=str)
         )

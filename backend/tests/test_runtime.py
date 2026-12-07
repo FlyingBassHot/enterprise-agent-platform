@@ -11,6 +11,7 @@ import app.modules.execution.models  # noqa: F401  (register tables before app l
 from app.core.config import get_settings
 from app.core.contracts import (
     AgentSnapshot,
+    ChatImage,
     ChatMessage,
     ChatResult,
     ModelConfigResolver,
@@ -29,8 +30,10 @@ from app.modules.runtime.context import (
     ApprovalHandle,
     CompactionRecord,
     LLMCallRecord,
+    build_initial_messages,
     enforce_hard_input_limit,
     model_profile_from_resolver,
+    to_chat_messages,
 )
 from app.modules.runtime.graph import build_agent_graph
 from app.modules.runtime.service import RuntimeService
@@ -137,8 +140,10 @@ class FakeModel:
         delay: float = 0.0,
         finish_reason: str | None = None,
         completion_tokens: int = 3,
+        supports_vision: bool = False,
     ) -> None:
         self.script = list(script)
+        self.supports_vision = supports_vision
         self.delay = delay
         self.finish_reason = finish_reason
         self.completion_tokens = completion_tokens
@@ -150,6 +155,7 @@ class FakeModel:
             provider_type="mock",
             provider_name="fake-provider",
             model="fake-model",
+            supports_vision=self.supports_vision,
         )
 
     async def chat(
@@ -304,6 +310,118 @@ async def test_agent_completes_without_tools(checkpointer) -> None:
     assert model.calls[0]["messages"][-2].content == "hi there"
     assert model.calls[0]["messages"][-1].role == "system"
     assert "平台上下文" in model.calls[0]["messages"][-1].content
+
+
+def test_build_initial_messages_preserves_images() -> None:
+    image = ChatImage(
+        url="data:image/png;base64,AAAA",
+        mime_type="image/png",
+        artifact_id="art-1",
+        filename="a.png",
+        size=3,
+    )
+    messages = build_initial_messages(
+        make_snapshot(), user_text="look", images=[image]
+    )
+
+    assert messages[-1]["images"] == [image.model_dump()]
+    restored = to_chat_messages(messages)
+    assert restored[-1].images == [image]
+    assert restored[-1].to_provider()["content"][1]["type"] == "image_url"
+
+
+class FakeImageLoader:
+    def __init__(self, image: ChatImage | None) -> None:
+        self.image = image
+        self.calls: list[str] = []
+
+    async def __call__(self, artifact_id: str, user: UserContext) -> ChatImage | None:
+        self.calls.append(artifact_id)
+        return self.image
+
+
+async def test_runtime_attaches_vision_images(checkpointer) -> None:
+    sink = FakeSink()
+    model = FakeModel([{"content": "seen"}], supports_vision=True)
+    image = ChatImage(
+        url="data:image/png;base64,AAAA",
+        mime_type="image/png",
+        artifact_id="art-1",
+        filename="a.png",
+        size=3,
+    )
+    loader = FakeImageLoader(image)
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+        artifact_image_loader=loader,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-vision",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="look at this",
+        artifact_ids=["art-1"],
+    )
+
+    assert result.status == "completed"
+    assert loader.calls == ["art-1"]
+    user_message = next(
+        message
+        for message in model.calls[0]["messages"]
+        if message.role == "user" and message.content == "look at this"
+    )
+    assert user_message.images == [image]
+    provider_payload = user_message.to_provider()
+    assert provider_payload["content"][1] == {
+        "type": "image_url",
+        "image_url": {"url": image.url},
+    }
+    event = next(item for item in sink.events if item["type"] == "vision_input")
+    assert event["payload"]["artifacts"] == [
+        {"artifact_id": "art-1", "mime_type": "image/png", "size": 3}
+    ]
+    assert "data:" not in json.dumps(event["payload"])
+
+
+async def test_runtime_skips_vision_when_model_cannot_see(checkpointer) -> None:
+    sink = FakeSink()
+    model = FakeModel([{"content": "text only"}])
+    image = ChatImage(
+        url="data:image/png;base64,AAAA",
+        mime_type="image/png",
+        artifact_id="art-1",
+        size=3,
+    )
+    loader = FakeImageLoader(image)
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+        artifact_image_loader=loader,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-no-vision",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="look at this",
+        artifact_ids=["art-1"],
+    )
+
+    assert result.status == "completed"
+    assert loader.calls == []
+    assert "vision_input_skipped" in sink.types()
+    user_message = next(
+        message
+        for message in model.calls[0]["messages"]
+        if message.role == "user" and message.content == "look at this"
+    )
+    assert user_message.images == []
 
 
 async def test_reasoning_streams_separately_from_answer(checkpointer) -> None:

@@ -73,6 +73,13 @@ class Settings(BaseSettings):
     browser_timeout_seconds: int = 30
     browser_max_text_chars: int = 12000
 
+    # Native image input for vision-capable models. Images are read from the
+    # execution workspace (same ACL as tools) and sent as bounded data URIs;
+    # OCR remains the fallback when the model does not declare vision support.
+    vision_enabled: bool = True
+    vision_max_images: int = 4
+    vision_image_max_mb: int = 8
+
     # Scanned-PDF OCR. Requires pdftoppm/tesseract and the configured language
     # data (install chi_sim for Chinese).
     ocr_enabled: bool = True

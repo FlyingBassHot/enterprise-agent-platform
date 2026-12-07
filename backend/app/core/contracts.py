@@ -28,15 +28,44 @@ class ToolCall(BaseModel):
         return json.dumps(self.arguments, ensure_ascii=False, default=str)
 
 
+class ChatImage(BaseModel):
+    """One image attached to a chat message for native vision models.
+
+    ``url`` is normally a bounded ``data:`` URI built by the runtime from an
+    artifact the executing user is allowed to read. It is intentially kept on
+    an object that is never persisted in graph state or event payloads.
+    """
+
+    url: str
+    mime_type: str = ""
+    artifact_id: str | None = None
+    filename: str = ""
+    size: int = 0
+
+
 class ChatMessage(BaseModel):
     role: Literal["system", "user", "assistant", "tool"]
     content: str = ""
+    # Native image parts. Empty for every existing string-only message, so
+    # providers keep emitting the historic string content unchanged.
+    images: list[ChatImage] = Field(default_factory=list)
     tool_calls: list[ToolCall] = Field(default_factory=list)
     tool_call_id: str | None = None
     name: str | None = None
 
+    def _content_blocks(self) -> list[dict[str, Any]]:
+        blocks: list[dict[str, Any]] = []
+        if self.content:
+            blocks.append({"type": "text", "text": self.content})
+        for image in self.images:
+            blocks.append({"type": "image_url", "image_url": {"url": image.url}})
+        return blocks
+
     def to_provider(self) -> dict[str, Any]:
-        data: dict[str, Any] = {"role": self.role, "content": self.content or ""}
+        if self.images:
+            data: dict[str, Any] = {"role": self.role, "content": self._content_blocks()}
+        else:
+            data = {"role": self.role, "content": self.content or ""}
         if self.tool_calls:
             data["tool_calls"] = [
                 {
@@ -49,7 +78,8 @@ class ChatMessage(BaseModel):
                 }
                 for call in self.tool_calls
             ]
-            data["content"] = self.content or None
+            if not self.images:
+                data["content"] = self.content or None
         if self.tool_call_id:
             data["tool_call_id"] = self.tool_call_id
         if self.name:
@@ -113,6 +143,10 @@ class ModelConfigResolver(BaseModel):
     base_url: str | None = None
     supports_tools: bool = True
     supports_streaming: bool = True
+    supports_vision: bool = False
+    vision_formats: list[str] = Field(
+        default_factory=lambda: ["png", "jpeg", "webp", "gif"]
+    )
     supports_reasoning: bool = False
     reasoning_efforts: list[str] = Field(default_factory=list)
     reasoning_field: str = "reasoning_content"

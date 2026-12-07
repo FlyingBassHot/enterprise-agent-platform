@@ -21,6 +21,7 @@ from app.core.context import (
 )
 from app.core.contracts import (
     AgentSnapshot,
+    ChatImage,
     ChatMessage,
     EnvironmentDescriptor,
     RetrievalChunk,
@@ -326,6 +327,7 @@ def build_initial_messages(
     knowledge_chunks: Sequence[RetrievalChunk] = (),
     knowledge_context_chars: int = 6000,
     environment: EnvironmentDescriptor | None = None,
+    images: Sequence[ChatImage] = (),
 ) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = [
         {
@@ -342,7 +344,12 @@ def build_initial_messages(
     ]
     for message in history:
         messages.append(message.model_dump(exclude_none=True))
-    messages.append({"role": "user", "content": user_text})
+    user_message: dict[str, Any] = {"role": "user", "content": user_text}
+    if images:
+        # Keep the bounded data URIs on the message itself; they are only ever
+        # handed to the model adapter, never logged or copied into events.
+        user_message["images"] = [image.model_dump() for image in images]
+    messages.append(user_message)
     return messages
 
 
@@ -642,6 +649,7 @@ def to_chat_messages(messages: Sequence[dict[str, Any]]) -> list[ChatMessage]:
             ChatMessage(
                 role=role,  # type: ignore[arg-type]
                 content=raw.get("content") or "",
+                images=list(raw.get("images") or []),
                 tool_calls=list(raw.get("tool_calls") or []),
                 tool_call_id=raw.get("tool_call_id"),
                 name=raw.get("name"),

@@ -55,6 +55,12 @@ class ModelParams(BaseModel):
 class ModelCapabilities(BaseModel):
     supports_tools: bool = True
     supports_streaming: bool = True
+    # Native image input. Off by default so existing configs keep their
+    # text/tool behaviour and never receive an unexpected image block.
+    supports_vision: bool = False
+    vision_formats: list[str] = Field(
+        default_factory=lambda: ["png", "jpeg", "webp", "gif"]
+    )
     supports_json: bool = True
     context_window: int = Field(default=32768, ge=1024, le=10_000_000)
     max_output_tokens: int | None = Field(default=None, ge=1, le=131072)
@@ -70,6 +76,21 @@ class ModelCapabilities(BaseModel):
     # budget (for example ``thinking_budget``). Empty means never send one.
     thinking_budget_field: str = Field(default="", max_length=64)
     reserve_tokens: int = Field(default=16384, ge=0, le=1_000_000)
+
+    @field_validator("vision_formats")
+    @classmethod
+    def _normalize_vision_formats(cls, value: list[str]) -> list[str]:
+        allowed = {"png", "jpeg", "webp", "gif"}
+        normalized: list[str] = []
+        for item in value:
+            fmt = str(item).strip().lower().lstrip(".")
+            if fmt == "jpg":
+                fmt = "jpeg"
+            if fmt not in allowed:
+                raise ValueError(f"Unsupported vision format: {item!r}")
+            if fmt not in normalized:
+                normalized.append(fmt)
+        return normalized
 
     @field_validator("thinking_budget_field")
     @classmethod

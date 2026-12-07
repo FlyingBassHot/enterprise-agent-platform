@@ -129,6 +129,11 @@ class ModelService(ModelGateway):
             top_p=float(params.get("top_p", 1.0)),
             supports_tools=bool(capabilities.get("supports_tools", True)),
             supports_streaming=bool(capabilities.get("supports_streaming", True)),
+            supports_vision=bool(capabilities.get("supports_vision", False)),
+            vision_formats=list(
+                capabilities.get("vision_formats")
+                or ("png", "jpeg", "webp", "gif")
+            ),
             supports_reasoning=bool(capabilities.get("supports_reasoning", False)),
             reasoning_efforts=list(capabilities.get("reasoning_efforts") or []),
             reasoning_field=str(

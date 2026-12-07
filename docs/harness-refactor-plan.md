@@ -299,7 +299,21 @@ Phase E  Provider 方言矩阵
 
 ---
 
-## 6. “最后卡死”诊断与修复
+## 6. 原生多模态图片输入
+
+2026-12-07 完成：
+
+- 模型能力新增 `supports_vision` / `vision_formats`，默认关闭，旧配置兼容
+- `ChatMessage` 增加 `images`，OpenAI 兼容 adapter 生成 `image_url` content block
+- 运行时通过 `read_artifact_for_tool` 的 ACL 读取图片，生成有界 data URI；不落日志/事件
+- 只有模型声明视觉能力时才走原生图片路径；否则保持 OCR/工具降级
+- 事件：`vision_input` / `vision_input_skipped`，只记录 artifact id、MIME、大小
+- 真实回归：执行 `1f67a0f2` 对 PNG 截图直接识图，未调用 OCR，模型正确描述菜单位置
+- 回归测试：`633 passed, 2 skipped`（一个任务测试偶发超时，单独重跑通过）
+
+---
+
+## 7. “最后卡死”诊断与修复
 
 2026-12-07 真实执行 `461c4f98` 的诊断：
 
@@ -319,7 +333,7 @@ Phase E  Provider 方言矩阵
 
 ---
 
-## 7. 真实任务回归
+## 8. 真实任务回归
 
 2026-12-07 用真实 DeepSeek Agent 跑 `plan_build` 任务：
 
@@ -331,7 +345,7 @@ Phase E  Provider 方言矩阵
 
 ---
 
-## 8. OpenCode Review 修复记录
+## 9. OpenCode Review 修复记录
 
 2026-12-07 使用现有 OpenCode 会话审查后修复：
 
@@ -348,7 +362,7 @@ Phase E  Provider 方言矩阵
 
 ---
 
-## 9. 回滚策略
+## 10. 回滚策略
 
 - `strategy` 默认 `direct`，旧 Agent 不变。
 - 新事件仅新增，不修改已有事件 schema。

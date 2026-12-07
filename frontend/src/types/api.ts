@@ -53,6 +53,8 @@ export interface ModelParams {
 export interface ModelCapabilities {
   supports_tools: boolean
   supports_streaming: boolean
+  supports_vision: boolean
+  vision_formats: string[]
   supports_json: boolean
   context_window: number
   max_output_tokens: number | null

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from app.core.config import get_settings
 from app.core.contracts import (
     AgentLoader,
     AgentSnapshot,
+    ChatImage,
     ChatMessage,
     KnowledgeGateway,
     ModelGateway,
@@ -40,6 +42,7 @@ from app.modules.execution.artifact_manager import (
     STATUS_GENERATING,
     STATUS_PENDING,
 )
+from app.modules.execution.artifacts import read_artifact_for_tool
 from app.modules.execution.environments import ArtifactWorkspace
 from app.modules.execution.events import ExecutionEventBroker, ExecutionEventSink, get_broker
 from app.modules.execution.models import (
@@ -554,6 +557,35 @@ class ExecutionService:
         )
 
     # ------------------------------------------------------------------ artifacts
+
+    async def _load_chat_image(
+        self, artifact_id: str, user: UserContext
+    ) -> ChatImage | None:
+        """Build one bounded vision input through the tool ACL.
+
+        Returns ``None`` for anything the model cannot safely receive; the
+        runtime records only the skip reason. Image bytes never leave this
+        method except inside the returned in-memory data URI.
+        """
+        try:
+            info, data = await read_artifact_for_tool(artifact_id, user)
+        except Exception:  # noqa: BLE001 - one artifact must not block the run
+            logger.warning("failed to read image artifact %s", artifact_id)
+            return None
+        content_type = (info.content_type or "").strip().lower()
+        if not content_type.startswith("image/"):
+            return None
+        max_bytes = max(0, int(get_settings().vision_image_max_mb)) * 1024 * 1024
+        if not data or (max_bytes and len(data) > max_bytes):
+            return None
+        encoded = base64.b64encode(data).decode("ascii")
+        return ChatImage(
+            url=f"data:{content_type};base64,{encoded}",
+            mime_type=content_type,
+            artifact_id=info.id,
+            filename=info.filename,
+            size=len(data),
+        )
 
     async def _load_attachments(
         self, actor: UserContext, artifact_ids: Sequence[str]
@@ -1486,6 +1518,7 @@ class ExecutionService:
                             self._environment_gateway or ArtifactWorkspace(self.db)
                         ),
                         memory_gateway=MemoryService(self.session_factory),
+                        artifact_image_loader=self._load_chat_image,
                     )
                     if mode == "start":
                         result = await runtime.run(
@@ -1498,6 +1531,10 @@ class ExecutionService:
                             workspace_path=workspace.path,
                             workspace_writable=workspace.writable,
                             workspace_id=workspace.workspace_id,
+                            artifact_ids=(execution.input_payload or {}).get(
+                                "artifact_ids"
+                            )
+                            or [],
                         )
                     else:
                         result = await runtime.resume(

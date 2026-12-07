@@ -47,6 +47,8 @@ const configForm = ref({
   top_p: 1,
   supports_tools: true,
   supports_streaming: true,
+  supports_vision: false,
+  vision_formats: ['png', 'jpeg', 'webp', 'gif'] as string[],
   supports_json: true,
   context_window: 32768,
   max_output_tokens: null as number | null,
@@ -205,6 +207,8 @@ function openConfigDialog(config?: ModelConfig) {
       top_p: config.params.top_p,
       supports_tools: config.capabilities.supports_tools,
       supports_streaming: config.capabilities.supports_streaming,
+      supports_vision: config.capabilities.supports_vision ?? false,
+      vision_formats: [...(config.capabilities.vision_formats || ['png', 'jpeg', 'webp', 'gif'])],
       supports_json: config.capabilities.supports_json,
       context_window: config.capabilities.context_window ?? 32768,
       max_output_tokens: config.capabilities.max_output_tokens ?? null,
@@ -231,6 +235,8 @@ function openConfigDialog(config?: ModelConfig) {
       top_p: 1,
       supports_tools: true,
       supports_streaming: true,
+      supports_vision: false,
+      vision_formats: ['png', 'jpeg', 'webp', 'gif'],
       supports_json: true,
       context_window: 32768,
       max_output_tokens: null,
@@ -302,6 +308,8 @@ async function saveConfig() {
     capabilities: {
       supports_tools: configForm.value.supports_tools,
       supports_streaming: configForm.value.supports_streaming,
+      supports_vision: configForm.value.supports_vision,
+      vision_formats: configForm.value.vision_formats,
       supports_json: configForm.value.supports_json,
       context_window: configForm.value.context_window,
       max_output_tokens: configForm.value.max_output_tokens,
@@ -511,6 +519,9 @@ onMounted(load)
                   <el-tag v-if="row.capabilities.supports_streaming" size="small" effect="plain">
                     流式
                   </el-tag>
+                  <el-tag v-if="row.capabilities.supports_vision" size="small" effect="plain">
+                    视觉
+                  </el-tag>
                   <el-tag v-if="row.capabilities.supports_json" size="small" effect="plain">
                     JSON
                   </el-tag>
@@ -696,6 +707,7 @@ onMounted(load)
         <el-form-item label="能力">
           <el-checkbox v-model="configForm.supports_tools">支持工具调用</el-checkbox>
           <el-checkbox v-model="configForm.supports_streaming">支持流式输出</el-checkbox>
+          <el-checkbox v-model="configForm.supports_vision">支持图片输入（视觉）</el-checkbox>
           <el-checkbox v-model="configForm.supports_json">支持 JSON 输出</el-checkbox>
           <el-checkbox v-model="configForm.supports_reasoning">支持推理内容</el-checkbox>
         </el-form-item>

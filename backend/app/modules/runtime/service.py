@@ -7,7 +7,7 @@ protocol; the execution module owns persistence.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,6 +18,7 @@ from app.core.context import ContextEngine, ContextItem, ContextRequest, count_t
 from app.core.context.registry import get_context_inspector
 from app.core.contracts import (
     AgentSnapshot,
+    ChatImage,
     ChatMessage,
     EnvironmentDescriptor,
     EnvironmentGateway,
@@ -147,6 +148,9 @@ class RuntimeService:
         verifier_gateway: VerifierGateway | None = None,
         environment_gateway: EnvironmentGateway | None = None,
         memory_gateway: MemoryService | None = None,
+        artifact_image_loader: (
+            Callable[[str, UserContext], Awaitable[ChatImage | None]] | None
+        ) = None,
     ) -> None:
         self.model_gateway = model_gateway
         self.tool_gateway = tool_gateway
@@ -157,6 +161,7 @@ class RuntimeService:
         self.verifier_gateway = verifier_gateway
         self.environment_gateway = environment_gateway
         self.memory_gateway = memory_gateway
+        self.artifact_image_loader = artifact_image_loader
         self._checkpointer = checkpointer
 
     async def _resolve_checkpointer(self) -> Any:
@@ -179,6 +184,104 @@ class RuntimeService:
             )
         except Exception as exc:  # noqa: BLE001 - bound skills must fail closed
             raise RuntimeError(f"skill resolution failed: {exc}") from exc
+
+    @staticmethod
+    def _image_format(mime_type: str) -> str:
+        value = (mime_type or "").strip().lower()
+        if value.startswith("image/"):
+            value = value[len("image/"):]
+        if value == "jpg":
+            value = "jpeg"
+        return value
+
+    async def _load_vision_images(
+        self,
+        artifact_ids: Sequence[str],
+        *,
+        user: UserContext,
+        resolved: Any,
+        settings: Any,
+        execution_id: str,
+    ) -> list[ChatImage]:
+        """Load bounded images for native vision models through the tool ACL.
+
+        Only artifact metadata reaches the event stream; returned images stay
+        on the in-memory chat messages handed to the model adapter.
+        """
+        if not settings.vision_enabled:
+            await self.sink.emit(
+                "vision_input_skipped",
+                {"reason": "vision_disabled", "count": len(artifact_ids)},
+            )
+            return []
+        if resolved is None or not bool(getattr(resolved, "supports_vision", False)):
+            await self.sink.emit(
+                "vision_input_skipped",
+                {"reason": "model_not_vision_capable", "count": len(artifact_ids)},
+            )
+            return []
+        if self.artifact_image_loader is None:
+            await self.sink.emit(
+                "vision_input_skipped",
+                {"reason": "loader_unavailable", "count": len(artifact_ids)},
+            )
+            return []
+        formats = {
+            self._image_format(fmt)
+            for fmt in (getattr(resolved, "vision_formats", None) or [])
+        }
+        limit = max(0, int(settings.vision_max_images))
+        max_bytes = max(0, int(settings.vision_image_max_mb)) * 1024 * 1024
+        selected: list[ChatImage] = []
+        skipped: list[dict[str, Any]] = []
+        for artifact_id in list(artifact_ids)[:limit]:
+            try:
+                image = await self.artifact_image_loader(artifact_id, user)
+            except Exception:  # noqa: BLE001 - one bad artifact must not block the run
+                logger.warning(
+                    "failed to load image artifact",
+                    extra={"execution_id": execution_id, "artifact_id": artifact_id},
+                )
+                skipped.append({"artifact_id": artifact_id, "reason": "load_failed"})
+                continue
+            if image is None:
+                skipped.append({"artifact_id": artifact_id, "reason": "unavailable"})
+                continue
+            image_format = self._image_format(image.mime_type)
+            if not image.mime_type.lower().startswith("image/") or (
+                formats and image_format not in formats
+            ):
+                skipped.append(
+                    {"artifact_id": artifact_id, "reason": "unsupported_format"}
+                )
+                continue
+            if max_bytes and image.size > max_bytes:
+                skipped.append({"artifact_id": artifact_id, "reason": "too_large"})
+                continue
+            if image.artifact_id is None:
+                image = image.model_copy(update={"artifact_id": artifact_id})
+            selected.append(image)
+        if selected:
+            await self.sink.emit(
+                "vision_input",
+                {
+                    "count": len(selected),
+                    "artifacts": [
+                        {
+                            "artifact_id": image.artifact_id,
+                            "mime_type": image.mime_type,
+                            "size": image.size,
+                        }
+                        for image in selected
+                    ],
+                },
+            )
+        if skipped:
+            await self.sink.emit(
+                "vision_input_skipped",
+                {"count": len(skipped), "artifacts": skipped},
+            )
+        return selected
 
     def _graph(self, snapshot: AgentSnapshot, user: UserContext, checkpointer: Any, skills: list[SkillContext]):
         return build_agent_graph(
@@ -233,9 +336,11 @@ class RuntimeService:
         workspace_path: str | None = None,
         workspace_writable: bool = False,
         workspace_id: str | None = None,
+        artifact_ids: Sequence[str] = (),
     ) -> RuntimeResult:
         snapshot = with_baseline_tools(snapshot)
         settings = get_settings()
+        images: list[ChatImage] = []
         resolved_model: Any | None = None
         try:
             resolved_model = await self.model_gateway.resolve(snapshot.model.config_id)
@@ -243,6 +348,14 @@ class RuntimeService:
             logger.warning(
                 "failed to resolve model for context budget",
                 extra={"execution_id": execution_id},
+            )
+        if artifact_ids:
+            images = await self._load_vision_images(
+                artifact_ids,
+                user=user,
+                resolved=resolved_model,
+                settings=settings,
+                execution_id=execution_id,
             )
         profile = model_profile_from_resolver(resolved_model, snapshot, settings)
         hard_input_tokens = max(
@@ -470,6 +583,7 @@ class RuntimeService:
             knowledge_chunks=filtered_chunks,
             knowledge_context_chars=settings.knowledge_context_chars,
             environment=environment,
+            images=images,
         )
         strategy = (
             snapshot.strategy
