@@ -484,6 +484,7 @@ class RuntimeService:
             "empty_response_retry": False,
             "reasoning_effort_retry": False,
             "model_retry_attempts": 0,
+            "context_compact_retry": False,
             "token_budget": snapshot.token_budget,
             "usage": {},
             "knowledge_citations": [
@@ -559,6 +560,7 @@ class RuntimeService:
             "empty_response_retry": False,
             "reasoning_effort_retry": False,
             "model_retry_attempts": 0,
+            "context_compact_retry": False,
             "stop_reason": None,
         }
         if (extra_iterations or extra_tokens) and decision is None and interrupt_id is None:

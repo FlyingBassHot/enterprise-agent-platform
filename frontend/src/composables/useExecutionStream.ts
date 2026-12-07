@@ -99,6 +99,13 @@ export function useExecutionStream(options: StreamOptions = {}) {
           }
         }
         connected.value = false
+        if (!stopped && run === generation) {
+          // A backend restart can close the HTTP stream cleanly without a
+          // terminal event. Treat that as a lost connection and replay from
+          // the last sequence instead of leaving the UI stuck in "thinking".
+          error.value = '事件流提前结束，正在重新连接…'
+          scheduleRetry(run)
+        }
       } finally {
         void reader.cancel().catch(() => undefined)
       }

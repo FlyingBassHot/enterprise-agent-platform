@@ -1406,3 +1406,78 @@ def test_zero_reserve_is_honored() -> None:
     )
     profile = model_profile_from_resolver(resolved, make_snapshot(), get_settings())
     assert profile.reserve_tokens == 0
+
+
+class _ContextOverflowOnceModel(FakeModel):
+    def __init__(self) -> None:
+        super().__init__([{"content": "after compact"}])
+        self.failures = 1
+
+    def stream_chat(self, **kwargs: Any) -> AsyncIterator[ModelStreamEvent]:
+        if self.failures:
+            self.failures -= 1
+            raise ModelError("maximum context length exceeded")
+
+        async def generator() -> AsyncIterator[ModelStreamEvent]:
+            yield ModelStreamEvent(kind="delta", content="after compact")
+            yield ModelStreamEvent(
+                kind="done",
+                finish_reason="stop",
+                usage=Usage(prompt_tokens=7, completion_tokens=3, total_tokens=10),
+            )
+
+        return generator()
+
+
+async def test_provider_context_overflow_compacts_and_retries_once() -> None:
+    sink = FakeSink()
+    model = _ContextOverflowOnceModel()
+    graph = build_agent_graph(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        user=USER,
+        checkpointer=None,
+    )
+    snapshot = make_snapshot(system_prompt="system", max_iterations=4)
+    state = {
+        "execution_id": "exec-overflow-retry",
+        "agent_snapshot": snapshot.model_dump(),
+        "messages": [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "old question " * 1200},
+            {"role": "assistant", "content": "old answer " * 1200},
+            {"role": "user", "content": "latest question"},
+        ],
+        "pending_tool_calls": [],
+        "steps": 0,
+        "final_output": None,
+        "error": None,
+        "usage": {},
+        "knowledge_citations": [],
+        "web_citations": [],
+        "tool_descriptors": [],
+        "discovered_tool_names": [],
+        "memory_context": "",
+        "max_iterations": 4,
+        "plan": [],
+        "stop_reason": None,
+        "verification_status": None,
+        "verification_issues": [],
+        "verification_attempts": 0,
+        "tool_call_counts": {},
+        "empty_response_attempts": 0,
+        "empty_response_retry": False,
+        "reasoning_effort_retry": False,
+        "token_budget": None,
+    }
+
+    result = await graph.ainvoke(state)
+
+    assert result["final_output"] == "after compact", (result.get("error"), result.get("stop_reason"))
+    assert "context_compaction_retry" in sink.types()
+    assert any(
+        event["type"] == "context_compaction_retry"
+        and event["payload"]["dropped_messages"] >= 1
+        for event in sink.events
+    )

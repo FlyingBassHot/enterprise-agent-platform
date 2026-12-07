@@ -820,6 +820,36 @@ def build_agent_graph(
                     "error": error[:500],
                 },
             )
+            if (
+                failure_kind == "context_overflow"
+                and not state.get("context_compact_retry")
+                and not text_parts
+                and not tool_calls
+            ):
+                trimmed, dropped = enforce_hard_input_limit(
+                    messages, budget_tokens=max(256, message_budget // 2)
+                )
+                if trimmed is not None and dropped:
+                    await sink.emit(
+                        "context_compaction_retry",
+                        {
+                            "step": steps,
+                            "failure_kind": failure_kind,
+                            "dropped_messages": dropped,
+                            "token_budget": max(256, message_budget // 2),
+                        },
+                    )
+                    return {
+                        "messages": trimmed,
+                        "steps": steps,
+                        "error": None,
+                        "pending_tool_calls": [],
+                        "final_output": None,
+                        "stop_reason": None,
+                        "usage": usage,
+                        "empty_response_retry": True,
+                        "context_compact_retry": True,
+                    }
             attempts = int(state.get("model_retry_attempts", 0) or 0)
             retryable = failure_kind in {
                 "provider_5xx",

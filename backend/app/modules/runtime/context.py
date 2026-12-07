@@ -101,6 +101,8 @@ class AgentState(TypedDict, total=False):
     reasoning_effort_retry: Annotated[bool, _last_update]
     # Bounded retries for transient provider failures before any output.
     model_retry_attempts: Annotated[int, _last_update]
+    # One deterministic compact-and-retry after a provider context overflow.
+    context_compact_retry: Annotated[bool, _last_update]
 
 
 @dataclass(slots=True)

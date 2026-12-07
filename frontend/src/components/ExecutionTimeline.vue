@@ -51,6 +51,7 @@ const BADGES: Record<string, { label: string; type: TagType; mark?: string }> = 
   model_retry: { label: '模型重试', type: 'warning' },
   context_overflow: { label: '上下文溢出', type: 'danger' },
   context_hard_trimmed: { label: '硬预算裁剪', type: 'warning' },
+  context_compaction_retry: { label: '上下文压缩重试', type: 'warning' },
   execution_completed: { label: '执行完成', type: 'success' },
   execution_incomplete: { label: '未完成', type: 'warning' },
   execution_failed: { label: '执行失败', type: 'danger' },
