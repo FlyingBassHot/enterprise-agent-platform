@@ -34,7 +34,7 @@ class ExecutionSettings(BaseModel):
     workflow_id: str | None = None
     strategy: Literal["direct", "plan_build"] = "direct"
     plan_max_steps: int = Field(default=3, ge=1, le=20)
-    plan_token_budget: int | None = Field(default=8000, ge=0)
+    plan_token_budget: int | None = Field(default=20000, ge=0)
     build_token_budget: int | None = Field(default=None, ge=0)
     max_iterations: int = Field(default=12, ge=1, le=200)
     timeout_seconds: int = Field(default=600, ge=1, le=86400)

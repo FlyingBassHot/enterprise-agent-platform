@@ -170,7 +170,7 @@ function emptyConfig(): AgentConfig {
       workflow_id: null,
       strategy: 'direct',
       plan_max_steps: 3,
-      plan_token_budget: 8000,
+      plan_token_budget: 20000,
       build_token_budget: null,
       max_iterations: 12,
       timeout_seconds: 600,

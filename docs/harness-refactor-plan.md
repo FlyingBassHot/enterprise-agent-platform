@@ -299,7 +299,19 @@ Phase E  Provider 方言矩阵
 
 ---
 
-## 6. OpenCode Review 修复记录
+## 6. 真实任务回归
+
+2026-12-07 用真实 DeepSeek Agent 跑 `plan_build` 任务：
+
+- Plan → Build 事件正确；Plan 阶段只读工具面生效
+- 写入审批、读后写、文件校验正常
+- 首次回归发现默认 Plan token 预算 8000 过低，真实任务会以 `plan_token_budget` handoff；已调整默认值为 20000
+- 调整后复测：`plan_complete` handoff，`verification=passed`，输出文件 `plan-check.txt` 正确
+- bug-watch 日志 0 条错误
+
+---
+
+## 7. OpenCode Review 修复记录
 
 2026-12-07 使用现有 OpenCode 会话审查后修复：
 
@@ -316,7 +328,7 @@ Phase E  Provider 方言矩阵
 
 ---
 
-## 7. 回滚策略
+## 8. 回滚策略
 
 - `strategy` 默认 `direct`，旧 Agent 不变。
 - 新事件仅新增，不修改已有事件 schema。
