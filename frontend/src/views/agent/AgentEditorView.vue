@@ -615,6 +615,15 @@ onMounted(async () => {
               Plan 阶段会自动使用 Low；Build/Verify 使用此处设置。
             </div>
           </el-form-item>
+          <el-form-item label="Thinking Token 预算">
+            <el-input-number
+              v-model="config.model.thinking_budget_tokens"
+              :min="256"
+              :step="1024"
+              class="full"
+            />
+            <div class="inline-hint muted">留空表示不限制；服务商无预算字段时按此上限收敛输出。</div>
+          </el-form-item>
         </div>
       </div>
 

@@ -1906,3 +1906,57 @@ async def test_plan_budget_exhaustion_hands_off_instead_of_failing(checkpointer)
         and event["payload"]["reason"] == "plan_token_budget"
         for event in sink.events
     )
+
+
+async def test_thinking_deltas_are_coalesced(checkpointer) -> None:
+    sink = FakeSink()
+    reasoning = [f"thought-{index} " for index in range(200)]
+    model = FakeModel([{"reasoning": reasoning, "content": "answer"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-thinking-coalesce",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="think",
+    )
+
+    assert result.status == "completed", result.error
+    deltas = [
+        event for event in sink.events if event["type"] == "model_thinking_delta"
+    ]
+    assert 1 <= len(deltas) < 50
+    joined = "".join(str(event["payload"]["content"]) for event in deltas)
+    assert joined == "".join(reasoning)
+
+
+async def test_thinking_budget_caps_total_output_without_provider_field(checkpointer) -> None:
+    sink = FakeSink()
+    model = FakeModel([{"content": "ok"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-thinking-cap",
+        snapshot=make_snapshot(
+            model={
+                "config_id": None,
+                "thinking_level": "high",
+                "thinking_budget_tokens": 4096,
+            }
+        ),
+        user=USER,
+        user_text="answer",
+    )
+
+    assert result.status == "completed", result.error
+    assert model.calls[0]["max_tokens"] == 6144

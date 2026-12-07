@@ -504,6 +504,14 @@ def build_agent_graph(
         thinking_budget = (
             snapshot.model.thinking_budget_tokens if reasoning_effort else None
         )
+        if thinking_budget and not getattr(resolved, "thinking_budget_field", ""):
+            # Provider cannot honor a separate reasoning budget; cap the total
+            # completion budget so reasoning cannot consume the whole answer
+            # window. Leave at least 2k tokens for the answer/tool call.
+            model_max_tokens = min(
+                model_max_tokens or thinking_budget + 2048,
+                max(2048, int(thinking_budget) + 2048),
+            )
         if selection.reason.endswith("_downgraded"):
             await sink.emit(
                 "model_capability_downgraded",
@@ -802,10 +810,27 @@ def build_agent_graph(
         reasoning_started: float | None = None
         reasoning_chars = 0
         reasoning_total_chars = 0
+        thinking_buffer: list[str] = []
+        thinking_buffer_chars = 0
+
+        async def flush_thinking() -> None:
+            """Coalesce provider deltas so one thought does not become 18k events."""
+            nonlocal thinking_buffer, thinking_buffer_chars
+            if not thinking_buffer:
+                return
+            content = "".join(thinking_buffer)
+            thinking_buffer = []
+            thinking_buffer_chars = 0
+            for chunk in _thinking_chunks(content, 2000):
+                await sink.emit(
+                    "model_thinking_delta",
+                    {"content": chunk, "step": steps},
+                )
 
         async def close_reasoning() -> None:
             """Close the current reasoning segment with timing for the UI."""
             nonlocal reasoning_started, reasoning_chars
+            await flush_thinking()
             if reasoning_started is None:
                 return
             await sink.emit(
@@ -845,11 +870,10 @@ def build_agent_graph(
                             reasoning_started = time.perf_counter()
                         reasoning_chars += len(event.content)
                         reasoning_total_chars += len(event.content)
-                        for chunk in _thinking_chunks(str(event.content)):
-                            await sink.emit(
-                                "model_thinking_delta",
-                                {"content": chunk, "step": steps},
-                            )
+                        thinking_buffer.append(str(event.content))
+                        thinking_buffer_chars += len(event.content)
+                        if thinking_buffer_chars >= 800:
+                            await flush_thinking()
                     elif event.kind == "delta" and event.content:
                         await close_reasoning()
                         text_parts.append(event.content)
@@ -882,6 +906,10 @@ def build_agent_graph(
             raise
         except Exception as exc:  # noqa: BLE001 - model errors surface as failed executions
             error = f"model call failed: {exc}"
+
+        # Flush a reasoning buffer on timeout/error too; the provider may have
+        # delivered useful thinking before the failure.
+        await close_reasoning()
 
         failure_kind = _classify_model_failure(error, finish_reason) if error else None
         latency_ms = int((time.perf_counter() - started) * 1000)
@@ -1065,12 +1093,35 @@ def build_agent_graph(
         if truncated_tool_calls:
             # Never enqueue a partial JSON tool call: its arguments cannot be
             # validated and executing it would only produce a confusing error.
-            # Keep only the assistant text, pair nothing, and retry once with
-            # a chunked-file recovery instruction.
+            # Keep only the assistant text, pair nothing, and retry with a
+            # chunked-file recovery instruction; after the first retry, spend
+            # the bounded length-continuation budget instead of failing at once.
             messages.append({"role": "assistant", "content": text})
             next_steps = steps + 1
-            if retry_truncated:
-                messages.append({"role": "system", "content": _TRUNCATED_TOOL_FEEDBACK})
+            continuations = int(state.get("length_continuations", 0) or 0)
+            decision = bounded_length_outcome(continuations)
+            can_continue = (
+                (retry_truncated or decision is TurnOutcome.LENGTH_CONTINUATION)
+                and next_steps < max_iterations
+            )
+            if can_continue:
+                prompt = (
+                    _TRUNCATED_TOOL_FEEDBACK
+                    if retry_truncated
+                    else LENGTH_CONTINUATION_PROMPT
+                )
+                messages.append({"role": "system", "content": prompt})
+                await sink.emit(
+                    "model_output_limit_continuation",
+                    {
+                        "step": steps,
+                        "attempt": continuations + 1,
+                        "max_attempts": 2,
+                        "partial_chars": len(text),
+                        "tool_calls_dropped": len(tool_calls),
+                        "reason": "truncated_tool_call",
+                    },
+                )
                 return {
                     "messages": messages,
                     "steps": next_steps,
@@ -1080,6 +1131,7 @@ def build_agent_graph(
                     "stop_reason": None,
                     "usage": usage,
                     "empty_response_retry": True,
+                    "length_continuations": continuations + 1,
                     "reasoning_effort_retry": bool(
                         state.get("reasoning_effort_retry")
                     )

@@ -539,7 +539,11 @@ async def test_budget_exhaustion_is_resumable(
 
     events = await client.get(f"{API}/executions/{execution['id']}/events", headers=admin)
     assert events.status_code == 200, events.text
-    assert any(item["type"] == "execution_incomplete" for item in events.json())
+    incomplete_events = [
+        item for item in events.json() if item["type"] == "execution_incomplete"
+    ]
+    assert incomplete_events
+    assert "error" in incomplete_events[0]["payload"]
 
     resumed = await client.post(
         f"{API}/executions/{execution['id']}/resume",

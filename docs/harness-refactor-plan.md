@@ -299,7 +299,27 @@ Phase E  Provider 方言矩阵
 
 ---
 
-## 6. 真实任务回归
+## 6. “最后卡死”诊断与修复
+
+2026-12-07 真实执行 `461c4f98` 的诊断：
+
+- 执行器实际已结束，状态为 `incomplete`，最后事件是 `execution_incomplete`
+- 18,438 个事件中 18,399 个是 `model_thinking_delta`，终止事件被思考流淹没
+- `execution_incomplete` 事件缺少 `error`，前端只处理了三种 stop_reason，`output_truncated` 静默
+- 截断工具调用在首次重试后直接终止，没有进入有界续接
+- 模型 `max_tokens=16384`、`reasoning_effort=high`，单次 reasoning 可耗尽整个输出预算
+
+修复：
+
+- `execution_incomplete` 携带 `error`；前端展示错误和 partial output，不再静默停在思考面板
+- thinking delta 按 800 字符合并为事件，避免 18k 事件刷屏
+- 截断工具调用进入最多 2 次有界续接，而不是首次失败即终止
+- 服务商没有 `thinking_budget_field` 时，`thinking_budget_tokens` 收敛总 completion 预算，至少保留 2k 给回答
+- 新增对应后端回归测试；全套 630 passed
+
+---
+
+## 7. 真实任务回归
 
 2026-12-07 用真实 DeepSeek Agent 跑 `plan_build` 任务：
 
@@ -311,7 +331,7 @@ Phase E  Provider 方言矩阵
 
 ---
 
-## 7. OpenCode Review 修复记录
+## 8. OpenCode Review 修复记录
 
 2026-12-07 使用现有 OpenCode 会话审查后修复：
 
@@ -328,7 +348,7 @@ Phase E  Provider 方言矩阵
 
 ---
 
-## 8. 回滚策略
+## 9. 回滚策略
 
 - `strategy` 默认 `direct`，旧 Agent 不变。
 - 新事件仅新增，不修改已有事件 schema。

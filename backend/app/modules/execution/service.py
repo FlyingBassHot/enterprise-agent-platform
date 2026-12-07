@@ -1960,6 +1960,7 @@ class ExecutionService:
                     "output": result.output_text,
                     "usage": result.usage,
                     "stop_reason": (result.output_payload or {}).get("stop_reason"),
+                    "error": result.error,
                     "agent_id": execution.agent_id,
                     "agent_version": execution.agent_version,
                 },
