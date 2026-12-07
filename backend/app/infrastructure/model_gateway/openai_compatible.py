@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from app.core.context.tokenizer import count_messages_tokens, count_tokens
 from app.core.contracts import (
     ChatMessage,
     ChatResult,
@@ -50,8 +51,11 @@ class OpenAICompatibleProvider(BaseModelProvider):
                 self.resolved.temperature if temperature is None else temperature
             ),
             "max_tokens": self.resolved.max_tokens if max_tokens is None else max_tokens,
+            "top_p": self.resolved.top_p,
             "stream": stream,
         }
+        if stream and bool(self.resolved.extra.get("stream_usage", True)):
+            payload["stream_options"] = {"include_usage": True}
         effort = reasoning_effort or self.resolved.extra.get("reasoning_effort")
         if effort:
             payload["reasoning_effort"] = str(effort)
@@ -97,6 +101,7 @@ class OpenAICompatibleProvider(BaseModelProvider):
             raw_message = choice.get("message") or {}
         except (KeyError, IndexError, TypeError) as exc:
             raise ModelError("Model provider returned an unexpected payload") from exc
+        reasoning_field = self.resolved.reasoning_field or "reasoning_content"
         tool_calls: list[ToolCall] = []
         for index, call in enumerate(raw_message.get("tool_calls") or []):
             function = call.get("function") or {}
@@ -116,7 +121,7 @@ class OpenAICompatibleProvider(BaseModelProvider):
         return ChatResult(
             message=message,
             finish_reason=choice.get("finish_reason") or "stop",
-            reasoning=str(raw_message.get("reasoning_content") or ""),
+            reasoning=str(raw_message.get(reasoning_field) or ""),
             usage=Usage(
                 prompt_tokens=int(usage.get("prompt_tokens") or 0),
                 completion_tokens=int(usage.get("completion_tokens") or 0),
@@ -139,6 +144,12 @@ class OpenAICompatibleProvider(BaseModelProvider):
         )
         tool_calls: dict[int, dict[str, str]] = {}
         usage = Usage()
+        estimated_prompt = count_messages_tokens(
+            [message.model_dump(exclude_none=True) for message in messages]
+        ) + count_tokens(
+            json.dumps([tool.to_provider() for tool in tools], ensure_ascii=False, default=str)
+        )
+        estimated_completion = 0
         finish_reason = "stop"
         saw_data = False
         saw_choice = False
@@ -190,8 +201,10 @@ class OpenAICompatibleProvider(BaseModelProvider):
                         choice = choices[0]
                         finish_reason = choice.get("finish_reason") or finish_reason
                         delta = choice.get("delta") or {}
-                        reasoning = delta.get("reasoning_content")
+                        reasoning_field = self.resolved.reasoning_field or "reasoning_content"
+                        reasoning = delta.get(reasoning_field)
                         if reasoning:
+                            estimated_completion += max(1, len(str(reasoning)) // 4)
                             yield ModelStreamEvent(kind="thinking", content=str(reasoning))
                         content = delta.get("content")
                         if content:
@@ -209,6 +222,7 @@ class OpenAICompatibleProvider(BaseModelProvider):
                                 slot["name"] += function["name"]
                             if function.get("arguments"):
                                 slot["arguments"] += function["arguments"]
+                                estimated_completion += max(1, len(function["arguments"]) // 4)
         except httpx.HTTPError as exc:
             raise ModelError(f"Model stream failed: {exc}") from exc
 
@@ -229,6 +243,10 @@ class OpenAICompatibleProvider(BaseModelProvider):
                     arguments=_parse_arguments(slot["arguments"]),
                 ),
             )
+        if usage.prompt_tokens == 0:
+            usage.prompt_tokens = estimated_prompt
+        if usage.completion_tokens == 0:
+            usage.completion_tokens = max(1, estimated_completion)
         if usage.total_tokens == 0:
             usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
         yield ModelStreamEvent(kind="done", finish_reason=finish_reason, usage=usage)

@@ -97,7 +97,8 @@ async def test_compact_messages_builds_summary_and_recent() -> None:
     )
     assert result is not None
     assert result.messages[0]["content"] == "system prompt"
-    assert result.messages[1]["role"] == "system"
+    assert result.messages[1]["role"] == "user"
+    assert "不可信历史参考" in str(result.messages[1]["content"])
     assert "Conversation summary" in str(result.messages[1]["content"])
     assert result.messages[-1]["content"] == "latest question"
     assert result.tokens_after < result.tokens_before

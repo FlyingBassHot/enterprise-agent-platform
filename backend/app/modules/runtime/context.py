@@ -99,6 +99,8 @@ class AgentState(TypedDict, total=False):
     empty_response_retry: Annotated[bool, _last_update]
     # One-shot downgrade from high/medium reasoning to low after a length stop.
     reasoning_effort_retry: Annotated[bool, _last_update]
+    # Bounded retries for transient provider failures before any output.
+    model_retry_attempts: Annotated[int, _last_update]
 
 
 @dataclass(slots=True)
@@ -490,20 +492,23 @@ def model_profile_from_resolver(
     safety_margin = _safe_int(
         getattr(settings, "context_safety_margin_tokens", 2048), 2048
     )
-    reserve_tokens = (
-        _safe_int(getattr(resolved, "reserve_tokens", 0), 0)
-        or _safe_int(legacy_extra.get("reserve_tokens"), 0)
-        or 16384
+    reserve_value = getattr(resolved, "reserve_tokens", None)
+    if reserve_value is None:
+        reserve_value = legacy_extra.get("reserve_tokens")
+    reserve_tokens = _safe_int(
+        reserve_value if reserve_value is not None else 16384, 16384
     )
     # A reserve larger than the window would make every request impossible;
     # fall back to a quarter window while keeping the safety margin.
     if reserve_tokens >= context_window:
         reserve_tokens = max(0, context_window // 4)
+    effective_reserve = max(reserve_tokens, safety_margin)
+    min_input = max(256, min(2048, context_window // 8))
     max_output = max(
         1,
         min(
             requested_output,
-            context_window - max(reserve_tokens, safety_margin),
+            context_window - effective_reserve - min_input,
         ),
     )
     return ModelProfile(
@@ -802,6 +807,39 @@ def compact_messages(
     return result, saved
 
 
+def enforce_hard_input_limit(
+    messages: Sequence[dict[str, Any]], *, budget_tokens: int
+) -> tuple[list[dict[str, Any]] | None, int]:
+    """Drop whole old turns until the mandatory prompt fits ``budget_tokens``.
+
+    Leading system messages and the latest user message are always retained.
+    Returns ``(None, 0)`` when even that minimum cannot fit; the caller must
+    fail with ``context_overflow`` instead of sending an oversized prompt.
+    """
+
+    source = [dict(message) for message in messages]
+    if budget_tokens <= 0:
+        return None, 0
+    leading = 0
+    while leading < len(source) and source[leading].get("role") == "system":
+        leading += 1
+    latest_user = next(
+        (index for index in range(len(source) - 1, -1, -1) if source[index].get("role") == "user"),
+        -1,
+    )
+    if latest_user < leading:
+        return None, 0
+    if count_messages_tokens(source) <= budget_tokens:
+        return source, 0
+    for cut in range(leading, latest_user + 1):
+        if source[cut].get("role") not in {"user", "assistant", "custom"}:
+            continue
+        candidate = [*source[:leading], *source[cut:]]
+        if count_messages_tokens(candidate) <= budget_tokens:
+            return candidate, len(source) - len(candidate)
+    return None, 0
+
+
 def enforce_token_budget(
     messages: Sequence[dict[str, Any]],
     *,
@@ -949,6 +987,7 @@ __all__ = [
     "build_context_items",
     "build_initial_messages",
     "build_system_prompt",
+    "enforce_hard_input_limit",
     "enforce_token_budget",
     "model_profile_from_resolver",
     "render_memory_block",

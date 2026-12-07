@@ -152,3 +152,16 @@ async def test_model_capabilities_round_trip_and_budget_validation(
         },
     )
     assert invalid.status_code == 422, invalid.text
+
+    invalid_reserve = await client.post(
+        "/api/v1/model-configs",
+        headers=admin,
+        json={
+            "name": "invalid-reserve-model",
+            "provider_id": provider_id,
+            "model_name": "mock-agent",
+            "params": {"max_tokens": 8192},
+            "capabilities": {"context_window": 32768, "reserve_tokens": 30000},
+        },
+    )
+    assert invalid_reserve.status_code == 422, invalid_reserve.text

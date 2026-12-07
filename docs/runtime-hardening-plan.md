@@ -50,9 +50,9 @@
 | 缺口 | 当前表现 |
 |---|---|
 | LLM 摘要式 compaction | 已有触发、摘要、checkpoint 替换与 `CompactionEntry`；历史 reasoning 重放未做 |
-| Length / overflow 自动恢复 | 无“压缩后重试一次”的统一策略 |
-| Provider 故障策略 | 5xx/429/timeout 直接失败，没有退避和 failover |
-| 模型能力标准化 | 已进入模型目录与 resolver；reasoning variants 尚未运行时校验 |
+| Length / overflow 自动恢复 | length 不再伪装完成；overflow 预检失败清晰；尚无 compact-and-retry |
+| Provider 故障策略 | 5xx/429/timeout 在无输出时最多重试 2 次；无 failover |
+| 模型能力标准化 | 目录/resolver/profile 已统一；reasoning field/efforts 已接线，thinking_format 方言仍待补 |
 | Plan / Build / Verify 隔离 | 有 plan 工具和 workflow，但没有完整阶段化执行 |
 | 推理过程 UI | 已合并；已结束执行的历史面板尚不回放 |
 | 多租户隔离 | `tenant_id` 未形成全局查询边界 |
@@ -265,13 +265,16 @@ input_budget = context_window
 - 恢复后必须走新的 execution attempt，不复用旧失败上下文
 - 失败时返回明确 `stop_reason`，不伪造完成
 
-**已实现（tool_truncated）：**
+**已实现：**
 
-- 截断的工具参数不会进入 tool 执行；平台丢弃无效调用并发出 `model_output_truncated(retry=true)`
-- 一次恢复提示要求改用 `platform_write_file` 分块写入 + `create_artifact(source_path=...)`
-- `platform_write_file` 支持 `append=true`；`create_artifact` 支持 md/html/csv/json 的 `source_path`
-- 恢复失败返回 `stop_reason=output_truncated`，执行标记 incomplete，不伪造完成
-- 仍未覆盖 length/overflow/provider transient 的统一策略
+- `finish_reason=length` 返回 `stop_reason=length` + incomplete，不再执行可能被截断的工具调用
+- 截断的工具参数不会进入 tool 执行；一次恢复提示要求分块写入 + `source_path`
+- 输入预算计入 tool schema 与 transient platform context；`hard<=0` / mandatory 超限在调用前 fail clear
+- 无输出前的 provider 5xx/429/timeout 最多退避重试 2 次，发 `model_call_failed` / `model_retry`
+- usage 分离为单次调用与累计；流式无 usage 时按内容估算 prompt/completion
+- `reserve=0` 字面生效；profile 为输入保留最低 headroom；创建/更新校验 `max_tokens + reserve < context_window`
+- compaction 摘要改为带标记的 user message，不再获得 system 权限
+- **仍待补：** context overflow 的 compact-and-retry、provider failover、`thinking_format=think_tags` 方言
 
 **验收：**
 
@@ -436,8 +439,8 @@ Phase 7 商业化验收
 ## 6. 当前立即可做的下一步
 
 1. 补已结束执行的 reasoning 历史重放与压缩摘要脱敏/清理
-2. 把 `length/overflow` 接到 compact-and-retry
-3. 补 Phase 1 剩余项：reasoning variant 校验与模型配置版本化
+2. 把 context overflow 接到 compact-and-retry，补 provider failover
+3. 补 Phase 1 剩余项：thinking_format 方言与模型配置版本化
 4. 再进入 Plan / Build / Verify
 
 当前不建议继续单独调 `max_tokens`，也不建议把 UI 上的单次失败当作模型能力问题。需要先把执行器的预算、压缩、恢复、阶段化四层补齐。

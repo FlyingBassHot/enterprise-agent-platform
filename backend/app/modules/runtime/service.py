@@ -483,6 +483,7 @@ class RuntimeService:
             "empty_response_attempts": 0,
             "empty_response_retry": False,
             "reasoning_effort_retry": False,
+            "model_retry_attempts": 0,
             "token_budget": snapshot.token_budget,
             "usage": {},
             "knowledge_citations": [
@@ -557,6 +558,7 @@ class RuntimeService:
             "empty_response_attempts": 0,
             "empty_response_retry": False,
             "reasoning_effort_retry": False,
+            "model_retry_attempts": 0,
             "stop_reason": None,
         }
         if (extra_iterations or extra_tokens) and decision is None and interrupt_id is None:
@@ -720,6 +722,7 @@ class RuntimeService:
                 "no_progress",
                 "token_budget",
                 "output_truncated",
+                "length",
             }
         if state.get("token_budget"):
             output_payload["token_budget"] = int(state["token_budget"])
@@ -801,6 +804,17 @@ class RuntimeService:
                 error=(
                     "工具参数被 max_tokens 截断，平台未执行该调用；"
                     "请重试或改用分块写入工作区后生成文件。"
+                ),
+            )
+        if stop_reason == "length":
+            return RuntimeResult(
+                status="incomplete",
+                output_text=str(final_output) if final_output else None,
+                output_payload=output_payload,
+                usage=usage,
+                error=(
+                    "模型输出达到 max_tokens 上限，回答或工具调用可能不完整；"
+                    "本轮标记为未完成，可缩小任务或提高输出预算后重试。"
                 ),
             )
         if final_output is None:

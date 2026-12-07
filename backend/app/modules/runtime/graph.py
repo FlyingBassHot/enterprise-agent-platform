@@ -21,7 +21,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from app.core.config import get_settings
-from app.core.context import ContextEngine, ContextRequest
+from app.core.context import ContextEngine, ContextRequest, count_tokens
 from app.core.context.registry import get_context_inspector
 from app.core.contracts import (
     AgentSnapshot,
@@ -52,6 +52,7 @@ from app.modules.runtime.context import (
     LLMCallRecord,
     accumulate_usage,
     completion_feedback,
+    enforce_hard_input_limit,
     enforce_token_budget,
     mask_arguments,
     model_profile_from_resolver,
@@ -78,6 +79,25 @@ _WEB_CITATION_TOOLS = frozenset({"platform_web_search", "platform_web_fetch"})
 _MAX_WEB_CITATIONS = 20
 _MAX_EVENT_OUTPUT_CHARS = 4000
 _MAX_THINKING_EVENT_CHARS = 4000
+
+
+def _classify_model_failure(error: str | None, finish_reason: str) -> str:
+    text = (error or "").lower()
+    if "timed out" in text or "timeout" in text:
+        return "provider_timeout"
+    if "429" in text or "rate limit" in text:
+        return "provider_429"
+    if any(code in text for code in ("500", "502", "503", "504")):
+        return "provider_5xx"
+    if "context" in text and any(
+        token in text for token in ("length", "maximum", "too long", "token")
+    ):
+        return "context_overflow"
+    if finish_reason in {"length", "max_tokens"}:
+        return "length"
+    if "empty stream" in text:
+        return "provider_empty_stream"
+    return "provider_error"
 
 
 def _thinking_chunks(
@@ -390,6 +410,13 @@ def build_agent_graph(
         base_reasoning_effort = str(
             resolved_extra.get("reasoning_effort") or ""
         ).strip().lower()
+        allowed_efforts = {
+            str(item).strip().lower()
+            for item in (getattr(resolved, "reasoning_efforts", None) or [])
+            if str(item).strip()
+        }
+        if base_reasoning_effort and allowed_efforts and base_reasoning_effort not in allowed_efforts:
+            base_reasoning_effort = "low" if "low" in allowed_efforts else ""
         reasoning_effort = (
             "low"
             if state.get("reasoning_effort_retry")
@@ -414,6 +441,11 @@ def build_agent_graph(
         else:
             descriptors = [ToolDescriptor.model_validate(item) for item in stored]
         specs = [descriptor.to_spec() for descriptor in descriptors if descriptor.enabled]
+        tool_payloads = (
+            [spec.model_dump(exclude_none=True) for spec in specs]
+            if supports_tools
+            else []
+        )
 
         profile = model_profile_from_resolver(resolved, snapshot, settings)
         hard_input_limit = max(
@@ -422,6 +454,56 @@ def build_agent_graph(
             - profile.max_output_tokens
             - max(profile.reserve_tokens, profile.safety_margin),
         )
+        if hard_input_limit <= 0:
+            await sink.emit(
+                "context_overflow",
+                {
+                    "reason": "no_input_budget",
+                    "context_window": profile.context_window,
+                    "max_output_tokens": profile.max_output_tokens,
+                    "reserve_tokens": max(
+                        profile.reserve_tokens, profile.safety_margin
+                    ),
+                },
+            )
+            return {
+                "error": (
+                    "context_overflow: model window leaves no input budget "
+                    f"(context={profile.context_window}, "
+                    f"output={profile.max_output_tokens}, "
+                    f"reserve={max(profile.reserve_tokens, profile.safety_margin)})"
+                ),
+                "steps": steps,
+                "pending_tool_calls": [],
+                "final_output": None,
+                "stop_reason": "context_overflow",
+            }
+        protocol_tokens = (
+            count_tokens(json.dumps(tool_payloads, ensure_ascii=False, default=str))
+            if tool_payloads
+            else 0
+        )
+        message_budget = hard_input_limit - protocol_tokens
+        if message_budget <= 0:
+            await sink.emit(
+                "context_overflow",
+                {
+                    "reason": "tool_schema_overhead",
+                    "context_window": profile.context_window,
+                    "token_budget": hard_input_limit,
+                    "tool_tokens": protocol_tokens,
+                },
+            )
+            return {
+                "error": (
+                    "context_overflow: tool schemas consume the input budget "
+                    f"({protocol_tokens} >= {hard_input_limit})"
+                ),
+                "steps": steps,
+                "pending_tool_calls": [],
+                "final_output": None,
+                "stop_reason": "context_overflow",
+            }
         # The catalog's requested output may be larger than the window allows;
         # use the same clamped value for the provider call and the budget.
         model_max_tokens = min(
@@ -436,19 +518,19 @@ def build_agent_graph(
         # result trimming. It replaces the checkpoint transcript so a tool
         # loop does not pay for the same summary on every step.
         compaction_usage: dict[str, int] = {}
-        if hard_input_limit > 0:
+        if message_budget > 0:
             reserve_tokens = min(
-                DEFAULT_RESERVE_TOKENS, max(1024, hard_input_limit // 4)
+                DEFAULT_RESERVE_TOKENS, max(512, message_budget // 4)
             )
             keep_recent_tokens = min(
-                DEFAULT_KEEP_RECENT_TOKENS, max(512, hard_input_limit // 2)
+                DEFAULT_KEEP_RECENT_TOKENS, max(256, message_budget // 2)
             )
             compaction_config = CompactionConfig(
                 reserve_tokens=reserve_tokens,
                 keep_recent_tokens=keep_recent_tokens,
-                summary_max_tokens=min(2048, max(256, hard_input_limit // 4)),
+                summary_max_tokens=min(2048, max(256, message_budget // 4)),
             )
-            compaction_window = hard_input_limit + reserve_tokens
+            compaction_window = message_budget + reserve_tokens
             if should_compact(
                 messages,
                 context_window=compaction_window,
@@ -491,7 +573,7 @@ def build_agent_graph(
                             "tokens_after": summary_result.tokens_after,
                             "summarized_messages": summary_result.summarized_messages,
                             "kept_messages": summary_result.kept_messages,
-                            "token_budget": hard_input_limit,
+                            "token_budget": message_budget,
                             "usage": summary_result.usage,
                         },
                     )
@@ -501,7 +583,7 @@ def build_agent_graph(
                         {
                             "mode": "deterministic_fallback",
                             "step": steps,
-                            "token_budget": hard_input_limit,
+                            "token_budget": message_budget,
                             "reason": compaction_error or "summary_not_smaller",
                         },
                     )
@@ -536,7 +618,7 @@ def build_agent_graph(
         )
         fitted_dicts, tokens_saved = enforce_token_budget(
             [message.model_dump(exclude_none=True) for message in chat_messages],
-            budget_tokens=hard_input_limit,
+            budget_tokens=message_budget,
             keep_recent=int(settings.context_keep_recent_messages),
         )
         if tokens_saved > 0:
@@ -546,16 +628,51 @@ def build_agent_graph(
                     "chars_saved": 0,
                     "budget_chars": int(settings.context_char_budget),
                     "tokens_saved": tokens_saved,
-                    "token_budget": hard_input_limit,
+                    "token_budget": message_budget,
                     "messages": len(chat_messages),
                 },
             )
+        hard_fitted, dropped_messages = enforce_hard_input_limit(
+            fitted_dicts, budget_tokens=message_budget
+        )
+        if hard_fitted is None:
+            await sink.emit(
+                "context_overflow",
+                {
+                    "reason": "mandatory_messages_exceed_budget",
+                    "context_window": profile.context_window,
+                    "token_budget": message_budget,
+                    "tool_tokens": protocol_tokens,
+                    "messages": len(fitted_dicts),
+                },
+            )
+            return {
+                "error": (
+                    "context_overflow: mandatory system/user messages exceed "
+                    f"the {message_budget}-token input budget"
+                ),
+                "steps": steps,
+                "pending_tool_calls": [],
+                "final_output": None,
+                "stop_reason": "context_overflow",
+            }
+        if dropped_messages:
+            await sink.emit(
+                "context_hard_trimmed",
+                {
+                    "dropped_messages": dropped_messages,
+                    "token_budget": message_budget,
+                    "tool_tokens": protocol_tokens,
+                },
+            )
+        fitted_dicts = hard_fitted
         bundle = ContextEngine(
             settings=settings, inspector=get_context_inspector()
         ).build(
             ContextRequest(
                 model=profile,
                 mandatory_messages=fitted_dicts,
+                tools=tool_payloads,
                 execution_id=execution_id,
             )
         )
@@ -576,7 +693,11 @@ def build_agent_graph(
             int(compaction_usage.get("completion_tokens", 0)),
             int(compaction_usage.get("total_tokens", 0)),
         )
-        usage_before = dict(usage)
+        call_usage: dict[str, int] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         finish_reason = "stop"
@@ -640,8 +761,14 @@ def build_agent_graph(
                         await close_reasoning()
                         finish_reason = event.finish_reason or finish_reason
                         call_completion_tokens = event.usage.completion_tokens
+                        call_usage = accumulate_usage(
+                            call_usage,
+                            event.usage.prompt_tokens,
+                            event.usage.completion_tokens,
+                            event.usage.total_tokens,
+                        )
                         usage = accumulate_usage(
-                            state.get("usage", {}),
+                            usage,
                             event.usage.prompt_tokens,
                             event.usage.completion_tokens,
                             event.usage.total_tokens,
@@ -653,24 +780,21 @@ def build_agent_graph(
         except Exception as exc:  # noqa: BLE001 - model errors surface as failed executions
             error = f"model call failed: {exc}"
 
+        failure_kind = _classify_model_failure(error, finish_reason) if error else None
         latency_ms = int((time.perf_counter() - started) * 1000)
         await sink.record_llm_call(
             LLMCallRecord(
                 model_config_id=model_config_id,
                 provider=provider,
                 model=model_name,
-                prompt_tokens=usage.get("prompt_tokens", 0),
-                completion_tokens=usage.get("completion_tokens", 0),
-                total_tokens=usage.get("total_tokens", 0),
+                prompt_tokens=call_usage["prompt_tokens"],
+                completion_tokens=call_usage["completion_tokens"],
+                total_tokens=call_usage["total_tokens"],
                 latency_ms=latency_ms,
                 status="failed" if error else "success",
                 error=error,
             )
         )
-        call_usage = {
-            key: max(0, int(usage.get(key, 0)) - int(usage_before.get(key, 0)))
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-        }
         await sink.emit(
             "llm_call_completed",
             {
@@ -684,8 +808,55 @@ def build_agent_graph(
                 "duration_ms": latency_ms,
                 "status": "failed" if error else "success",
                 "error": error,
+                "failure_kind": failure_kind,
             },
         )
+        if error and failure_kind:
+            await sink.emit(
+                "model_call_failed",
+                {
+                    "step": steps,
+                    "failure_kind": failure_kind,
+                    "error": error[:500],
+                },
+            )
+            attempts = int(state.get("model_retry_attempts", 0) or 0)
+            retryable = failure_kind in {
+                "provider_5xx",
+                "provider_429",
+                "provider_timeout",
+            }
+            if (
+                retryable
+                and attempts < 2
+                and not text_parts
+                and not tool_calls
+                and reasoning_chars == 0
+            ):
+                delay = min(2.0, 0.5 * (2**attempts))
+                await sink.emit(
+                    "model_retry",
+                    {
+                        "step": steps,
+                        "attempt": attempts + 1,
+                        "max_attempts": 2,
+                        "failure_kind": failure_kind,
+                        "delay_ms": int(delay * 1000),
+                    },
+                )
+                await asyncio.sleep(delay)
+                return {
+                    "messages": messages,
+                    "steps": steps,
+                    "error": None,
+                    "pending_tool_calls": [],
+                    "final_output": None,
+                    "stop_reason": None,
+                    "usage": usage,
+                    "empty_response_retry": True,
+                    "model_retry_attempts": attempts + 1,
+                }
+            error = f"{failure_kind}: {error}"
 
         text = "".join(text_parts)
         if not tool_calls and not supports_tools:
@@ -787,6 +958,25 @@ def build_agent_graph(
                 "pending_tool_calls": [],
                 "final_output": text or None,
                 "stop_reason": "output_truncated",
+                "usage": usage,
+                "empty_response_retry": False,
+            }
+        length_stop = (
+            finish_reason in {"length", "max_tokens"}
+            and bool(text or tool_calls)
+        )
+        if length_stop:
+            # A length stop is never a successful completion. Preserve the
+            # partial text for resumability, but do not execute tool calls
+            # whose semantics may have been cut even if their JSON parsed.
+            messages.append({"role": "assistant", "content": text})
+            return {
+                "messages": messages,
+                "steps": steps + 1,
+                "error": None,
+                "pending_tool_calls": [],
+                "final_output": text or None,
+                "stop_reason": "length",
                 "usage": usage,
                 "empty_response_retry": False,
             }
@@ -1521,6 +1711,7 @@ def build_agent_graph(
             "token_budget",
             "empty_response",
             "output_truncated",
+            "length",
         }:
             # A truncated/empty answer is not a completion claim: keep the
             # reason and do not spend a verification retry on it.

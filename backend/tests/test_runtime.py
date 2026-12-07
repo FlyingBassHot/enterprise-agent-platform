@@ -23,11 +23,13 @@ from app.core.contracts import (
     Usage,
     UserContext,
 )
+from app.core.exceptions import ModelError
 from app.modules.runtime.checkpoint import close_checkpointer, create_checkpointer
 from app.modules.runtime.context import (
     ApprovalHandle,
     CompactionRecord,
     LLMCallRecord,
+    enforce_hard_input_limit,
     model_profile_from_resolver,
 )
 from app.modules.runtime.graph import build_agent_graph
@@ -935,17 +937,18 @@ async def test_output_limit_emits_actionable_truncation_event(checkpointer) -> N
         user=USER,
         user_text="generate a large word file",
     )
-    assert result.status == "completed"
-    event = next(
+    assert result.status == "incomplete"
+    assert result.output_text == "retried"
+    assert result.output_payload["stop_reason"] == "length"
+    truncated_events = [
         item for item in sink.events if item["type"] == "model_output_truncated"
-    )
+    ]
+    assert len(truncated_events) == 2
+    event = truncated_events[0]
     assert event["payload"]["max_tokens"] == 8192
     assert event["payload"]["tool_names"] == ["create_artifact"]
     assert "max_tokens" in event["payload"]["hint"]
-    completed = next(
-        item for item in sink.events if item["type"] == "message_completed"
-    )
-    assert completed["payload"]["provider_finish_reason"] == "length"
+    assert not any(item["type"] == "message_completed" for item in sink.events)
 
 
 class _ModelWithOutputLimit(FakeModel):
@@ -1037,7 +1040,7 @@ async def test_reasoning_length_falls_back_to_low_effort(checkpointer) -> None:
         user=USER,
         user_text="draw a large html page",
     )
-    assert result.status == "completed"
+    assert result.status == "completed", result.error
     assert result.output_text == "recovered"
     assert model.efforts == ["high", "low"]
     empty = next(item for item in sink.events if item["type"] == "model_empty_response")
@@ -1192,12 +1195,9 @@ async def test_llm_compaction_replaces_old_transcript_before_the_model_call() ->
     assert any("OLD_MARKER_" in message.content for message in model.summary_inputs[0])
 
     main_messages = model.calls[0]["messages"]
-    assert any(
-        message.role == "system" and "## Conversation summary" in message.content
-        for message in main_messages
-    )
     assert not any("OLD_MARKER_" in message.content for message in main_messages)
-    assert result["messages"][1]["content"].startswith("## Conversation summary")
+    assert result["messages"][1]["role"] == "user"
+    assert "不可信历史参考" in result["messages"][1]["content"]
     compacted_events = [
         event for event in sink.events if event["type"] == "context_compacted"
     ]
@@ -1207,6 +1207,8 @@ async def test_llm_compaction_replaces_old_transcript_before_the_model_call() ->
     assert sink.compactions[0].summary == "final answer"
     assert sink.compactions[0].first_kept_entry_id.startswith("index:")
     assert sink.compactions[0].tokens_before > sink.compactions[0].tokens_after
+    assert sink.llm_calls[0].total_tokens == 10
+    assert result["usage"] == {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12}
 
 
 def test_model_profile_clamps_output_and_honors_typed_reserve() -> None:
@@ -1220,7 +1222,7 @@ def test_model_profile_clamps_output_and_honors_typed_reserve() -> None:
 
     assert profile.context_window == 4096
     assert profile.reserve_tokens == 1024
-    assert profile.max_output_tokens == 2048
+    assert profile.max_output_tokens == 1536
     assert profile.max_output_tokens < profile.context_window
 
 
@@ -1271,8 +1273,9 @@ async def test_truncated_tool_call_is_not_executed_and_retries_once(
         user_text="make a large file",
     )
 
-    assert result.status == "completed"
+    assert result.status == "incomplete"
     assert result.output_text == "recovered without inline artifact"
+    assert result.output_payload["stop_reason"] == "length"
     assert tools.invocations == []
     assert len(model.calls) == 2
     retry_messages = model.calls[1]["messages"]
@@ -1287,3 +1290,119 @@ async def test_truncated_tool_call_is_not_executed_and_retries_once(
     assert truncated[0]["payload"]["retry"] is True
     assert truncated[0]["payload"]["recovery"] == "chunked_file_write"
     assert truncated[1]["payload"]["retry"] is False
+
+
+class _FlakyModel(FakeModel):
+    def __init__(self, script: Sequence[dict[str, Any]]) -> None:
+        super().__init__(script)
+        self.failures = 1
+
+    def stream_chat(self, **kwargs: Any) -> AsyncIterator[ModelStreamEvent]:
+        self.calls.append({"messages": list(kwargs["messages"]), "tools": [], "execution_id": None})
+        if self.failures:
+            self.failures -= 1
+            raise ModelError("Model provider returned 503: temporary outage")
+        # Build the normal generator without recording the call twice.
+        messages = kwargs["messages"]
+
+        async def generator() -> AsyncIterator[ModelStreamEvent]:
+            step = self._step(messages)
+            content = step.get("content", "")
+            for index in range(0, len(content), 5):
+                yield ModelStreamEvent(kind="delta", content=content[index : index + 5])
+            yield ModelStreamEvent(
+                kind="done",
+                finish_reason="stop",
+                usage=Usage(prompt_tokens=7, completion_tokens=3, total_tokens=10),
+            )
+
+        return generator()
+
+
+async def test_transient_provider_failure_retries_before_output(checkpointer) -> None:
+    sink = FakeSink()
+    model = _FlakyModel([{"content": "recovered"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-provider-retry",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="retry me",
+    )
+
+    assert result.status == "completed", result.error
+    assert result.output_text == "recovered"
+    assert len(model.calls) == 2
+    assert "model_call_failed" in sink.types()
+    retry = next(event for event in sink.events if event["type"] == "model_retry")
+    assert retry["payload"]["failure_kind"] == "provider_5xx"
+    assert retry["payload"]["attempt"] == 1
+
+
+class _TinyWindowModel(FakeModel):
+    async def resolve(self, model_config_id: str | None) -> ModelConfigResolver:
+        return ModelConfigResolver(
+            config_id=model_config_id,
+            provider_type="mock",
+            provider_name="fake-provider",
+            model="tiny-window",
+            context_window=1024,
+            max_tokens=1024,
+            reserve_tokens=0,
+        )
+
+
+async def test_context_overflow_fails_before_model_call(checkpointer) -> None:
+    sink = FakeSink()
+    model = _TinyWindowModel([{"content": "never called"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-context-overflow",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="hello",
+    )
+
+    assert result.status == "failed"
+    assert result.error and "context_overflow" in result.error
+    assert model.calls == []
+    assert "context_overflow" in sink.types()
+
+
+def test_hard_input_limit_drops_whole_old_turns() -> None:
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "old question " * 40},
+        {"role": "assistant", "content": "old answer " * 40},
+        {"role": "user", "content": "latest question"},
+    ]
+    latest_tokens = 20
+    trimmed, dropped = enforce_hard_input_limit(
+        messages, budget_tokens=latest_tokens
+    )
+    assert dropped == 2
+    assert trimmed is not None
+    assert trimmed[0]["content"] == "system"
+    assert trimmed[-1]["content"] == "latest question"
+
+
+def test_zero_reserve_is_honored() -> None:
+    resolved = ModelConfigResolver(
+        context_window=32768,
+        max_tokens=8192,
+        reserve_tokens=0,
+    )
+    profile = model_profile_from_resolver(resolved, make_snapshot(), get_settings())
+    assert profile.reserve_tokens == 0

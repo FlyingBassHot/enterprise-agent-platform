@@ -216,3 +216,52 @@ async def test_health_rejects_html(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert ok is False
     assert "non-JSON" in message
+
+
+async def test_stream_estimates_usage_when_provider_omits_it(monkeypatch) -> None:
+    provider = _provider(
+        monkeypatch,
+        FakeResponse(
+            content_type="text/event-stream",
+            lines=(
+                'data: {"choices": [{"delta": {"content": "hello world"}}]}',
+                'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}',
+                "data: [DONE]",
+            ),
+        ),
+    )
+
+    events = [event async for event in provider.stream_chat(MESSAGES)]
+    done = next(event for event in events if event.kind == "done")
+    assert done.usage.prompt_tokens > 0
+    assert done.usage.completion_tokens > 0
+    assert done.usage.total_tokens == (
+        done.usage.prompt_tokens + done.usage.completion_tokens
+    )
+
+
+async def test_non_stream_uses_configured_reasoning_field(monkeypatch) -> None:
+    provider = _provider(
+        monkeypatch,
+        FakeResponse(
+            payload={
+                "choices": [
+                    {
+                        "message": {
+                            "content": "answer",
+                            "reasoning": "private trace",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+        ),
+    )
+    provider.resolved = provider.resolved.model_copy(
+        update={"reasoning_field": "reasoning"}
+    )
+
+    result = await provider.chat(MESSAGES)
+
+    assert result.message.content == "answer"
+    assert result.reasoning == "private trace"

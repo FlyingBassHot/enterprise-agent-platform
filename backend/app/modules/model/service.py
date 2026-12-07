@@ -44,10 +44,16 @@ def _validate_model_budget(params: dict, capabilities: dict) -> None:
 
     context_window = int(capabilities.get("context_window") or 32768)
     max_tokens = int(params.get("max_tokens") or 8192)
+    reserve_tokens = int(capabilities.get("reserve_tokens") or 0)
     if max_tokens >= context_window:
         raise ValidationError(
             "max_tokens must be smaller than context_window "
             f"({max_tokens} >= {context_window})"
+        )
+    if max_tokens + reserve_tokens >= context_window:
+        raise ValidationError(
+            "max_tokens + reserve_tokens must be smaller than context_window "
+            f"({max_tokens} + {reserve_tokens} >= {context_window})"
         )
 
 
@@ -99,15 +105,17 @@ class ModelService(ModelGateway):
         params = config.params or {}
         extra = {**(provider.extra or {}), **(config.extra or {})}
         capabilities = config.capabilities or {}
-        context_window = int(
-            capabilities.get("context_window")
-            or extra.get("context_window")
-            or 32768
-        )
+        context_window_value = capabilities.get("context_window")
+        if context_window_value is None:
+            context_window_value = extra.get("context_window")
+        context_window = int(context_window_value if context_window_value is not None else 32768)
         max_tokens = int(params.get("max_tokens", 8192))
         capability_output = capabilities.get("max_output_tokens")
         if capability_output:
             max_tokens = min(max_tokens, int(capability_output))
+        reserve_value = capabilities.get("reserve_tokens")
+        if reserve_value is None:
+            reserve_value = extra.get("reserve_tokens", 16384)
         return ModelConfigResolver(
             config_id=config.id,
             provider_type=provider.provider_type,
@@ -117,11 +125,7 @@ class ModelService(ModelGateway):
             temperature=float(params.get("temperature", 0.2)),
             max_tokens=max_tokens,
             context_window=context_window,
-            reserve_tokens=int(
-                capabilities.get("reserve_tokens")
-                or extra.get("reserve_tokens")
-                or 16384
-            ),
+            reserve_tokens=int(reserve_value),
             top_p=float(params.get("top_p", 1.0)),
             supports_tools=bool(capabilities.get("supports_tools", True)),
             supports_streaming=bool(capabilities.get("supports_streaming", True)),

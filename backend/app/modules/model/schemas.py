@@ -91,6 +91,14 @@ class ModelConfigCreate(BaseModel):
     def _validate_output_budget(self) -> ModelConfigCreate:
         if self.params.max_tokens >= self.capabilities.context_window:
             raise ValueError("params.max_tokens must be smaller than context_window")
+        if (
+            self.params.max_tokens + self.capabilities.reserve_tokens
+            >= self.capabilities.context_window
+        ):
+            raise ValueError(
+                "params.max_tokens + capabilities.reserve_tokens must be "
+                "smaller than context_window"
+            )
         return self
 
 
