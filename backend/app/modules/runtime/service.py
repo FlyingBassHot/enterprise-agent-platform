@@ -36,6 +36,7 @@ from app.core.logging import get_logger
 from app.modules.memory.service import MemoryService
 from app.modules.runtime.checkpoint import get_checkpointer
 from app.modules.runtime.context import (
+    MAX_TOOL_RESULT_CHARS_PER_PHASE,
     MEMORY_CONTEXT_TOKENS,
     AgentState,
     ExecutionSink,
@@ -236,6 +237,18 @@ class RuntimeService:
                 extra={"execution_id": execution_id},
             )
         profile = model_profile_from_resolver(resolved_model, snapshot, settings)
+        hard_input_tokens = max(
+            0,
+            profile.context_window
+            - profile.max_output_tokens
+            - max(profile.reserve_tokens, profile.safety_margin),
+        )
+        # Keep tool output well below the input budget. The two-chars-per-token
+        # factor is deliberately conservative for mixed Chinese/code output.
+        tool_result_budget_chars = max(
+            4_000,
+            min(MAX_TOOL_RESULT_CHARS_PER_PHASE, hard_input_tokens * 2),
+        )
 
         memory_hits: list[Any] = []
         memory_context = ""
@@ -511,6 +524,9 @@ class RuntimeService:
             "workspace_path": workspace_path,
             "workspace_writable": bool(workspace_path) and workspace_writable,
             "tool_call_counts": {},
+            "tool_result_chars": 0,
+            "tool_result_budget_chars": tool_result_budget_chars,
+            "file_versions": {},
             "empty_response_attempts": 0,
             "empty_response_retry": False,
             "reasoning_effort_retry": False,

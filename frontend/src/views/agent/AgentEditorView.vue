@@ -153,7 +153,13 @@ function scopeLabel(scope: string): string {
 
 function emptyConfig(): AgentConfig {
   return {
-    model: { config_id: '', temperature: 0.2, top_p: 1 },
+    model: {
+      config_id: '',
+      temperature: 0.2,
+      top_p: 1,
+      thinking_level: 'auto',
+      thinking_budget_tokens: null,
+    },
     prompt: { prompt_id: '', version_id: null, variables: {} },
     tools: [],
     knowledge_base_ids: [],
@@ -593,6 +599,19 @@ onMounted(async () => {
               :precision="2"
               class="full"
             />
+          </el-form-item>
+          <el-form-item label="Thinking Level">
+            <el-select v-model="config.model.thinking_level" class="full">
+              <el-option label="Auto（按阶段/模型默认）" value="auto" />
+              <el-option label="Off（不请求推理）" value="off" />
+              <el-option label="Low" value="low" />
+              <el-option label="Medium" value="medium" />
+              <el-option label="High" value="high" />
+              <el-option label="Max" value="max" />
+            </el-select>
+            <div class="inline-hint muted">
+              Plan 阶段会自动使用 Low；Build/Verify 使用此处设置。
+            </div>
           </el-form-item>
         </div>
       </div>

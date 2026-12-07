@@ -155,6 +155,8 @@ class AgentService:
                 "config_id": config.model.config_id,
                 "temperature": config.model.temperature,
                 "top_p": config.model.top_p,
+                "thinking_level": config.model.thinking_level,
+                "thinking_budget_tokens": config.model.thinking_budget_tokens,
             },
             system_prompt=resolved.system_prompt,
             task_prompt=resolved.task_prompt,

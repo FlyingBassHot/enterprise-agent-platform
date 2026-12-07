@@ -1,0 +1,120 @@
+"""Read-before-write guard for workspace file tools.
+
+The guard is state-based and platform-owned: it tracks the hash observed by the
+runtime after a successful read/write. It intentionally sits in front of tool
+execution so a write cannot be approved or dispatched before the transcript has
+seen the current file.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+READ_TOOL = "platform_read_file"
+WRITE_TOOLS = frozenset(
+    {
+        "platform_write_file",
+        "platform_replace_in_file",
+        "platform_delete_file",
+    }
+)
+
+
+def relative_workspace_path(raw: Any) -> str | None:
+    value = str(raw or "").replace("\\", "/").strip()
+    if not value or value.startswith("/"):
+        return None
+    path = PurePosixPath(value)
+    parts = [part for part in path.parts if part not in {"", "."}]
+    if not parts or any(part == ".." for part in parts):
+        return None
+    return PurePosixPath(*parts).as_posix()
+
+
+def file_digest(root: Path, relative: str) -> str | None:
+    target = root / Path(*PurePosixPath(relative).parts)
+    try:
+        resolved = target.resolve()
+        resolved.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    if not resolved.is_file():
+        return None
+    try:
+        return hashlib.sha256(resolved.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def check_write(
+    *,
+    workspace_path: str | None,
+    tool_name: str,
+    arguments: dict[str, Any],
+    versions: dict[str, str],
+) -> tuple[str | None, str | None]:
+    """Return ``(relative_path, reason)``; reason is set when write is blocked."""
+
+    if not workspace_path or tool_name not in WRITE_TOOLS:
+        return None, None
+    relative = relative_workspace_path(arguments.get("path"))
+    if relative is None:
+        return None, "path must be a relative path inside the workspace"
+    root = Path(workspace_path).resolve()
+    target = root / Path(*PurePosixPath(relative).parts)
+    try:
+        target.resolve().relative_to(root)
+    except (OSError, ValueError):
+        return relative, "path is outside the workspace"
+    if not target.exists():
+        return relative, None
+    if target.is_dir() and tool_name == "platform_delete_file":
+        # Directory deletion is covered by the approval floor; a file read
+        # cannot observe a directory tree's version.
+        return relative, None
+    observed = versions.get(relative)
+    current = file_digest(root, relative)
+    if observed is None:
+        return relative, "file exists but has not been read; call platform_read_file first"
+    if current is None:
+        return relative, "file disappeared or is not a regular file"
+    if current != observed:
+        return relative, "file changed since it was read; read it again before writing"
+    return relative, None
+
+
+def record_success(
+    *,
+    workspace_path: str | None,
+    tool_name: str,
+    arguments: dict[str, Any],
+    versions: dict[str, str],
+) -> dict[str, str]:
+    """Update the observed-version map after a successful file tool call."""
+
+    if not workspace_path:
+        return versions
+    relative = relative_workspace_path(arguments.get("path"))
+    if relative is None:
+        return versions
+    if tool_name == READ_TOOL or tool_name in WRITE_TOOLS:
+        digest = file_digest(Path(workspace_path).resolve(), relative)
+        updated = dict(versions)
+        if digest is None:
+            updated.pop(relative, None)
+        else:
+            updated[relative] = digest
+        return updated
+    return versions
+
+
+__all__ = [
+    "READ_TOOL",
+    "WRITE_TOOLS",
+    "check_write",
+    "file_digest",
+    "record_success",
+    "relative_workspace_path",
+]

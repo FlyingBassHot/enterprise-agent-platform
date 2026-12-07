@@ -173,6 +173,8 @@ class FakeModel:
         tools: Sequence[ToolSpec] = (),
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+        thinking_budget_tokens: int | None = None,
         execution_id: str | None = None,
     ) -> AsyncIterator[ModelStreamEvent]:
         self.calls.append(
@@ -181,6 +183,8 @@ class FakeModel:
                 "tools": [tool.name for tool in tools],
                 "execution_id": execution_id,
                 "max_tokens": max_tokens,
+                "reasoning_effort": reasoning_effort,
+                "thinking_budget_tokens": thinking_budget_tokens,
             }
         )
 
@@ -1671,3 +1675,112 @@ async def test_plan_build_phase_blocks_writes_until_handoff(checkpointer) -> Non
         event for event in sink.events if event["type"] == "execution_phase_changed"
     ]
     assert [event["payload"]["to"] for event in handoff] == ["plan", "build"]
+
+
+async def test_plan_phase_uses_low_reasoning_and_build_uses_agent_level(checkpointer) -> None:
+    sink = FakeSink()
+    model = FakeModel([{"content": "plan"}, {"content": "built"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-thinking-plan",
+        snapshot=make_snapshot(
+            strategy="plan_build",
+            model={"config_id": None, "thinking_level": "high"},
+        ),
+        user=USER,
+        user_text="build it",
+    )
+
+    assert result.status == "completed", result.error
+    assert [call["reasoning_effort"] for call in model.calls] == ["low", "high"]
+
+
+async def test_unsupported_thinking_level_downgrades_and_emits_event(checkpointer) -> None:
+    class _LowOnlyModel(FakeModel):
+        async def resolve(self, model_config_id: str | None) -> ModelConfigResolver:
+            return ModelConfigResolver(
+                config_id=model_config_id or "cccccccc-cccc-cccc-cccc-cccccccccccc",
+                provider_type="mock",
+                provider_name="fake-provider",
+                model="fake-model",
+                reasoning_efforts=["low"],
+            )
+
+    sink = FakeSink()
+    model = _LowOnlyModel([{"content": "done"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-thinking-downgrade",
+        snapshot=make_snapshot(
+            model={"config_id": None, "thinking_level": "high"},
+        ),
+        user=USER,
+        user_text="answer",
+    )
+
+    assert result.status == "completed", result.error
+    assert model.calls[0]["reasoning_effort"] == "low"
+    downgraded = [
+        event for event in sink.events if event["type"] == "model_capability_downgraded"
+    ]
+    assert len(downgraded) == 1
+    assert downgraded[0]["payload"]["requested"] == "high"
+    assert downgraded[0]["payload"]["selected"] == "low"
+
+
+async def test_phase_tool_result_budget_bounds_many_results(checkpointer) -> None:
+    class _HugeTools(FakeTools):
+        async def execute(self, invocation, user):
+            self.invocations.append(invocation)
+            return ToolExecutionResult(
+                ok=True,
+                status="success",
+                output="x" * 30_000,
+                duration_ms=1,
+            )
+
+    sink = FakeSink()
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {"name": "echo", "arguments": {"n": index}} for index in range(4)
+                ]
+            },
+            {"content": "done"},
+        ]
+    )
+    tools = _HugeTools([make_tool("echo")])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-tool-budget",
+        snapshot=make_snapshot(tool_names=["echo"]),
+        user=USER,
+        user_text="run the tools",
+    )
+
+    assert result.status == "completed", result.error
+    assert any(event["type"] == "tool_result_budget_exceeded" for event in sink.events)
+    second_messages = model.calls[1]["messages"]
+    injected = sum(
+        len(message.content) for message in second_messages if message.role == "tool"
+    )
+    assert injected <= 60_000

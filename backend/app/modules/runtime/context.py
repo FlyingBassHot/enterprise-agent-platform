@@ -36,6 +36,9 @@ from app.modules.runtime.platform_prompt import PLATFORM_KERNEL_PROMPT
 PLAN_REMINDER_FLAG = "_plan_reminder"
 
 MAX_TOOL_RESULT_CHARS = 20_000
+# Per-phase aggregate budget for tool results. One call is already bounded;
+# this prevents many calls from collectively flooding the context window.
+MAX_TOOL_RESULT_CHARS_PER_PHASE = 60_000
 
 # Long-term memory shares one 600-token soft limit across every scope. The
 # rendered block (title included) must stay within it; the context engine's
@@ -99,6 +102,11 @@ class AgentState(TypedDict, total=False):
     verification_attempts: int
     # Per-signature execution counts; the third identical call is refused.
     tool_call_counts: dict[str, int]
+    # Aggregate tool-result characters injected during the current phase.
+    tool_result_chars: int
+    tool_result_budget_chars: int
+    # Relative workspace path -> sha256 observed after a read/write.
+    file_versions: dict[str, str]
     # Empty model responses get one corrective retry, never a verification loop.
     empty_response_attempts: Annotated[int, _last_update]
     empty_response_retry: Annotated[bool, _last_update]
@@ -965,6 +973,26 @@ def truncate_tool_output(output: Any) -> str:
     return text
 
 
+def truncate_tool_output_to_budget(text: str, remaining: int) -> tuple[str, bool]:
+    """Bound one tool result by the remaining phase budget.
+
+    Keeps the head and tail so structured errors at either end remain visible;
+    the injected string never exceeds ``remaining`` characters.
+    """
+
+    if remaining <= 0:
+        return "[tool result omitted: phase tool-result budget exhausted]", True
+    if len(text) <= remaining:
+        return text, False
+    marker = "\n…[phase tool-result budget reached; result truncated]\n"
+    if remaining <= len(marker) + 200:
+        return marker[:remaining], True
+    keep = remaining - len(marker)
+    head = max(0, keep * 2 // 3)
+    tail = max(0, keep - head)
+    return text[:head] + marker + (text[-tail:] if tail else ""), True
+
+
 def accumulate_usage(
     usage: dict[str, int], prompt_tokens: int, completion_tokens: int, total_tokens: int
 ) -> dict[str, int]:
@@ -990,6 +1018,8 @@ __all__ = [
     "ExecutionSink",
     "LLMCallRecord",
     "EventRecord",
+    "MAX_TOOL_RESULT_CHARS",
+    "MAX_TOOL_RESULT_CHARS_PER_PHASE",
     "MEMORY_BLOCK_TITLE",
     "MEMORY_CONTEXT_TOKENS",
     "accumulate_usage",
@@ -1003,5 +1033,6 @@ __all__ = [
     "render_template",
     "render_user_text",
     "to_chat_messages",
+    "truncate_tool_output_to_budget",
     "truncate_tool_output",
 ]

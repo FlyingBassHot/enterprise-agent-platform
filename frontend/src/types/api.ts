@@ -60,6 +60,7 @@ export interface ModelCapabilities {
   reasoning_efforts: string[]
   reasoning_field: string
   thinking_format: 'none' | 'reasoning_content' | 'think_tags'
+  thinking_budget_field: string
   reserve_tokens: number
 }
 
@@ -137,6 +138,8 @@ export interface AgentModelBinding {
   config_id: string
   temperature: number
   top_p: number
+  thinking_level?: 'auto' | 'off' | 'low' | 'medium' | 'high' | 'max'
+  thinking_budget_tokens?: number | null
 }
 
 export interface AgentPromptBinding {

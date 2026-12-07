@@ -135,6 +135,13 @@ flowchart TD
 - 请求档位不在模型能力内时，降级到最近的可用档位并发 `model_capability_downgraded`。
 - Provider 支持 budget 时传 budget；不支持时只传 effort，不伪造参数。
 
+**已实现（Phase B）：**
+
+- Agent 绑定与快照增加 `thinking_level` / `thinking_budget_tokens`
+- Plan 阶段强制 low；Build/Verify 支持 auto/off/low/medium/high/max
+- 不在能力列表内时选择最近档位并发出 `model_capability_downgraded`
+- 模型能力增加 `thinking_budget_field`；只有配置了该字段才发送 budget，避免向不支持的服务商伪造参数
+
 **验收：**
 
 - 模型能力为 `reasoning_efforts=[]` 时不发送 reasoning 参数。
@@ -160,6 +167,13 @@ flowchart TD
 - 工具事件记录原始大小、注入大小、截断原因。
 - 重复工具结果使用内容 hash 去重，避免同一错误反复占用预算。
 
+**已实现（Phase C）：**
+
+- 工具结果在单次 20k 截断之外，增加当前阶段的聚合字符预算
+- 预算按模型输入窗口动态计算，默认上限 60k 字符
+- 超出预算保留头尾并发出 `tool_result_budget_exceeded`
+- 阶段切换时重置预算
+
 **验收：**
 
 - 单次 1MB 工具输出不会进入模型上下文。
@@ -184,6 +198,13 @@ flowchart TD
   - 新文件：允许创建
 - Agent 可通过配置显式关闭保护，但平台默认开启。
 - 事件：`file_write_blocked {path, reason}`。
+
+**已实现（Phase D）：**
+
+- Runtime 记录已观察到的相对路径与 SHA256
+- `platform_write_file` / `platform_replace_in_file` / `platform_delete_file` 执行前校验
+- 未读、外部改动、路径越界返回 `file_write_blocked`
+- 新建文件允许；目录删除继续走审批，不要求文件级 read
 
 **验收：**
 
@@ -226,7 +247,7 @@ flowchart TD
 ## 4. 实施顺序
 
 ```text
-Phase A  Plan/Build/Verify        ← 本次
+Phase A  Plan/Build/Verify        ← 已完成
    ↓
 Phase B  Thinking Budget
    ↓

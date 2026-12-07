@@ -135,6 +135,9 @@ class ModelService(ModelGateway):
                 capabilities.get("reasoning_field") or "reasoning_content"
             ),
             thinking_format=str(capabilities.get("thinking_format") or "none"),
+            thinking_budget_field=str(
+                capabilities.get("thinking_budget_field") or ""
+            ),
             extra=extra,
         )
 
@@ -163,6 +166,7 @@ class ModelService(ModelGateway):
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        thinking_budget_tokens: int | None = None,
         execution_id: str | None = None,
     ) -> ChatResult:
         provider = await self._provider_instance(model_config_id)
@@ -172,6 +176,7 @@ class ModelService(ModelGateway):
             temperature=temperature,
             max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,
+            thinking_budget_tokens=thinking_budget_tokens,
         )
 
     async def stream_chat(
@@ -183,6 +188,7 @@ class ModelService(ModelGateway):
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        thinking_budget_tokens: int | None = None,
         execution_id: str | None = None,
     ) -> AsyncIterator[ModelStreamEvent]:
         provider = await self._provider_instance(model_config_id)
@@ -192,6 +198,7 @@ class ModelService(ModelGateway):
             temperature=temperature,
             max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,
+            thinking_budget_tokens=thinking_budget_tokens,
         ):
             yield event
 

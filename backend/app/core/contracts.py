@@ -117,6 +117,7 @@ class ModelConfigResolver(BaseModel):
     reasoning_efforts: list[str] = Field(default_factory=list)
     reasoning_field: str = "reasoning_content"
     thinking_format: str = "none"
+    thinking_budget_field: str = ""
     temperature: float = 0.2
     max_tokens: int = 8192
     context_window: int | None = None
@@ -135,6 +136,7 @@ class ModelGateway(Protocol):
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        thinking_budget_tokens: int | None = None,
         execution_id: str | None = None,
     ) -> ChatResult: ...
 
@@ -147,6 +149,7 @@ class ModelGateway(Protocol):
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        thinking_budget_tokens: int | None = None,
         execution_id: str | None = None,
     ) -> AsyncIterator[ModelStreamEvent]: ...
 
@@ -186,6 +189,10 @@ class AgentModelSettings(BaseModel):
     temperature: float = 0.2
     # Kept out of the Agent snapshot; the model config owns max_tokens.
     top_p: float = 1.0
+    # auto keeps provider/default behavior (and phase defaults only for
+    # plan_build); explicit levels apply to Build/Verify.
+    thinking_level: str = "auto"
+    thinking_budget_tokens: int | None = None
 
 
 class AgentSnapshot(BaseModel):

@@ -12,6 +12,8 @@ class AgentModelBinding(BaseModel):
     # max_tokens is a model parameter (model_configs.params.max_tokens), not
     # part of the immutable Agent identity.  Runtime resolves it per call.
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
+    thinking_level: Literal["auto", "off", "low", "medium", "high", "max"] = "auto"
+    thinking_budget_tokens: int | None = Field(default=None, ge=256, le=131072)
 
 
 class PromptBinding(BaseModel):

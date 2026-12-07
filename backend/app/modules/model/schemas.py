@@ -63,6 +63,9 @@ class ModelCapabilities(BaseModel):
     )
     reasoning_field: str = Field(default="reasoning_content", min_length=1, max_length=64)
     thinking_format: Literal["none", "reasoning_content", "think_tags"] = "none"
+    # Optional top-level request field for providers that accept a token
+    # budget (for example ``thinking_budget``). Empty means never send one.
+    thinking_budget_field: str = Field(default="", max_length=64)
     reserve_tokens: int = Field(default=16384, ge=0, le=1_000_000)
 
     @model_validator(mode="after")

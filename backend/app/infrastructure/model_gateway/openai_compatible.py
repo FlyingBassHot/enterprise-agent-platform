@@ -43,6 +43,7 @@ class OpenAICompatibleProvider(BaseModelProvider):
         max_tokens: int | None,
         stream: bool,
         reasoning_effort: str | None = None,
+        thinking_budget_tokens: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.resolved.model,
@@ -59,6 +60,9 @@ class OpenAICompatibleProvider(BaseModelProvider):
         effort = reasoning_effort or self.resolved.extra.get("reasoning_effort")
         if effort:
             payload["reasoning_effort"] = str(effort)
+        budget_field = self.resolved.thinking_budget_field
+        if thinking_budget_tokens and budget_field:
+            payload[budget_field] = int(thinking_budget_tokens)
         if tools:
             payload["tools"] = [tool.to_provider() for tool in tools]
             payload["tool_choice"] = "auto"
@@ -72,10 +76,12 @@ class OpenAICompatibleProvider(BaseModelProvider):
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        thinking_budget_tokens: int | None = None,
     ) -> ChatResult:
         payload = self._payload(
             messages, tools, temperature, max_tokens, stream=False,
             reasoning_effort=reasoning_effort,
+            thinking_budget_tokens=thinking_budget_tokens,
         )
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
@@ -137,10 +143,12 @@ class OpenAICompatibleProvider(BaseModelProvider):
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        thinking_budget_tokens: int | None = None,
     ) -> AsyncIterator[ModelStreamEvent]:
         payload = self._payload(
             messages, tools, temperature, max_tokens, stream=True,
             reasoning_effort=reasoning_effort,
+            thinking_budget_tokens=thinking_budget_tokens,
         )
         tool_calls: dict[int, dict[str, str]] = {}
         usage = Usage()

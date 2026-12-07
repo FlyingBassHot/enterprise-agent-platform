@@ -265,3 +265,25 @@ async def test_non_stream_uses_configured_reasoning_field(monkeypatch) -> None:
 
     assert result.message.content == "answer"
     assert result.reasoning == "private trace"
+
+
+def test_payload_sends_thinking_budget_only_for_configured_field() -> None:
+    provider = OpenAICompatibleProvider(
+        ModelConfigResolver(
+            model="test-model",
+            base_url="http://llm.test/v1",
+            thinking_budget_field="thinking_budget",
+        )
+    )
+    payload = provider._payload(
+        MESSAGES, (), None, None, stream=False, thinking_budget_tokens=2048
+    )
+    assert payload["thinking_budget"] == 2048
+
+    unconfigured = OpenAICompatibleProvider(
+        ModelConfigResolver(model="test-model", base_url="http://llm.test/v1")
+    )
+    other = unconfigured._payload(
+        MESSAGES, (), None, None, stream=False, thinking_budget_tokens=2048
+    )
+    assert "thinking_budget" not in other

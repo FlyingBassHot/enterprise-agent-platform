@@ -46,6 +46,7 @@ from app.modules.runtime.compaction import (
     compact_messages as compact_context,
 )
 from app.modules.runtime.context import (
+    MAX_TOOL_RESULT_CHARS_PER_PHASE,
     AgentState,
     CompactionRecord,
     ExecutionSink,
@@ -61,6 +62,7 @@ from app.modules.runtime.context import (
     to_chat_messages,
     tool_error_content,
     truncate_tool_output,
+    truncate_tool_output_to_budget,
 )
 from app.modules.runtime.context import (
     compact_messages as trim_messages,
@@ -71,6 +73,8 @@ from app.modules.runtime.execution_phase import (
     PHASE_PLAN,
     phase_allows_tool,
 )
+from app.modules.runtime.file_guard import check_write, record_success
+from app.modules.runtime.thinking_policy import resolve_thinking_effort
 from app.modules.runtime.turn_policy import (
     LENGTH_CONTINUATION_PROMPT,
     TurnOutcome,
@@ -424,22 +428,44 @@ def build_agent_graph(
 
         model_max_tokens = int(getattr(resolved, "max_tokens", 0) or 0)
         resolved_extra = getattr(resolved, "extra", {}) or {}
+        phase = str(state.get("phase") or PHASE_BUILD)
+        strategy = str(state.get("strategy") or "direct")
         base_reasoning_effort = str(
             resolved_extra.get("reasoning_effort") or ""
         ).strip().lower()
-        allowed_efforts = {
-            str(item).strip().lower()
-            for item in (getattr(resolved, "reasoning_efforts", None) or [])
-            if str(item).strip()
-        }
-        if base_reasoning_effort and allowed_efforts and base_reasoning_effort not in allowed_efforts:
-            base_reasoning_effort = "low" if "low" in allowed_efforts else ""
-        reasoning_effort = (
-            "low"
-            if state.get("reasoning_effort_retry")
-            and base_reasoning_effort in {"high", "medium"}
-            else base_reasoning_effort
+        selection = resolve_thinking_effort(
+            level=snapshot.model.thinking_level,
+            phase=phase,
+            strategy=strategy,
+            default_effort=base_reasoning_effort,
+            allowed=list(getattr(resolved, "reasoning_efforts", None) or []),
         )
+        reasoning_effort = selection.effort
+        if (
+            state.get("reasoning_effort_retry")
+            and reasoning_effort in {"high", "medium"}
+        ):
+            allowed = {
+                str(item).strip().lower()
+                for item in (getattr(resolved, "reasoning_efforts", None) or [])
+                if str(item).strip()
+            }
+            if not allowed or "low" in allowed:
+                reasoning_effort = "low"
+        thinking_budget = (
+            snapshot.model.thinking_budget_tokens if reasoning_effort else None
+        )
+        if selection.reason.endswith("_downgraded"):
+            await sink.emit(
+                "model_capability_downgraded",
+                {
+                    "capability": "reasoning_effort",
+                    "requested": selection.requested,
+                    "selected": selection.effort,
+                    "phase": phase,
+                    "reason": selection.reason,
+                },
+            )
 
         stored = state.get("tool_descriptors")
         if stored is None:
@@ -457,7 +483,6 @@ def build_agent_graph(
                     }
         else:
             descriptors = [ToolDescriptor.model_validate(item) for item in stored]
-        phase = str(state.get("phase") or PHASE_BUILD)
         specs = [
             descriptor.to_spec()
             for descriptor in descriptors
@@ -758,6 +783,11 @@ def build_agent_graph(
                         if reasoning_effort
                         else {}
                     ),
+                    **(
+                        {"thinking_budget_tokens": thinking_budget}
+                        if thinking_budget
+                        else {}
+                    ),
                     execution_id=execution_id,
                 )
                 async for event in stream:
@@ -1004,7 +1034,7 @@ def build_agent_graph(
                     "reasoning_effort_retry": bool(
                         state.get("reasoning_effort_retry")
                     )
-                    or base_reasoning_effort in {"high", "medium"},
+                    or reasoning_effort in {"high", "medium"},
                 }
             return {
                 "messages": messages,
@@ -1051,7 +1081,7 @@ def build_agent_graph(
                     "reasoning_effort_retry": bool(
                         state.get("reasoning_effort_retry")
                     )
-                    or base_reasoning_effort in {"high", "medium"},
+                    or reasoning_effort in {"high", "medium"},
                 }
             await sink.emit(
                 "model_output_limit_exhausted",
@@ -1273,6 +1303,7 @@ def build_agent_graph(
         plan = list(state.get("plan") or [])
         plan_changed = False
         tool_counts = dict(state.get("tool_call_counts") or {})
+        file_versions = dict(state.get("file_versions") or {})
         web_citations = list(state.get("web_citations") or [])
         web_urls = {str(citation.get("url") or "") for citation in web_citations}
         web_changed = False
@@ -1322,6 +1353,19 @@ def build_agent_graph(
                         "Finish the plan and wait for the Build handoff."
                     ),
                     "phase_blocked": True,
+                }
+                continue
+            _, file_reason = check_write(
+                workspace_path=state.get("workspace_path"),
+                tool_name=name,
+                arguments=dict(call.get("arguments") or {}),
+                versions=file_versions,
+            )
+            if file_reason:
+                decisions[call_index] = {
+                    "approved": False,
+                    "comment": file_reason,
+                    "file_blocked": True,
                 }
                 continue
             # One decision function for availability, binding, access and
@@ -1439,6 +1483,17 @@ def build_agent_graph(
                     "error": str(decision.get("comment") or "blocked by phase"),
                     "hint": "Plan 阶段只读；完成计划后平台会进入 Build 阶段再执行写入。",
                     "content_status": "phase_blocked",
+                }
+                continue
+            if decision.get("file_blocked"):
+                outcomes_by_index[call_index] = {
+                    "kind": "denied",
+                    "call_id": call_id,
+                    "name": name,
+                    "code": "file_write_blocked",
+                    "error": str(decision.get("comment") or "file write blocked"),
+                    "hint": "写入前先用 platform_read_file 读取当前文件；文件已变化时重新读取。",
+                    "content_status": "file_write_blocked",
                 }
                 continue
             policy = decision.get("policy")
@@ -1617,6 +1672,15 @@ def build_agent_graph(
                 ),
                 ensure_ascii=False,
             )
+            if outcome.get("code") == "file_write_blocked":
+                await sink.emit(
+                    "file_write_blocked",
+                    {
+                        "tool_call_id": outcome["call_id"],
+                        "tool_name": outcome["name"],
+                        "reason": outcome["error"],
+                    },
+                )
             tool_messages.append(
                 {
                     "role": "tool",
@@ -1690,6 +1754,13 @@ def build_agent_graph(
                     "output": _event_output_preview(output),
                 },
             )
+            if ok:
+                file_versions = record_success(
+                    workspace_path=state.get("workspace_path"),
+                    tool_name=name,
+                    arguments=arguments,
+                    versions=file_versions,
+                )
             if ok and name in _WEB_CITATION_TOOLS and isinstance(output, dict):
                 for candidate in _web_citations_from_tool(name, output):
                     if len(web_citations) >= _MAX_WEB_CITATIONS:
@@ -1755,10 +1826,36 @@ def build_agent_graph(
             ],
             "discovered_tool_names": discovered,
         }
+        used_chars = int(state.get("tool_result_chars", 0) or 0)
+        phase_budget = int(
+            state.get("tool_result_budget_chars")
+            or MAX_TOOL_RESULT_CHARS_PER_PHASE
+        )
+        for message in tool_messages:
+            original_chars = len(str(message.get("content") or ""))
+            bounded, truncated = truncate_tool_output_to_budget(
+                str(message.get("content") or ""),
+                max(0, phase_budget - used_chars),
+            )
+            message["content"] = bounded
+            used_chars += len(bounded)
+            if truncated:
+                await sink.emit(
+                    "tool_result_budget_exceeded",
+                    {
+                        "tool_call_id": message.get("tool_call_id"),
+                        "tool_name": message.get("name"),
+                        "original_chars": original_chars,
+                        "injected_chars": len(bounded),
+                        "phase_budget_chars": phase_budget,
+                    },
+                )
         if plan_changed:
             update["plan"] = plan
         if no_progress:
             update["stop_reason"] = "no_progress"
+        update["tool_result_chars"] = used_chars
+        update["file_versions"] = file_versions
         return update
 
     async def advance_phase_node(state: AgentState) -> dict[str, Any]:
@@ -1781,6 +1878,7 @@ def build_agent_graph(
         return {
             "phase": PHASE_BUILD,
             "phase_start_steps": step,
+            "tool_result_chars": 0,
             "messages": messages,
         }
 

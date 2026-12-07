@@ -115,6 +115,8 @@ def agent_config(
     tools: list[str] | None = None,
     skill_names: list[str] | None = None,
     temperature: float = 0.1,
+    thinking_level: str = "auto",
+    thinking_budget_tokens: int | None = None,
     mode: str = "agent",
     strategy: str = "direct",
     plan_max_steps: int = 3,
@@ -126,6 +128,8 @@ def agent_config(
             "temperature": temperature,
             "max_tokens": 1024,
             "top_p": 0.9,
+            "thinking_level": thinking_level,
+            "thinking_budget_tokens": thinking_budget_tokens,
         },
         "prompt": {
             "prompt_id": prompt_id,
@@ -212,6 +216,8 @@ async def test_agent_publish_and_version_immutability(
     assert first_version["snapshot"]["max_iterations"] == 6
     assert first_version["snapshot"]["model"]["config_id"] == config_id
     assert first_version["snapshot"]["model"]["temperature"] == 0.1
+    assert first_version["snapshot"]["model"]["thinking_level"] == "auto"
+    assert first_version["snapshot"]["model"]["thinking_budget_tokens"] is None
     assert published_body["current_version_id"] == first_version["id"]
 
     snapshot = await AgentService(db).load_published(agent_id)
