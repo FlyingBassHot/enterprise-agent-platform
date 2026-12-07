@@ -59,9 +59,10 @@ class ContextBudgetManager:
     def compute_window(self, request: ContextRequest) -> tuple[int, int]:
         """Return ``(hard_input_limit, input_target)`` for the request model."""
         model = request.model
+        reserve = max(model.reserve_tokens, model.safety_margin)
         hard = max(
             0,
-            model.context_window - model.max_output_tokens - model.safety_margin,
+            model.context_window - model.max_output_tokens - reserve,
         )
         target = self._default_input_target if model.input_target is None else model.input_target
         return hard, max(0, min(hard, target))
@@ -69,6 +70,7 @@ class ContextBudgetManager:
     def allocate(self, request: ContextRequest) -> tuple[BudgetReport, list[ContextItem]]:
         model = request.model
         hard, target = self.compute_window(request)
+        reserve = max(model.reserve_tokens, model.safety_margin)
 
         protocol_overhead = count_tokens(
             json.dumps(request.tools)
@@ -170,6 +172,7 @@ class ContextBudgetManager:
             model=model.model,
             context_window=model.context_window,
             reserved_output=model.max_output_tokens,
+            reserve_tokens=reserve,
             safety_margin=model.safety_margin,
             hard_input_limit=hard,
             input_target=target,

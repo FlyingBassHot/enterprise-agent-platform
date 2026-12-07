@@ -54,6 +54,13 @@ export interface ModelCapabilities {
   supports_tools: boolean
   supports_streaming: boolean
   supports_json: boolean
+  context_window: number
+  max_output_tokens: number | null
+  supports_reasoning: boolean
+  reasoning_efforts: string[]
+  reasoning_field: string
+  thinking_format: 'none' | 'reasoning_content' | 'think_tags'
+  reserve_tokens: number
 }
 
 export interface ModelConfig {

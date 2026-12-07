@@ -457,20 +457,43 @@ def model_profile_from_resolver(
     """Build the budget profile for this run, degrading to safe defaults."""
 
     extra = getattr(resolved, "extra", None) or {}
-    context_window = _safe_int(
-        extra.get("context_window")
-        if isinstance(extra, dict)
-        else None,
-        _safe_int(getattr(settings, "context_window_tokens", 0), 32768),
-    ) or 32768
-    max_output = _safe_int(getattr(resolved, "max_tokens", 0), 0) or 8192
+    legacy_extra = extra if isinstance(extra, dict) else {}
+    context_window = (
+        _safe_int(getattr(resolved, "context_window", 0), 0)
+        or _safe_int(legacy_extra.get("context_window"), 0)
+        or _safe_int(getattr(settings, "context_window_tokens", 0), 0)
+        or 32768
+    )
+    requested_output = (
+        _safe_int(getattr(resolved, "max_tokens", 0), 0)
+        or _safe_int(legacy_extra.get("max_output_tokens"), 0)
+        or 8192
+    )
+    safety_margin = _safe_int(
+        getattr(settings, "context_safety_margin_tokens", 2048), 2048
+    )
+    reserve_tokens = (
+        _safe_int(getattr(resolved, "reserve_tokens", 0), 0)
+        or _safe_int(legacy_extra.get("reserve_tokens"), 0)
+        or 16384
+    )
+    # A reserve larger than the window would make every request impossible;
+    # fall back to a quarter window while keeping the safety margin.
+    if reserve_tokens >= context_window:
+        reserve_tokens = max(0, context_window // 4)
+    max_output = max(
+        1,
+        min(
+            requested_output,
+            context_window - max(reserve_tokens, safety_margin),
+        ),
+    )
     return ModelProfile(
         model=str(getattr(resolved, "model", "") or "unknown"),
         context_window=context_window,
         max_output_tokens=max_output,
-        safety_margin=_safe_int(
-            getattr(settings, "context_safety_margin_tokens", 2048), 2048
-        ),
+        reserve_tokens=reserve_tokens,
+        safety_margin=safety_margin,
         input_target=_safe_int(getattr(settings, "context_input_target", 16000), 16000),
     )
 

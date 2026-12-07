@@ -39,6 +39,18 @@ PROVIDERS: dict[str, type[BaseModelProvider]] = {
 }
 
 
+def _validate_model_budget(params: dict, capabilities: dict) -> None:
+    """Reject an output reservation that leaves no room for input."""
+
+    context_window = int(capabilities.get("context_window") or 32768)
+    max_tokens = int(params.get("max_tokens") or 8192)
+    if max_tokens >= context_window:
+        raise ValidationError(
+            "max_tokens must be smaller than context_window "
+            f"({max_tokens} >= {context_window})"
+        )
+
+
 def _mask_extra(value):
     if isinstance(value, dict):
         return {
@@ -87,6 +99,15 @@ class ModelService(ModelGateway):
         params = config.params or {}
         extra = {**(provider.extra or {}), **(config.extra or {})}
         capabilities = config.capabilities or {}
+        context_window = int(
+            capabilities.get("context_window")
+            or extra.get("context_window")
+            or 32768
+        )
+        max_tokens = int(params.get("max_tokens", 8192))
+        capability_output = capabilities.get("max_output_tokens")
+        if capability_output:
+            max_tokens = min(max_tokens, int(capability_output))
         return ModelConfigResolver(
             config_id=config.id,
             provider_type=provider.provider_type,
@@ -94,10 +115,22 @@ class ModelService(ModelGateway):
             model=config.model_name,
             base_url=provider.base_url,
             temperature=float(params.get("temperature", 0.2)),
-            max_tokens=int(params.get("max_tokens", 8192)),
+            max_tokens=max_tokens,
+            context_window=context_window,
+            reserve_tokens=int(
+                capabilities.get("reserve_tokens")
+                or extra.get("reserve_tokens")
+                or 16384
+            ),
             top_p=float(params.get("top_p", 1.0)),
             supports_tools=bool(capabilities.get("supports_tools", True)),
             supports_streaming=bool(capabilities.get("supports_streaming", True)),
+            supports_reasoning=bool(capabilities.get("supports_reasoning", False)),
+            reasoning_efforts=list(capabilities.get("reasoning_efforts") or []),
+            reasoning_field=str(
+                capabilities.get("reasoning_field") or "reasoning_content"
+            ),
+            thinking_format=str(capabilities.get("thinking_format") or "none"),
             extra=extra,
         )
 
@@ -318,6 +351,9 @@ class ModelService(ModelGateway):
         provider = await self.repo.get_provider(payload.provider_id)
         if provider is None:
             raise ValidationError("Provider does not exist")
+        _validate_model_budget(
+            payload.params.model_dump(), payload.capabilities.model_dump()
+        )
         if payload.is_default:
             await self.repo.clear_defaults()
         config = ModelConfig(
@@ -349,10 +385,19 @@ class ModelService(ModelGateway):
             config.display_name = payload.display_name
         if payload.model_name is not None:
             config.model_name = payload.model_name
+        next_params = (
+            payload.params.model_dump() if payload.params is not None else config.params
+        )
+        next_capabilities = (
+            payload.capabilities.model_dump()
+            if payload.capabilities is not None
+            else config.capabilities
+        )
+        _validate_model_budget(next_params, next_capabilities)
         if payload.params is not None:
-            config.params = payload.params.model_dump()
+            config.params = next_params
         if payload.capabilities is not None:
-            config.capabilities = payload.capabilities.model_dump()
+            config.capabilities = next_capabilities
         if payload.extra is not None:
             config.extra = payload.extra
         if payload.enabled is not None:

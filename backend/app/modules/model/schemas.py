@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ProviderCreate(BaseModel):
@@ -55,6 +55,24 @@ class ModelCapabilities(BaseModel):
     supports_tools: bool = True
     supports_streaming: bool = True
     supports_json: bool = True
+    context_window: int = Field(default=32768, ge=1024, le=10_000_000)
+    max_output_tokens: int | None = Field(default=None, ge=1, le=131072)
+    supports_reasoning: bool = False
+    reasoning_efforts: list[Literal["default", "low", "medium", "high", "max"]] = Field(
+        default_factory=list
+    )
+    reasoning_field: str = Field(default="reasoning_content", min_length=1, max_length=64)
+    thinking_format: Literal["none", "reasoning_content", "think_tags"] = "none"
+    reserve_tokens: int = Field(default=16384, ge=0, le=1_000_000)
+
+    @model_validator(mode="after")
+    def _validate_output_budget(self) -> ModelCapabilities:
+        if (
+            self.max_output_tokens is not None
+            and self.max_output_tokens >= self.context_window
+        ):
+            raise ValueError("max_output_tokens must be smaller than context_window")
+        return self
 
 
 class ModelConfigCreate(BaseModel):
@@ -68,6 +86,12 @@ class ModelConfigCreate(BaseModel):
     is_default: bool = False
     description: str = ""
     extra: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_output_budget(self) -> ModelConfigCreate:
+        if self.params.max_tokens >= self.capabilities.context_window:
+            raise ValueError("params.max_tokens must be smaller than context_window")
+        return self
 
 
 class ModelConfigUpdate(BaseModel):

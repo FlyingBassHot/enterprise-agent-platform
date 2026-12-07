@@ -48,6 +48,13 @@ const configForm = ref({
   supports_tools: true,
   supports_streaming: true,
   supports_json: true,
+  context_window: 32768,
+  max_output_tokens: null as number | null,
+  reserve_tokens: 16384,
+  supports_reasoning: false,
+  reasoning_efforts: [] as string[],
+  reasoning_field: 'reasoning_content',
+  thinking_format: 'none' as 'none' | 'reasoning_content' | 'think_tags',
   enabled: true,
   is_default: false,
   description: '',
@@ -69,7 +76,10 @@ function providerTypeLabel(type: string): string {
 }
 
 function paramsLabel(config: ModelConfig): string {
-  return `T ${config.params.temperature} · ${config.params.max_tokens} tokens · P ${config.params.top_p}`
+  const context = config.capabilities?.context_window
+  return `T ${config.params.temperature} · ${config.params.max_tokens} tokens${
+    context ? ` · ctx ${context}` : ''
+  } · P ${config.params.top_p}`
 }
 
 async function load() {
@@ -191,6 +201,13 @@ function openConfigDialog(config?: ModelConfig) {
       supports_tools: config.capabilities.supports_tools,
       supports_streaming: config.capabilities.supports_streaming,
       supports_json: config.capabilities.supports_json,
+      context_window: config.capabilities.context_window ?? 32768,
+      max_output_tokens: config.capabilities.max_output_tokens ?? null,
+      reserve_tokens: config.capabilities.reserve_tokens ?? 16384,
+      supports_reasoning: config.capabilities.supports_reasoning ?? false,
+      reasoning_efforts: [...(config.capabilities.reasoning_efforts || [])],
+      reasoning_field: config.capabilities.reasoning_field || 'reasoning_content',
+      thinking_format: config.capabilities.thinking_format || 'none',
       enabled: config.enabled,
       is_default: config.is_default,
       description: config.description,
@@ -209,6 +226,13 @@ function openConfigDialog(config?: ModelConfig) {
       supports_tools: true,
       supports_streaming: true,
       supports_json: true,
+      context_window: 32768,
+      max_output_tokens: null,
+      reserve_tokens: 16384,
+      supports_reasoning: false,
+      reasoning_efforts: [],
+      reasoning_field: 'reasoning_content',
+      thinking_format: 'none',
       enabled: true,
       is_default: false,
       description: '',
@@ -246,6 +270,17 @@ async function saveConfig() {
     ElMessage.warning('请填写模型名称')
     return
   }
+  if (configForm.value.max_tokens >= configForm.value.context_window) {
+    ElMessage.warning('Max Tokens 必须小于上下文窗口')
+    return
+  }
+  if (
+    configForm.value.max_output_tokens !== null &&
+    configForm.value.max_output_tokens >= configForm.value.context_window
+  ) {
+    ElMessage.warning('最大输出 Token 必须小于上下文窗口')
+    return
+  }
   const extra = parseExtra(configForm.value.extraText)
   if (!extra) return
   const payload: Record<string, unknown> = {
@@ -261,6 +296,13 @@ async function saveConfig() {
       supports_tools: configForm.value.supports_tools,
       supports_streaming: configForm.value.supports_streaming,
       supports_json: configForm.value.supports_json,
+      context_window: configForm.value.context_window,
+      max_output_tokens: configForm.value.max_output_tokens,
+      reserve_tokens: configForm.value.reserve_tokens,
+      supports_reasoning: configForm.value.supports_reasoning,
+      reasoning_efforts: configForm.value.reasoning_efforts,
+      reasoning_field: configForm.value.reasoning_field,
+      thinking_format: configForm.value.thinking_format,
     },
     enabled: configForm.value.enabled,
     is_default: configForm.value.is_default,
@@ -464,6 +506,9 @@ onMounted(load)
                   <el-tag v-if="row.capabilities.supports_json" size="small" effect="plain">
                     JSON
                   </el-tag>
+                  <el-tag v-if="row.capabilities.supports_reasoning" size="small" effect="plain">
+                    推理
+                  </el-tag>
                 </div>
               </template>
             </el-table-column>
@@ -610,11 +655,69 @@ onMounted(load)
             />
           </el-form-item>
         </div>
+        <div class="grid-3">
+          <el-form-item label="上下文窗口">
+            <el-input-number
+              v-model="configForm.context_window"
+              :min="1024"
+              :max="10000000"
+              :step="1024"
+              class="full"
+            />
+          </el-form-item>
+          <el-form-item label="预留 Token">
+            <el-input-number
+              v-model="configForm.reserve_tokens"
+              :min="0"
+              :max="1000000"
+              :step="1024"
+              class="full"
+            />
+          </el-form-item>
+          <el-form-item label="最大输出 Token">
+            <el-input-number
+              v-model="configForm.max_output_tokens"
+              :min="1"
+              :max="131072"
+              :step="256"
+              class="full"
+              placeholder="跟随 Max Tokens"
+            />
+          </el-form-item>
+        </div>
         <el-form-item label="能力">
           <el-checkbox v-model="configForm.supports_tools">支持工具调用</el-checkbox>
           <el-checkbox v-model="configForm.supports_streaming">支持流式输出</el-checkbox>
           <el-checkbox v-model="configForm.supports_json">支持 JSON 输出</el-checkbox>
+          <el-checkbox v-model="configForm.supports_reasoning">支持推理内容</el-checkbox>
         </el-form-item>
+        <div v-if="configForm.supports_reasoning" class="grid-3">
+          <el-form-item label="推理档位">
+            <el-select
+              v-model="configForm.reasoning_efforts"
+              multiple
+              collapse-tags
+              class="full"
+              placeholder="默认不限制"
+            >
+              <el-option label="default" value="default" />
+              <el-option label="low" value="low" />
+              <el-option label="medium" value="medium" />
+              <el-option label="high" value="high" />
+              <el-option label="max" value="max" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="推理字段">
+            <el-input v-model="configForm.reasoning_field" placeholder="reasoning_content" />
+          </el-form-item>
+          <el-form-item label="推理格式">
+            <el-select v-model="configForm.thinking_format" class="full">
+              <el-option label="不启用" value="none" />
+              <el-option label="reasoning_content" value="reasoning_content" />
+              <el-option label="think 标签" value="think_tags" />
+            </el-select>
+          </el-form-item>
+        </div>
         <el-form-item label="描述">
           <el-input v-model="configForm.description" type="textarea" :rows="2" />
         </el-form-item>

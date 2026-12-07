@@ -39,6 +39,8 @@ class ModelProfile(BaseModel):
     model: str = "unknown"
     context_window: int = 32768
     max_output_tokens: int = 8192
+    # 0 means "use safety_margin"; resolved runtime profiles set this explicitly.
+    reserve_tokens: int = 0
     safety_margin: int = 2048
     input_target: int | None = None
 
@@ -54,6 +56,7 @@ class BudgetReport(BaseModel):
     model: str = "unknown"
     context_window: int = 0
     reserved_output: int = 0
+    reserve_tokens: int = 0
     safety_margin: int = 0
     hard_input_limit: int = 0
     input_target: int = 0

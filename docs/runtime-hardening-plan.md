@@ -52,7 +52,7 @@
 | LLM 摘要式 compaction | 已有触发、摘要与 checkpoint 替换；`CompactionEntry` 持久化与历史重放未做 |
 | Length / overflow 自动恢复 | 无“压缩后重试一次”的统一策略 |
 | Provider 故障策略 | 5xx/429/timeout 直接失败，没有退避和 failover |
-| 模型能力标准化 | context window、reasoning 字段和 effort 仍偏 ad hoc |
+| 模型能力标准化 | 已进入模型目录与 resolver；reasoning variants 尚未运行时校验 |
 | Plan / Build / Verify 隔离 | 有 plan 工具和 workflow，但没有完整阶段化执行 |
 | 推理过程 UI | 已合并；已结束执行的历史面板尚不回放 |
 | 多租户隔离 | `tenant_id` 未形成全局查询边界 |
@@ -147,6 +147,21 @@ input_budget = context_window
 
 - 接近窗口时限制输出，保留输入空间（参考 Pi 的 15% / 32k 上限）
 - 模型配置版本化，避免“模型参数可变但 Agent 声称不可变”的矛盾
+
+**已实现：**
+
+- `ModelCapabilities` 增加 `context_window`、`max_output_tokens`、`supports_reasoning`、`reasoning_efforts`、`reasoning_field`、`thinking_format`、`reserve_tokens`
+- `ModelConfigResolver` 与 `ModelProfile` 携带同一组字段，Context Engine / Runtime / SSE 共用
+- 统一预算：`context_window - max_output_tokens - max(reserve_tokens, safety_margin)`
+- 输出超过窗口时在 profile 层钳制，provider 调用与预算报告使用同一值
+- 模型配置创建/更新拒绝 `max_tokens >= context_window`
+- 模型管理 UI 可配置上下文窗口、预留、推理能力与档位
+
+**仍待补：**
+
+- 运行时校验请求的 `reasoning_effort` 是否在 `reasoning_efforts` 内
+- 模型配置版本化与变更审计（当前仍是单行配置）
+- provider 方言按 `reasoning_field` / `thinking_format` 自动适配（目前 OpenAI 兼容 adapter 固定读取 `reasoning_content`）
 
 **验收：**
 
@@ -409,9 +424,9 @@ Phase 7 商业化验收
 
 ## 6. 当前立即可做的下一步
 
-1. 落地 Phase 1 的 `ModelProfile` 类型与预算计算
-2. 补 Phase 2 的 `CompactionEntry` 持久化、历史 boundary 与前端重放
-3. 把 `length/overflow` 接到 compact-and-retry
+1. 补 Phase 2 的 `CompactionEntry` 持久化、历史 boundary 与前端重放
+2. 把 `length/overflow` 接到 compact-and-retry
+3. 补 Phase 1 剩余项：reasoning variant 校验与模型配置版本化
 4. 再进入 Plan / Build / Verify
 
 当前不建议继续单独调 `max_tokens`，也不建议把 UI 上的单次失败当作模型能力问题。需要先把执行器的预算、压缩、恢复、阶段化四层补齐。

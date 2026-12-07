@@ -101,3 +101,54 @@ async def test_developer_cannot_change_model_providers(
         },
     )
     assert forbidden.status_code == 403
+
+
+async def test_model_capabilities_round_trip_and_budget_validation(
+    client: AsyncClient, admin: dict[str, str]
+) -> None:
+    provider = await client.post(
+        "/api/v1/model-providers",
+        headers=admin,
+        json={"name": "capability-provider", "provider_type": "mock"},
+    )
+    assert provider.status_code == 201, provider.text
+    provider_id = provider.json()["id"]
+
+    config = await client.post(
+        "/api/v1/model-configs",
+        headers=admin,
+        json={
+            "name": "capability-model",
+            "provider_id": provider_id,
+            "model_name": "mock-agent",
+            "params": {"temperature": 0.2, "max_tokens": 4096, "top_p": 1},
+            "capabilities": {
+                "context_window": 65536,
+                "max_output_tokens": 4096,
+                "reserve_tokens": 8192,
+                "supports_reasoning": True,
+                "reasoning_efforts": ["low", "high"],
+                "reasoning_field": "reasoning_content",
+                "thinking_format": "reasoning_content",
+            },
+        },
+    )
+    assert config.status_code == 201, config.text
+    capabilities = config.json()["capabilities"]
+    assert capabilities["context_window"] == 65536
+    assert capabilities["reserve_tokens"] == 8192
+    assert capabilities["supports_reasoning"] is True
+    assert capabilities["reasoning_efforts"] == ["low", "high"]
+
+    invalid = await client.post(
+        "/api/v1/model-configs",
+        headers=admin,
+        json={
+            "name": "invalid-budget-model",
+            "provider_id": provider_id,
+            "model_name": "mock-agent",
+            "params": {"max_tokens": 4096},
+            "capabilities": {"context_window": 4096},
+        },
+    )
+    assert invalid.status_code == 422, invalid.text

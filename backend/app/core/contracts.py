@@ -113,8 +113,14 @@ class ModelConfigResolver(BaseModel):
     base_url: str | None = None
     supports_tools: bool = True
     supports_streaming: bool = True
+    supports_reasoning: bool = False
+    reasoning_efforts: list[str] = Field(default_factory=list)
+    reasoning_field: str = "reasoning_content"
+    thinking_format: str = "none"
     temperature: float = 0.2
     max_tokens: int = 8192
+    context_window: int | None = None
+    reserve_tokens: int | None = None
     top_p: float = 1.0
     extra: dict[str, Any] = Field(default_factory=dict)
 

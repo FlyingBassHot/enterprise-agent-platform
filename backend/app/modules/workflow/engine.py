@@ -679,7 +679,7 @@ class _WorkflowExecutor:
             0,
             profile.context_window
             - profile.max_output_tokens
-            - profile.safety_margin,
+            - max(profile.reserve_tokens, profile.safety_margin),
         )
 
         for _ in range(max_iterations):

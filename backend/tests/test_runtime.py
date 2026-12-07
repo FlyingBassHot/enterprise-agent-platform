@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 import app.modules.execution.models  # noqa: F401  (register tables before app lifespan)
+from app.core.config import get_settings
 from app.core.contracts import (
     AgentSnapshot,
     ChatMessage,
@@ -23,7 +24,11 @@ from app.core.contracts import (
     UserContext,
 )
 from app.modules.runtime.checkpoint import close_checkpointer, create_checkpointer
-from app.modules.runtime.context import ApprovalHandle, LLMCallRecord
+from app.modules.runtime.context import (
+    ApprovalHandle,
+    LLMCallRecord,
+    model_profile_from_resolver,
+)
 from app.modules.runtime.graph import build_agent_graph
 from app.modules.runtime.service import RuntimeService
 
@@ -1193,3 +1198,30 @@ async def test_llm_compaction_replaces_old_transcript_before_the_model_call() ->
     ]
     assert len(compacted_events) == 1
     assert compacted_events[0]["payload"]["mode"] == "llm_summary"
+
+
+def test_model_profile_clamps_output_and_honors_typed_reserve() -> None:
+    resolved = ModelConfigResolver(
+        context_window=4096,
+        max_tokens=8192,
+        reserve_tokens=1024,
+        extra={"context_window": 32768},
+    )
+    profile = model_profile_from_resolver(resolved, make_snapshot(), get_settings())
+
+    assert profile.context_window == 4096
+    assert profile.reserve_tokens == 1024
+    assert profile.max_output_tokens == 2048
+    assert profile.max_output_tokens < profile.context_window
+
+
+def test_model_profile_falls_back_to_legacy_extra_window() -> None:
+    resolved = ModelConfigResolver(
+        max_tokens=4096,
+        extra={"context_window": 8192, "reserve_tokens": 2048},
+    )
+    profile = model_profile_from_resolver(resolved, make_snapshot(), get_settings())
+
+    assert profile.context_window == 8192
+    assert profile.reserve_tokens == 2048
+    assert profile.max_output_tokens == 4096

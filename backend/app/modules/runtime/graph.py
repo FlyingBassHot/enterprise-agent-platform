@@ -399,7 +399,13 @@ def build_agent_graph(
             0,
             profile.context_window
             - profile.max_output_tokens
-            - profile.safety_margin,
+            - max(profile.reserve_tokens, profile.safety_margin),
+        )
+        # The catalog's requested output may be larger than the window allows;
+        # use the same clamped value for the provider call and the budget.
+        model_max_tokens = min(
+            model_max_tokens or profile.max_output_tokens,
+            profile.max_output_tokens,
         )
         timeout_seconds = max(
             1, int(snapshot.timeout_seconds or settings.execution_timeout_seconds)
