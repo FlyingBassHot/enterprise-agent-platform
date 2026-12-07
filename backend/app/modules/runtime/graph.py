@@ -976,10 +976,10 @@ def build_agent_graph(
                     "stop_reason": None,
                     "usage": usage,
                     "empty_response_retry": True,
-                    "reasoning_effort_retry": (
-                        base_reasoning_effort in {"high", "medium"}
-                        and not state.get("reasoning_effort_retry")
-                    ),
+                    "reasoning_effort_retry": bool(
+                        state.get("reasoning_effort_retry")
+                    )
+                    or base_reasoning_effort in {"high", "medium"},
                 }
             return {
                 "messages": messages,
