@@ -17,7 +17,11 @@ from app.core.contracts import (
     ToolSpec,
     Usage,
 )
-from app.core.exceptions import ModelError
+from app.core.exceptions import (
+    ModelError,
+    ProviderFailure,
+    ProviderFailureKind,
+)
 from app.infrastructure.model_gateway.base import BaseModelProvider
 
 _THINK_BLOCK_RE = re.compile(
@@ -27,6 +31,63 @@ _THINK_BLOCK_RE = re.compile(
 # providers tile images; the exact number only affects the fallback usage
 # estimate when the provider omits usage data.
 VISION_PROMPT_TOKENS_PER_IMAGE = 1024
+
+
+def _retry_after_ms(headers: Any) -> int | None:
+    try:
+        value = headers.get("retry-after-ms")
+        if value:
+            return max(0, int(float(value)))
+        retry_after = headers.get("retry-after")
+        if retry_after:
+            return max(0, int(float(retry_after) * 1000))
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _http_failure(status: int, body: str, headers: Any) -> ProviderFailure:
+    lower = (body or "").lower()
+    retry_after = _retry_after_ms(headers)
+    if status in {401, 403}:
+        return ProviderFailure(ProviderFailureKind.AUTHENTICATION, False, status)
+    if status == 429:
+        return ProviderFailure(
+            ProviderFailureKind.RATE_LIMIT, True, status, retry_after
+        )
+    if status in {408, 504}:
+        return ProviderFailure(ProviderFailureKind.TIMEOUT, True, status, retry_after)
+    if status in {500, 502, 503, 529}:
+        return ProviderFailure(
+            ProviderFailureKind.PROVIDER_INTERNAL, True, status, retry_after
+        )
+    if status == 413:
+        return ProviderFailure(ProviderFailureKind.INVALID_REQUEST, False, status)
+    if status in {400, 422} and any(
+        token in lower for token in ("context length", "context_length", "maximum context", "too long")
+    ):
+        return ProviderFailure(ProviderFailureKind.CONTEXT_OVERFLOW, False, status)
+    if status in {400, 422}:
+        return ProviderFailure(ProviderFailureKind.INVALID_REQUEST, False, status)
+    return ProviderFailure(ProviderFailureKind.UNKNOWN, True, status, retry_after)
+
+
+def _transport_failure(exc: httpx.HTTPError) -> ProviderFailure:
+    message = str(exc).lower()
+    if isinstance(exc, httpx.TimeoutException):
+        return ProviderFailure(ProviderFailureKind.TIMEOUT, True, operation="read")
+    if isinstance(exc, httpx.ConnectError):
+        return ProviderFailure(ProviderFailureKind.TRANSPORT, True, operation="connect")
+    if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)) or any(
+        token in message for token in ("peer closed connection", "incomplete chunked")
+    ):
+        return ProviderFailure(
+            ProviderFailureKind.INCOMPLETE_STREAM,
+            True,
+            operation="read",
+            classification="incomplete-stream",
+        )
+    return ProviderFailure(ProviderFailureKind.TRANSPORT, True, operation="request")
 
 
 def _anthropic_parts(raw_message: dict[str, Any], reasoning_field: str) -> tuple[str, str]:
@@ -242,24 +303,32 @@ class OpenAICompatibleProvider(BaseModelProvider):
                     self._url("chat/completions"), json=payload, headers=self._headers()
                 )
         except httpx.HTTPError as exc:
-            raise ModelError(f"Model request failed: {exc}") from exc
-        if response.status_code >= 400:
             raise ModelError(
-                f"Model provider returned {response.status_code}: {response.text[:500]}"
+                f"Model request failed: {exc}", failure=_transport_failure(exc)
+            ) from exc
+        if response.status_code >= 400:
+            body = response.text[:500]
+            raise ModelError(
+                f"Model provider returned {response.status_code}: {body}",
+                failure=_http_failure(response.status_code, body, response.headers),
             )
         content_type = _content_type(response)
         if not _is_json(content_type):
             raise ModelError(
                 "Model provider returned "
                 f"{content_type or 'an unknown content type'} instead of JSON: "
-                f"{response.text[:300]}"
+                f"{response.text[:300]}",
+                failure=ProviderFailure(ProviderFailureKind.INVALID_REQUEST, False),
             )
         data = response.json()
         try:
             choice = data["choices"][0]
             raw_message = choice.get("message") or {}
         except (KeyError, IndexError, TypeError) as exc:
-            raise ModelError("Model provider returned an unexpected payload") from exc
+            raise ModelError(
+                "Model provider returned an unexpected payload",
+                failure=ProviderFailure(ProviderFailureKind.UNKNOWN, True),
+            ) from exc
         reasoning_field = self.resolved.reasoning_field or "reasoning_content"
         tool_calls: list[ToolCall] = []
         for index, call in enumerate(raw_message.get("tool_calls") or []):
@@ -353,7 +422,10 @@ class OpenAICompatibleProvider(BaseModelProvider):
                     if response.status_code >= 400:
                         body = (await response.aread()).decode(errors="replace")
                         raise ModelError(
-                            f"Model provider returned {response.status_code}: {body[:500]}"
+                            f"Model provider returned {response.status_code}: {body[:500]}",
+                            failure=_http_failure(
+                                response.status_code, body, response.headers
+                            ),
                         )
                     content_type = _content_type(response)
                     if "text/event-stream" not in content_type:
@@ -361,7 +433,12 @@ class OpenAICompatibleProvider(BaseModelProvider):
                         raise ModelError(
                             "Model provider returned "
                             f"{content_type or 'an unknown content type'} instead of "
-                            f"an SSE stream: {body[:300]}"
+                            f"an SSE stream: {body[:300]}",
+                            failure=ProviderFailure(
+                                ProviderFailureKind.INCOMPLETE_STREAM,
+                                True,
+                                classification="incomplete-stream",
+                            ),
                         )
                     async for line in response.aiter_lines():
                         line = line.strip()
@@ -377,7 +454,10 @@ class OpenAICompatibleProvider(BaseModelProvider):
                             continue
                         if isinstance(chunk, dict) and chunk.get("error"):
                             raise ModelError(
-                                f"Model provider stream error: {str(chunk['error'])[:300]}"
+                                f"Model provider stream error: {str(chunk['error'])[:300]}",
+                                failure=ProviderFailure(
+                                    ProviderFailureKind.PROVIDER_INTERNAL, True
+                                ),
                             )
                         if chunk.get("usage"):
                             raw_usage = chunk["usage"]
@@ -423,12 +503,28 @@ class OpenAICompatibleProvider(BaseModelProvider):
                                 slot["arguments"] += function["arguments"]
                                 estimated_completion += max(1, len(function["arguments"]) // 4)
         except httpx.HTTPError as exc:
-            raise ModelError(f"Model stream failed: {exc}") from exc
+            raise ModelError(
+                f"Model stream failed: {exc}", failure=_transport_failure(exc)
+            ) from exc
 
         if not saw_data:
-            raise ModelError("Model provider returned an empty stream (no data events)")
+            raise ModelError(
+                "Model provider returned an empty stream (no data events)",
+                failure=ProviderFailure(
+                    ProviderFailureKind.INCOMPLETE_STREAM,
+                    True,
+                    classification="incomplete-stream",
+                ),
+            )
         if not saw_choice:
-            raise ModelError("Model provider stream contained no completion choices")
+            raise ModelError(
+                "Model provider stream contained no completion choices",
+                failure=ProviderFailure(
+                    ProviderFailureKind.INCOMPLETE_STREAM,
+                    True,
+                    classification="incomplete-stream",
+                ),
+            )
 
         if think_parser is not None:
             for kind, chunk in think_parser.flush():

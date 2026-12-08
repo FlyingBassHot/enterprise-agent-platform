@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -62,9 +64,43 @@ class PayloadTooLargeError(AppError):
     code = "payload_too_large"
 
 
+class ProviderFailureKind(StrEnum):
+    AUTHENTICATION = "authentication"
+    RATE_LIMIT = "rate_limit"
+    QUOTA = "quota"
+    PROVIDER_INTERNAL = "provider_internal"
+    TRANSPORT = "transport"
+    INCOMPLETE_STREAM = "incomplete_stream"
+    TIMEOUT = "timeout"
+    CONTEXT_OVERFLOW = "context_overflow"
+    INVALID_REQUEST = "invalid_request"
+    CONTENT_FILTER = "content_filter"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderFailure:
+    kind: ProviderFailureKind
+    retryable: bool
+    http_status: int | None = None
+    retry_after_ms: int | None = None
+    operation: str | None = None
+    classification: str | None = None
+
+
 class ModelError(AppError):
     status_code = 502
     code = "model_error"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failure: ProviderFailure | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(message, **kwargs)
+        self.failure = failure
 
 
 class ToolError(AppError):

@@ -81,6 +81,7 @@ from app.modules.runtime.execution_phase import (
 )
 from app.modules.runtime.file_guard import check_write, record_success
 from app.modules.runtime.thinking_policy import resolve_thinking_effort
+from app.modules.runtime.tool_input_repair import repair_tool_arguments
 from app.modules.runtime.tool_results import spill_tool_output
 from app.modules.runtime.turn_policy import (
     LENGTH_CONTINUATION_PROMPT,
@@ -396,57 +397,6 @@ def build_agent_graph(
                 "final_output": partial,
                 "stop_reason": "token_budget",
             }
-        phase_budget = state.get("phase_token_budget")
-        phase_used = used_tokens - int(state.get("phase_start_tokens", 0) or 0)
-        if phase_budget is not None and phase_used >= int(phase_budget):
-            await sink.emit(
-                "budget_exhausted",
-                {
-                    "kind": "phase_tokens",
-                    "phase": phase,
-                    "used": phase_used,
-                    "limit": int(phase_budget),
-                },
-            )
-            if phase == PHASE_PLAN:
-                # A plan budget stop is a handoff, not a terminal failure:
-                # Build must get a chance to execute with its own budget.
-                build_budget = snapshot.build_token_budget
-                execution_budget = (
-                    None if snapshot.token_budget_auto else snapshot.token_budget
-                )
-                if build_budget is not None and execution_budget is not None:
-                    build_budget = min(int(build_budget), int(execution_budget))
-                messages = list(state.get("messages", []))
-                messages.append({"role": "system", "content": BUILD_PHASE_PROMPT})
-                await sink.emit(
-                    "execution_phase_changed",
-                    {
-                        "from": PHASE_PLAN,
-                        "to": PHASE_BUILD,
-                        "reason": "plan_token_budget",
-                        "step": steps,
-                    },
-                )
-                return {
-                    "error": None,
-                    "steps": steps,
-                    "pending_tool_calls": [],
-                    "final_output": None,
-                    "phase": PHASE_BUILD,
-                    "phase_start_steps": steps,
-                    "phase_start_tokens": used_tokens,
-                    "phase_token_budget": build_budget,
-                    "messages": messages,
-                    "empty_response_retry": True,
-                }
-            return {
-                "error": None,
-                "steps": steps,
-                "pending_tool_calls": [],
-                "final_output": partial,
-                "stop_reason": "phase_token_budget",
-            }
         step_limit_finalizing = (
             bool(state.get("step_limit_finalizing")) and steps >= max_iterations
         )
@@ -579,6 +529,30 @@ def build_agent_graph(
         )
 
         profile = model_profile_from_resolver(resolved, snapshot, settings)
+        # Fit output before the hard input check so a small window leaves room
+        # for the actual prompt and tool schemas, matching OpenCode's
+        # prompt-aware output limit.
+        early_prompt_tokens = count_messages_tokens(
+            [message.model_dump(exclude_none=True) for message in to_chat_messages(messages)]
+        ) + count_tokens(json.dumps(tool_payloads, ensure_ascii=False, default=str))
+        early_prompt_tokens += count_tokens(
+            render_platform_context(
+                user=user,
+                execution_id=execution_id,
+                snapshot=snapshot,
+                memory=state.get("memory_context", ""),
+                workspace_path=state.get("workspace_path"),
+                workspace_writable=bool(state.get("workspace_writable")),
+            )
+        )
+        fitted_output = fit_output_limit(
+            model_max_tokens or profile.max_output_tokens,
+            profile.context_window,
+            early_prompt_tokens,
+            reserve_tokens=profile.safety_margin,
+        )
+        model_max_tokens = fitted_output
+        profile = profile.model_copy(update={"max_output_tokens": fitted_output})
         hard_input_limit = max(
             0,
             profile.context_window
@@ -828,6 +802,7 @@ def build_agent_graph(
             model_max_tokens,
             profile.context_window,
             prompt_tokens,
+            reserve_tokens=profile.safety_margin,
         )
         if model_max_tokens != requested_max_tokens:
             await sink.emit(
@@ -857,6 +832,10 @@ def build_agent_graph(
         finish_reason = "stop"
         call_completion_tokens = 0
         error: str | None = None
+        failure = None
+        failure_http_status = None
+        failure_operation = None
+        retry_after_ms = None
         reasoning_started: float | None = None
         reasoning_chars = 0
         reasoning_total_chars = 0
@@ -955,13 +934,42 @@ def build_agent_graph(
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - model errors surface as failed executions
+            failure = getattr(exc, "failure", None)
             error = f"model call failed: {exc}"
 
         # Flush a reasoning buffer on timeout/error too; the provider may have
         # delivered useful thinking before the failure.
         await close_reasoning()
 
-        failure_kind = _classify_model_failure(error, finish_reason) if error else None
+        if failure is not None:
+            raw_kind = getattr(failure.kind, "value", str(failure.kind))
+            failure_kind = {
+                "incomplete_stream": "provider_stream_interrupted",
+                "transport": "provider_stream_interrupted",
+                "provider_internal": "provider_5xx",
+                "rate_limit": "provider_429",
+                "timeout": "provider_timeout",
+                "authentication": "provider_auth",
+                "context_overflow": "context_overflow",
+                "invalid_request": "provider_invalid_request",
+            }.get(raw_kind, "provider_error")
+            retryable = bool(getattr(failure, "retryable", False))
+            retry_after_ms = getattr(failure, "retry_after_ms", None)
+            failure_http_status = getattr(failure, "http_status", None)
+            failure_operation = getattr(failure, "operation", None)
+        else:
+            failure_kind = (
+                _classify_model_failure(error, finish_reason) if error else None
+            )
+            retryable = failure_kind in {
+                "provider_5xx",
+                "provider_429",
+                "provider_timeout",
+                "provider_stream_interrupted",
+            }
+            retry_after_ms = None
+            failure_http_status = None
+            failure_operation = None
         latency_ms = int((time.perf_counter() - started) * 1000)
         await sink.record_llm_call(
             LLMCallRecord(
@@ -990,6 +998,10 @@ def build_agent_graph(
                 "status": "failed" if error else "success",
                 "error": error,
                 "failure_kind": failure_kind,
+                "retryable": retryable if failure_kind else None,
+                "http_status": failure_http_status,
+                "operation": failure_operation,
+                "retry_after_ms": retry_after_ms,
                 "reasoning_chars": reasoning_total_chars,
             },
         )
@@ -999,6 +1011,10 @@ def build_agent_graph(
                 {
                     "step": steps,
                     "failure_kind": failure_kind,
+                    "retryable": retryable,
+                    "http_status": failure_http_status,
+                    "operation": failure_operation,
+                    "retry_after_ms": retry_after_ms,
                     "error": error[:500],
                 },
             )
@@ -1033,28 +1049,37 @@ def build_agent_graph(
                         "context_compact_retry": True,
                     }
             attempts = int(state.get("model_retry_attempts", 0) or 0)
-            retryable = failure_kind in {
-                "provider_5xx",
-                "provider_429",
-                "provider_timeout",
-                "provider_stream_interrupted",
-            }
+            timeout_attempts = int(state.get("model_timeout_retry_attempts", 0) or 0)
+            retry_limit = (
+                3
+                if failure_kind == "provider_timeout"
+                else 10
+            )
+            timeout_exhausted = (
+                failure_kind == "provider_timeout" and timeout_attempts >= 3
+            )
             if (
                 retryable
-                and attempts < 2
+                and attempts < retry_limit
+                and not timeout_exhausted
                 and not text_parts
                 and not tool_calls
                 and reasoning_chars == 0
             ):
-                delay = min(2.0, 0.5 * (2**attempts))
+                # OpenCode-style exponential retry: 2s, 4s, 8s, then 10s.
+                delay = min(10.0, 2.0 * (2**attempts))
+                if retry_after_ms:
+                    delay = max(delay, min(900.0, retry_after_ms / 1000))
                 await sink.emit(
                     "model_retry",
                     {
                         "step": steps,
                         "attempt": attempts + 1,
-                        "max_attempts": 2,
+                        "max_attempts": retry_limit,
                         "failure_kind": failure_kind,
+                        "retryable": True,
                         "delay_ms": int(delay * 1000),
+                        "recovery": "retry_same_provider",
                     },
                 )
                 await asyncio.sleep(delay)
@@ -1068,6 +1093,11 @@ def build_agent_graph(
                     "usage": usage,
                     "empty_response_retry": True,
                     "model_retry_attempts": attempts + 1,
+                    "model_timeout_retry_attempts": (
+                        timeout_attempts + 1
+                        if failure_kind == "provider_timeout"
+                        else timeout_attempts
+                    ),
                 }
             error = f"{failure_kind}: {error}"
 
@@ -1574,6 +1604,18 @@ def build_agent_graph(
                 continue
             seen_call_ids.add(call_id)
             descriptor = descriptor_map.get(name)
+            arguments = dict(call.get("arguments") or {})
+            if descriptor is not None and arguments:
+                repaired, repaired_changed = repair_tool_arguments(
+                    arguments, descriptor.input_schema
+                )
+                if repaired_changed:
+                    call["arguments"] = repaired
+                    arguments = repaired
+                    await sink.emit(
+                        "tool_arguments_repaired",
+                        {"tool_name": name, "call_id": call_id},
+                    )
             if not phase_allows_tool(str(state.get("phase") or PHASE_BUILD), name):
                 decisions[call_index] = {
                     "approved": False,
@@ -1587,7 +1629,7 @@ def build_agent_graph(
             relative, file_reason = check_write(
                 workspace_path=state.get("workspace_path"),
                 tool_name=name,
-                arguments=dict(call.get("arguments") or {}),
+                arguments=arguments,
                 versions=file_versions,
             )
             if file_reason:
@@ -1625,7 +1667,7 @@ def build_agent_graph(
                     "policy": policy,
                 }
                 continue
-            signature = _tool_signature(name, call.get("arguments") or {})
+            signature = _tool_signature(name, arguments)
             allowed_so_far = (
                 tool_counts.get(signature, 0) + pending_counts.get(signature, 0) + 1
             )
@@ -1642,7 +1684,7 @@ def build_agent_graph(
                 pending_counts[signature] = pending_counts.get(signature, 0) + 1
                 decisions[call_index] = {"approved": True, "comment": "", "policy": policy}
                 continue
-            raw_arguments = dict(call.get("arguments") or {})
+            raw_arguments = dict(arguments)
             safe_arguments = mask_arguments(
                 raw_arguments, getattr(descriptor, "sensitive_fields", ())
             )
@@ -1704,6 +1746,13 @@ def build_agent_graph(
             name = str(call.get("name") or "")
             arguments = dict(call.get("arguments") or {})
             descriptor = descriptor_map.get(name)
+            if descriptor is not None and arguments:
+                repaired, repaired_changed = repair_tool_arguments(
+                    arguments, descriptor.input_schema
+                )
+                if repaired_changed:
+                    call["arguments"] = repaired
+                    arguments = repaired
             decision = decisions.get(call_index) or {"approved": False, "comment": ""}
             if decision.get("invalid"):
                 outcomes_by_index[call_index] = {
@@ -2144,18 +2193,9 @@ def build_agent_graph(
                 "step": step,
             },
         )
-        snapshot = AgentSnapshot.model_validate(state["agent_snapshot"])
-        build_budget = snapshot.build_token_budget
-        execution_budget = (
-            None if snapshot.token_budget_auto else snapshot.token_budget
-        )
-        if build_budget is not None and execution_budget is not None:
-            build_budget = min(int(build_budget), int(execution_budget))
         return {
             "phase": PHASE_BUILD,
             "phase_start_steps": step,
-            "phase_token_budget": build_budget,
-            "phase_start_tokens": int((state.get("usage") or {}).get("total_tokens", 0)),
             "tool_result_chars": 0,
             "messages": messages,
         }
@@ -2242,7 +2282,6 @@ def build_agent_graph(
             "output_truncated",
             "length",
             "output_limit",
-            "phase_token_budget",
         }:
             # A truncated/empty answer is not a completion claim: keep the
             # reason and do not spend a verification retry on it.

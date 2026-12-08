@@ -22,6 +22,7 @@ def fit_output_limit(
     prompt_tokens: int | None = None,
     *,
     headroom: float = OUTPUT_WINDOW_HEADROOM,
+    reserve_tokens: int = 0,
 ) -> int:
     """Return the output budget for one model call.
 
@@ -34,7 +35,11 @@ def fit_output_limit(
     limit = min(int(value), OUTPUT_TOKEN_MAX)
     if prompt_tokens is None or context_window <= 0:
         return limit
-    room = math.floor(context_window * (1 - headroom)) - max(0, int(prompt_tokens))
+    room = (
+        math.floor(context_window * (1 - headroom))
+        - max(0, int(prompt_tokens))
+        - max(0, int(reserve_tokens))
+    )
     return min(limit, max(OUTPUT_TOKEN_MIN, room))
 
 

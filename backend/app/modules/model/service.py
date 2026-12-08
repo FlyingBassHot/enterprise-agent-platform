@@ -189,7 +189,6 @@ class ModelService(ModelGateway):
             )
             max_tokens = min(
                 requested_output,
-                max(1, context_window // 2),
                 max(1, context_window - 1024),
             )
         else:

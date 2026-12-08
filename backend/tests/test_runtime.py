@@ -1910,43 +1910,6 @@ async def test_phase_tool_result_budget_bounds_many_results(checkpointer) -> Non
     assert injected <= 60_000
 
 
-async def test_phase_token_budget_stops_before_another_model_call(checkpointer) -> None:
-    sink = FakeSink()
-    model = FakeModel(
-        [
-            {"content": "plan"},
-            {"tool_calls": [{"name": "echo", "arguments": {"n": 1}}]},
-            {"content": "should not run"},
-        ]
-    )
-    runtime = RuntimeService(
-        model_gateway=model,
-        tool_gateway=FakeTools([make_tool("echo")]),
-        sink=sink,
-        checkpointer=checkpointer,
-    )
-
-    result = await runtime.run(
-        execution_id="exec-phase-budget",
-        snapshot=make_snapshot(
-            strategy="plan_build",
-            build_token_budget=1,
-            tool_names=["echo"],
-        ),
-        user=USER,
-        user_text="run",
-    )
-
-    assert result.status == "incomplete"
-    assert result.output_payload["stop_reason"] == "phase_token_budget"
-    assert len(model.calls) == 2
-    assert any(
-        event["type"] == "budget_exhausted"
-        and event["payload"]["kind"] == "phase_tokens"
-        for event in sink.events
-    )
-
-
 async def test_large_tool_result_spills_to_workspace(checkpointer, tmp_path) -> None:
     class _HugeTools(FakeTools):
         async def execute(self, invocation, user):
@@ -1995,41 +1958,6 @@ async def test_large_tool_result_spills_to_workspace(checkpointer, tmp_path) -> 
         message for message in model.calls[1]["messages"] if message.role == "tool"
     ]
     assert ".platform/tool-results" in tool_messages[0].content
-
-
-async def test_plan_budget_exhaustion_hands_off_instead_of_failing(checkpointer) -> None:
-    sink = FakeSink()
-    model = FakeModel(
-        [
-            {"tool_calls": [{"name": "echo", "arguments": {"n": 1}}]},
-            {"content": "built"},
-        ]
-    )
-    runtime = RuntimeService(
-        model_gateway=model,
-        tool_gateway=FakeTools([make_tool("echo")]),
-        sink=sink,
-        checkpointer=checkpointer,
-    )
-
-    result = await runtime.run(
-        execution_id="exec-plan-budget-handoff",
-        snapshot=make_snapshot(
-            strategy="plan_build",
-            plan_token_budget=1,
-            tool_names=["echo"],
-        ),
-        user=USER,
-        user_text="build",
-    )
-
-    assert result.status == "completed", result.error
-    assert result.output_text == "built"
-    assert any(
-        event["type"] == "execution_phase_changed"
-        and event["payload"]["reason"] == "plan_token_budget"
-        for event in sink.events
-    )
 
 
 async def test_thinking_deltas_are_coalesced(checkpointer) -> None:
@@ -2222,3 +2150,104 @@ async def test_malformed_tool_arguments_return_error_and_retry(checkpointer) -> 
     retry_messages = model.calls[1]["messages"]
     tool_error = next(message for message in retry_messages if message.role == "tool")
     assert "invalid_arguments" in tool_error.content
+
+
+async def test_schema_directed_tool_arguments_are_repaired(checkpointer) -> None:
+    sink = FakeSink()
+    descriptor = make_tool(
+        "echo",
+        "low",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer"},
+                "enabled": {"type": "boolean"},
+            },
+        },
+    )
+    tools = FakeTools([descriptor])
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "name": "echo",
+                        "arguments": {"count": "2", "enabled": "true"},
+                    }
+                ]
+            },
+            {"content": "done"},
+        ]
+    )
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-repair-tool-input",
+        snapshot=make_snapshot(tool_names=["echo"]),
+        user=USER,
+        user_text="call it",
+    )
+
+    assert result.status == "completed", result.error
+    assert tools.invocations[0].arguments == {"count": 2, "enabled": True}
+    assert "tool_arguments_repaired" in sink.types()
+
+
+async def test_typed_incomplete_stream_failure_retries_without_string_matching(
+    checkpointer,
+) -> None:
+    from app.core.exceptions import ProviderFailure, ProviderFailureKind
+
+    class _TypedFailureModel(FakeModel):
+        def __init__(self) -> None:
+            super().__init__([{"content": "typed recovery"}])
+            self.failures = 1
+
+        def stream_chat(self, **kwargs: Any) -> AsyncIterator[ModelStreamEvent]:
+            self.calls.append({"messages": list(kwargs["messages"])})
+            failure = self.failures > 0
+            if failure:
+                self.failures -= 1
+
+            async def generator() -> AsyncIterator[ModelStreamEvent]:
+                if failure:
+                    raise ModelError(
+                        "connection dropped",
+                        failure=ProviderFailure(
+                            ProviderFailureKind.INCOMPLETE_STREAM,
+                            True,
+                            operation="read",
+                            classification="incomplete-stream",
+                        ),
+                    )
+                yield ModelStreamEvent(kind="delta", content="typed recovery")
+                yield ModelStreamEvent(
+                    kind="done",
+                    finish_reason="stop",
+                    usage=Usage(prompt_tokens=7, completion_tokens=3, total_tokens=10),
+                )
+
+            return generator()
+
+    sink = FakeSink()
+    model = _TypedFailureModel()
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+    result = await runtime.run(
+        execution_id="exec-typed-stream",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="retry",
+    )
+    assert result.status == "completed", result.error
+    retry = next(event for event in sink.events if event["type"] == "model_retry")
+    assert retry["payload"]["failure_kind"] == "provider_stream_interrupted"

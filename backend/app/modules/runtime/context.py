@@ -94,8 +94,6 @@ class AgentState(TypedDict, total=False):
     phase: Annotated[str, _last_update]
     phase_start_steps: Annotated[int, _last_update]
     plan_max_steps: int
-    phase_token_budget: int | None
-    phase_start_tokens: int
     # Model-maintained plan, re-injected on every model call.
     plan: list[dict[str, str]]
     # Why the loop stopped early; "max_iterations" / "verification_failed"
@@ -118,6 +116,7 @@ class AgentState(TypedDict, total=False):
     reasoning_effort_retry: Annotated[bool, _last_update]
     # Bounded retries for transient provider failures before any output.
     model_retry_attempts: Annotated[int, _last_update]
+    model_timeout_retry_attempts: Annotated[int, _last_update]
     # One deterministic compact-and-retry after a provider context overflow.
     context_compact_retry: Annotated[bool, _last_update]
     # Number of bounded continuations after finish_reason=length.
