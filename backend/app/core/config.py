@@ -79,6 +79,10 @@ class Settings(BaseSettings):
     vision_enabled: bool = True
     vision_max_images: int = 4
     vision_image_max_mb: int = 8
+    # OpenCode-style inline media budget: trim oldest images when total bytes
+    # cross the trigger, down to the target.
+    vision_total_trigger_mb: int = 25
+    vision_total_target_mb: int = 15
 
     # Scanned-PDF OCR. Requires pdftoppm/tesseract and the configured language
     # data (install chi_sim for Chinese).

@@ -27,6 +27,19 @@ def test_http_statuses_map_to_typed_provider_failures() -> None:
     assert internal.kind is ProviderFailureKind.PROVIDER_INTERNAL
     assert internal.retryable is True
 
+    quota = _http_failure(
+        400, '{"error":{"code":"insufficient_quota","message":"no quota"}}', {}
+    )
+    assert quota.kind is ProviderFailureKind.QUOTA
+    assert quota.retryable is False
+
+    context = _http_failure(
+        400,
+        '{"error":{"code":"context_length_exceeded","message":"too long"}}',
+        {},
+    )
+    assert context.kind is ProviderFailureKind.CONTEXT_OVERFLOW
+
 
 def test_transport_failures_are_typed() -> None:
     timeout = _transport_failure(httpx.ReadTimeout("timed out"))

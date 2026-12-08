@@ -254,6 +254,23 @@ class RuntimeService:
             if image.artifact_id is None:
                 image = image.model_copy(update={"artifact_id": artifact_id})
             selected.append(image)
+        trigger_bytes = max(0, int(settings.vision_total_trigger_mb)) * 1024 * 1024
+        target_bytes = max(0, int(settings.vision_total_target_mb)) * 1024 * 1024
+        if trigger_bytes and selected:
+            total_bytes = sum(image.size for image in selected)
+            if total_bytes > trigger_bytes:
+                original_count = len(selected)
+                while selected and total_bytes > target_bytes:
+                    removed = selected.pop(0)
+                    total_bytes -= removed.size
+                await self.sink.emit(
+                    "vision_input_trimmed",
+                    {
+                        "removed": original_count - len(selected),
+                        "kept": len(selected),
+                        "bytes": total_bytes,
+                    },
+                )
         if selected:
             await self.sink.emit(
                 "vision_input",

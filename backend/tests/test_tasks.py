@@ -204,6 +204,8 @@ async def test_task_is_not_readable_by_other_users(
         f"{API}/executions", headers=admin, json={"agent_id": "agent-1", "input": "私有任务"}
     )
     task_id = created.json()["task_id"]
+    # Do not leave a runner sleeping past this test's lifespan teardown.
+    await _wait_for(client, admin, created.json()["id"])
 
     username = f"viewer_{uuid.uuid4().hex[:8]}"
     registered = await client.post(

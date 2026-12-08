@@ -50,6 +50,23 @@ def _repair(
         if isinstance(defs, Mapping) and isinstance(defs.get(name), Mapping):
             return _repair(value, defs[name], root, depth + 1)
 
+    for key in ("anyOf", "oneOf"):
+        branches = schema.get(key)
+        if isinstance(branches, list):
+            for branch in branches:
+                if not isinstance(branch, Mapping):
+                    continue
+                branch_types = _types(branch)
+                if not branch_types or type(value).__name__ in {
+                    "dict" if "object" in branch_types else "",
+                    "list" if "array" in branch_types else "",
+                    "bool" if "boolean" in branch_types else "",
+                    "int" if "integer" in branch_types else "",
+                    "float" if "number" in branch_types else "",
+                }:
+                    return _repair(value, branch, root, depth + 1)
+            return value, False
+
     types = _types(schema)
     if "object" in types:
         parsed = _parse_json_container(value)
@@ -66,6 +83,14 @@ def _repair(
         for key, item in parsed.items():
             child = properties.get(key)
             if not isinstance(child, Mapping):
+                extra_schema = schema.get("additionalProperties")
+                if isinstance(extra_schema, Mapping):
+                    repaired, child_changed = _repair(
+                        item, extra_schema, root, depth + 1
+                    )
+                    result[str(key)] = repaired
+                    changed = changed or child_changed
+                    continue
                 if closed:
                     changed = True
                     continue
@@ -95,15 +120,26 @@ def _repair(
         parsed = _parse_json_container(value)
         if not isinstance(parsed, list):
             return value, False
-        items_schema = schema.get("items")
-        if not isinstance(items_schema, Mapping):
-            return parsed, parsed is not value
         changed = parsed is not value
+        prefix = schema.get("prefixItems")
+        items_schema = schema.get("items")
         result: list[Any] = []
-        for item in parsed:
-            repaired, child_changed = _repair(item, items_schema, root, depth + 1)
-            result.append(repaired)
-            changed = changed or child_changed
+        for index, item in enumerate(parsed):
+            child_schema = (
+                prefix[index]
+                if isinstance(prefix, list)
+                and index < len(prefix)
+                and isinstance(prefix[index], Mapping)
+                else items_schema
+            )
+            if isinstance(child_schema, Mapping):
+                repaired, child_changed = _repair(
+                    item, child_schema, root, depth + 1
+                )
+                result.append(repaired)
+                changed = changed or child_changed
+            else:
+                result.append(item)
         return result, changed
 
     if "boolean" in types and isinstance(value, str):

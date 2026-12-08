@@ -628,16 +628,21 @@ def build_agent_graph(
         # loop does not pay for the same summary on every step.
         compaction_usage: dict[str, int] = {}
         if message_budget > 0:
+            # OpenCode keeps a large reserve (15% or 16k) and a recent tail;
+            # the summary gets a meaningful output budget instead of a fixed
+            # 2k slice.
             reserve_tokens = min(
-                DEFAULT_RESERVE_TOKENS, max(512, message_budget // 4)
+                max(DEFAULT_RESERVE_TOKENS, int(profile.context_window * 0.15)),
+                max(1024, int(profile.context_window * 0.5)),
             )
             keep_recent_tokens = min(
-                DEFAULT_KEEP_RECENT_TOKENS, max(256, message_budget // 2)
+                DEFAULT_KEEP_RECENT_TOKENS,
+                max(512, int(profile.context_window * 0.20)),
             )
             compaction_config = CompactionConfig(
                 reserve_tokens=reserve_tokens,
                 keep_recent_tokens=keep_recent_tokens,
-                summary_max_tokens=min(2048, max(256, message_budget // 4)),
+                summary_max_tokens=min(8192, max(2048, message_budget // 2)),
             )
             compaction_window = message_budget + reserve_tokens
             if should_compact(
@@ -1027,7 +1032,7 @@ def build_agent_graph(
                 trimmed, dropped = enforce_hard_input_limit(
                     messages, budget_tokens=max(256, message_budget // 2)
                 )
-                if trimmed is not None and dropped:
+                if trimmed is not None:
                     await sink.emit(
                         "context_compaction_retry",
                         {

@@ -49,6 +49,24 @@ def _retry_after_ms(headers: Any) -> int | None:
 def _http_failure(status: int, body: str, headers: Any) -> ProviderFailure:
     lower = (body or "").lower()
     retry_after = _retry_after_ms(headers)
+    code = ""
+    try:
+        payload = json.loads(body)
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(error, dict):
+            code = str(error.get("code") or error.get("type") or "").lower()
+        elif isinstance(payload, dict):
+            code = str(payload.get("code") or "").lower()
+    except (TypeError, ValueError):
+        pass
+    if code in {"insufficient_quota", "quota_exceeded"}:
+        return ProviderFailure(ProviderFailureKind.QUOTA, False, status)
+    if code in {"invalid_api_key", "authentication_error", "permission_denied"}:
+        return ProviderFailure(ProviderFailureKind.AUTHENTICATION, False, status)
+    if code in {"context_length_exceeded", "context_window_exceeded"} or any(
+        token in lower for token in ("context length", "context_length", "maximum context", "too long")
+    ):
+        return ProviderFailure(ProviderFailureKind.CONTEXT_OVERFLOW, False, status)
     if status in {401, 403}:
         return ProviderFailure(ProviderFailureKind.AUTHENTICATION, False, status)
     if status == 429:
@@ -62,6 +80,8 @@ def _http_failure(status: int, body: str, headers: Any) -> ProviderFailure:
             ProviderFailureKind.PROVIDER_INTERNAL, True, status, retry_after
         )
     if status == 413:
+        return ProviderFailure(ProviderFailureKind.INVALID_REQUEST, False, status)
+    if any(token in lower for token in ("too many images", "too many pdf", "media limit")):
         return ProviderFailure(ProviderFailureKind.INVALID_REQUEST, False, status)
     if status in {400, 422} and any(
         token in lower for token in ("context length", "context_length", "maximum context", "too long")
