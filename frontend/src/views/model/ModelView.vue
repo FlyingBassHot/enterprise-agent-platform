@@ -316,7 +316,9 @@ function onAdvancedOverrideChange(value: boolean): void {
   if (!value) void detectCatalog()
 }
 
-function applyModelPreset(kind: 'deepseek' | 'qwen' | 'qwen_vl') {
+function applyModelPreset(
+  kind: 'deepseek_api' | 'qwen_api' | 'qwen_vl_api' | 'qwen_local' | 'qwen_vl_local',
+) {
   configForm.value.supports_tools = true
   configForm.value.supports_streaming = true
   configForm.value.supports_json = true
@@ -324,13 +326,15 @@ function applyModelPreset(kind: 'deepseek' | 'qwen' | 'qwen_vl') {
   configForm.value.reasoning_field = 'reasoning_content'
   configForm.value.thinking_format = 'reasoning_content'
   configForm.value.reasoning_efforts = ['low', 'medium', 'high']
-  if (kind === 'qwen_vl') {
+  if (kind === 'qwen_vl_api' || kind === 'qwen_vl_local') {
     configForm.value.supports_vision = true
     configForm.value.vision_formats = ['png', 'jpeg', 'webp', 'gif']
   }
   const extra = parseExtra(configForm.value.extraText)
   if (!extra) return
-  if (kind === 'qwen' || kind === 'qwen_vl') {
+  // chat_template_kwargs is a vLLM/local-serving field, not a hosted API
+  // parameter. Only add it for the explicitly local presets.
+  if (kind === 'qwen_local' || kind === 'qwen_vl_local') {
     const body = (
       typeof extra.request_body === 'object' && extra.request_body !== null
         ? { ...(extra.request_body as Record<string, unknown>) }
@@ -346,13 +350,14 @@ function applyModelPreset(kind: 'deepseek' | 'qwen' | 'qwen_vl') {
     extra.request_body = body
   }
   configForm.value.extraText = JSON.stringify(extra, null, 2)
-  ElMessage.success(
-    kind === 'deepseek'
-      ? '已应用 DeepSeek 本地预设'
-      : kind === 'qwen_vl'
-        ? '已应用 Qwen-VL 本地预设'
-        : '已应用 Qwen3 本地预设',
-  )
+  const labels: Record<typeof kind, string> = {
+    deepseek_api: 'DeepSeek API',
+    qwen_api: 'Qwen API',
+    qwen_vl_api: 'Qwen-VL API',
+    qwen_local: 'Qwen3 本地（vLLM）',
+    qwen_vl_local: 'Qwen-VL 本地（vLLM）',
+  }
+  ElMessage.success(`已应用 ${labels[kind]} 预设`)
 }
 
 function parseExtra(text: string): Record<string, unknown> | null {
@@ -746,12 +751,21 @@ onMounted(load)
             <el-input v-model="configForm.display_name" placeholder="用于界面展示" />
           </el-form-item>
         </div>
-        <el-form-item label="本地模型预设">
-          <el-button size="small" @click="applyModelPreset('deepseek')">DeepSeek 本地</el-button>
-          <el-button size="small" @click="applyModelPreset('qwen')">Qwen3 本地</el-button>
-          <el-button size="small" @click="applyModelPreset('qwen_vl')">Qwen-VL 本地</el-button>
+        <el-form-item label="模型预设">
+          <div class="preset-row">
+            <span class="muted">API</span>
+            <el-button size="small" @click="applyModelPreset('deepseek_api')">DeepSeek</el-button>
+            <el-button size="small" @click="applyModelPreset('qwen_api')">Qwen</el-button>
+            <el-button size="small" @click="applyModelPreset('qwen_vl_api')">Qwen-VL</el-button>
+          </div>
+          <div class="preset-row">
+            <span class="muted">本地</span>
+            <el-button size="small" @click="applyModelPreset('qwen_local')">Qwen3 vLLM</el-button>
+            <el-button size="small" @click="applyModelPreset('qwen_vl_local')">Qwen-VL vLLM</el-button>
+          </div>
           <div class="inline-hint muted">
-            仍可使用预设快速填入请求参数；在下方模型名中填写已知 Qwen/DeepSeek 型号会自动匹配目录。
+            第一版优先使用 API；本地 vLLM 预设会额外写入 `chat_template_kwargs`。
+            在模型名中填写已知 Qwen/DeepSeek 型号会自动匹配目录。
           </div>
         </el-form-item>
         <div class="grid-2">
@@ -969,6 +983,19 @@ onMounted(load)
   flex-wrap: wrap;
   gap: 8px;
   margin: -4px 0 10px;
+  font-size: 12px;
+}
+
+.preset-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.preset-row .muted {
+  min-width: 28px;
   font-size: 12px;
 }
 
