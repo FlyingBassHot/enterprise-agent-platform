@@ -199,6 +199,26 @@ function resetDrag() {
       @dragend="resetDrag"
       @drop="onDrop"
     >
+      <div v-if="attachments.length" class="attachment-strip" aria-label="已选附件">
+        <span v-for="(file, index) in attachments" :key="file.id || `${file.filename}-${index}`" class="chip">
+          <AttachmentPreview :artifact="file" compact :interactive="false" />
+          <span class="chip-name" :title="file.filename">{{ file.filename }}</span>
+          <span class="chip-size">{{ formatBytes(file.size) }}</span>
+          <button
+            type="button"
+            class="chip-remove"
+            :disabled="disabled"
+            :aria-label="`移除附件 ${file.filename}`"
+            :title="`移除附件 ${file.filename}`"
+            @click="emit('remove-attachment', index)"
+          >
+            <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <path d="M3 3l6 6M9 3l-6 6" stroke-linecap="round" />
+            </svg>
+          </button>
+        </span>
+      </div>
+
       <textarea
         ref="textareaRef"
         class="input"
@@ -262,25 +282,6 @@ function resetDrag() {
 
           <span v-if="uploading" class="upload-state" role="status">上传中…</span>
 
-          <div v-if="attachments.length" class="attachments" aria-label="已选附件">
-            <span v-for="(file, index) in attachments" :key="file.id || `${file.filename}-${index}`" class="chip">
-              <AttachmentPreview :artifact="file" compact :interactive="false" />
-              <span class="chip-name" :title="file.filename">{{ file.filename }}</span>
-              <span class="chip-size">{{ formatBytes(file.size) }}</span>
-              <button
-                type="button"
-                class="chip-remove"
-                :disabled="disabled"
-                :aria-label="`移除附件 ${file.filename}`"
-                :title="`移除附件 ${file.filename}`"
-                @click="emit('remove-attachment', index)"
-              >
-                <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-                  <path d="M3 3l6 6M9 3l-6 6" stroke-linecap="round" />
-                </svg>
-              </button>
-            </span>
-          </div>
         </div>
 
         <div class="tools-right">
@@ -497,12 +498,12 @@ function resetDrag() {
   animation: spin 0.7s linear infinite;
 }
 
-.attachments {
+.attachment-strip {
   display: flex;
-  flex: 1;
   flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
+  padding: 0 4px 10px;
 }
 
 .chip {
@@ -510,14 +511,21 @@ function resetDrag() {
   align-items: center;
   gap: 6px;
   max-width: 260px;
-  height: 28px;
-  padding: 0 4px 0 9px;
+  min-height: 36px;
+  padding: 4px 6px;
   border: 1px solid var(--border);
   border-radius: 999px;
   background: var(--surface);
   color: var(--text);
   font-size: 12px;
   line-height: 1;
+}
+
+.attachment-strip :deep(.attachment-preview.compact img),
+.attachment-strip :deep(.attachment-preview.compact .attachment-placeholder) {
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
 }
 
 .chip-name {

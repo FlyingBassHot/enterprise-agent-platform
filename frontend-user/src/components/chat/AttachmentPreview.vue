@@ -111,6 +111,25 @@ button.attachment-preview {
   background: var(--app-surface);
   flex: 0 0 auto;
 }
+.attachment-preview.image:not(.compact) {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  max-width: 190px;
+}
+.attachment-preview.image:not(.compact) img {
+  width: 190px;
+  height: auto;
+  max-height: 190px;
+  border-radius: 9px;
+}
+.attachment-preview.image:not(.compact) .attachment-placeholder {
+  width: 190px;
+  height: 120px;
+}
+.attachment-preview.image:not(.compact) .attachment-name {
+  max-width: 100%;
+}
 .attachment-preview.compact img {
   width: 24px;
   height: 24px;

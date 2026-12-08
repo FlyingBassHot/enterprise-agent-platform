@@ -71,8 +71,11 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
       :pending="message.pending"
       :error="message.error"
     >
-      <template v-if="message.artifacts?.length" #artifacts>
-        <div v-if="tone === 'user'" class="user-attachments">
+      <template
+        v-if="tone === 'user' && message.artifacts?.length"
+        #before-content
+      >
+        <div class="user-attachments">
           <AttachmentPreview
             v-for="artifact in message.artifacts"
             :key="artifact.id"
@@ -80,7 +83,12 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
             @open="openArtifact"
           />
         </div>
-        <div v-else class="message-artifacts">
+      </template>
+      <template
+        v-if="tone !== 'user' && message.artifacts?.length"
+        #artifacts
+      >
+        <div class="message-artifacts">
           <ArtifactCard
             v-for="artifact in message.artifacts"
             :key="artifact.id"
@@ -211,7 +219,7 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 8px;
+  margin-bottom: 10px;
 }
 
 .user-attachments :deep(.attachment-preview) {

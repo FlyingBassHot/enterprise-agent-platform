@@ -41,6 +41,7 @@ const showPlaceholder = computed(
           <span class="role">{{ meta.label }}</span>
           <span v-if="createdAt" class="time">{{ formatDate(createdAt) }}</span>
         </div>
+        <slot name="before-content" />
         <MarkdownRenderer
           v-if="content && role === 'assistant'"
           class="content markdown"

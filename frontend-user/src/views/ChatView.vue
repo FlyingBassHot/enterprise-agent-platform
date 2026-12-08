@@ -806,11 +806,6 @@ async function openAgents() {
   await agentsStore.load(true)
 }
 
-function handleSettings(command: 'account' | 'agents') {
-  if (command === 'account') void openAccount()
-  if (command === 'agents') void openAgents()
-}
-
 function chooseAgentById(id: string) {
   const agent = agentsStore.byId(id)
   if (!agent) return
@@ -1640,7 +1635,7 @@ onBeforeUnmount(() => {
       @select-session="handleSelectSession"
       @delete-session="handleDeleteSession"
       @open-files="openSidebarFiles"
-      @open-settings="handleSettings"
+      @open-account="openAccount"
       @refresh="refreshConversations"
       @close-mobile="mobileOpen = false"
     />
@@ -1665,39 +1660,14 @@ onBeforeUnmount(() => {
           :status-label="headerStatusLabel"
           :status-class="statusClass(status)"
           :connected="streamConnected"
-          :can-stop="canStop"
           :artifact-count="panelArtifacts.length"
           :right-open="rightVisible"
           :conversation-title="selectedConversation?.title || ''"
           :loading="agentsStore.loading"
           @open-agents="openAgents"
           @toggle-files="togglePreview"
-          @stop="cancelGeneration"
-          @open-settings="handleSettings"
         />
 
-        <button
-          class="memory-entry"
-          type="button"
-          title="长期记忆"
-          aria-label="长期记忆"
-          @click="router.push({ name: 'memory' })"
-        >
-          <svg
-            viewBox="0 0 24 24"
-            width="18"
-            height="18"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5z" />
-            <path d="M4 18.5A2.5 2.5 0 0 1 6.5 16H20" />
-          </svg>
-        </button>
       </div>
 
       <div ref="contentRow" class="content-row" :class="{ resizing }">
@@ -1990,31 +1960,6 @@ onBeforeUnmount(() => {
 .mobile-menu:hover {
   background: var(--surface);
   color: var(--text);
-}
-
-.memory-entry {
-  display: grid;
-  flex: 0 0 48px;
-  place-items: center;
-  width: 48px;
-  height: 56px;
-  padding: 0;
-  border: 0;
-  border-left: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--muted);
-  cursor: pointer;
-}
-
-.memory-entry:hover {
-  background: var(--surface);
-  color: var(--text);
-}
-
-.memory-entry:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
 }
 
 .content-row {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed } from 'vue'
 import type { AgentView } from '@own/types'
 
 const props = withDefaults(
@@ -8,7 +8,6 @@ const props = withDefaults(
     statusLabel: string
     statusClass: string
     connected: boolean
-    canStop: boolean
     artifactCount: number
     rightOpen: boolean
     conversationTitle?: string
@@ -20,15 +19,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   'open-agents': []
   'toggle-files': []
-  stop: []
-  'open-settings': [command: 'account' | 'agents']
 }>()
-
-const moreRef = ref<HTMLElement | null>(null)
-const moreButtonRef = ref<HTMLButtonElement | null>(null)
-const accountRef = ref<HTMLButtonElement | null>(null)
-const agentsRef = ref<HTMLButtonElement | null>(null)
-const settingsOpen = ref(false)
 
 const agentName = computed(() => {
   if (!props.agent) return '未知'
@@ -59,71 +50,8 @@ const selectorLabel = computed(() => {
 
 function openAgents() {
   if (props.loading) return
-  closeSettings()
   emit('open-agents')
 }
-
-function stopGeneration() {
-  if (!props.canStop || !props.connected) return
-  emit('stop')
-}
-
-async function toggleSettings() {
-  settingsOpen.value = !settingsOpen.value
-  if (settingsOpen.value) {
-    await nextTick()
-    accountRef.value?.focus()
-  }
-}
-
-function closeSettings(restoreFocus = false) {
-  if (!settingsOpen.value) return
-  settingsOpen.value = false
-  if (restoreFocus) moreButtonRef.value?.focus()
-}
-
-function chooseSettings(command: 'account' | 'agents') {
-  settingsOpen.value = false
-  emit('open-settings', command)
-  void nextTick(() => moreButtonRef.value?.focus())
-}
-
-function onMenuKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape') {
-    event.stopPropagation()
-    closeSettings(true)
-    return
-  }
-  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-  event.preventDefault()
-  const items = [accountRef.value, agentsRef.value].filter(
-    (item): item is HTMLButtonElement => item !== null,
-  )
-  if (!items.length) return
-  const current = items.indexOf(document.activeElement as HTMLButtonElement)
-  const step = event.key === 'ArrowDown' ? 1 : -1
-  items[(current + step + items.length) % items.length]?.focus()
-}
-
-function onDocumentPointerDown(event: PointerEvent) {
-  if (!settingsOpen.value) return
-  const target = event.target as Node | null
-  if (target && !moreRef.value?.contains(target)) settingsOpen.value = false
-}
-
-function onDocumentKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && settingsOpen.value) closeSettings(true)
-}
-
-onMounted(() => {
-  document.addEventListener('pointerdown', onDocumentPointerDown)
-  document.addEventListener('keydown', onDocumentKeydown)
-})
-
-onBeforeUnmount(() => {
-  document.removeEventListener('pointerdown', onDocumentPointerDown)
-  document.removeEventListener('keydown', onDocumentKeydown)
-})
 </script>
 
 <template>
@@ -167,27 +95,6 @@ onBeforeUnmount(() => {
 
     <div class="right">
       <button
-        v-if="canStop"
-        class="icon-btn stop-btn"
-        type="button"
-        title="停止生成"
-        aria-label="停止生成"
-        :disabled="!connected"
-        @click="stopGeneration"
-      >
-        <svg
-          viewBox="0 0 24 24"
-          width="18"
-          height="18"
-          fill="currentColor"
-          aria-hidden="true"
-        >
-          <rect x="7" y="7" width="10" height="10" rx="1.6" />
-        </svg>
-        <span>停止</span>
-      </button>
-
-      <button
         class="icon-btn files-btn"
         :class="{ active: rightOpen }"
         type="button"
@@ -212,47 +119,6 @@ onBeforeUnmount(() => {
         </svg>
         <span class="count">{{ artifactCount }}</span>
       </button>
-
-      <div ref="moreRef" class="more">
-        <button
-          ref="moreButtonRef"
-          class="icon-btn more-btn"
-          :class="{ active: settingsOpen }"
-          type="button"
-          title="更多"
-          aria-label="更多选项"
-          aria-haspopup="menu"
-          :aria-expanded="settingsOpen"
-          @click="toggleSettings"
-        >
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
-            <circle cx="5" cy="12" r="1.6" />
-            <circle cx="12" cy="12" r="1.6" />
-            <circle cx="19" cy="12" r="1.6" />
-          </svg>
-        </button>
-
-        <div v-if="settingsOpen" class="menu" role="menu" @keydown="onMenuKeydown">
-          <button
-            ref="accountRef"
-            class="menu-item"
-            type="button"
-            role="menuitem"
-            @click="chooseSettings('account')"
-          >
-            账户设置
-          </button>
-          <button
-            ref="agentsRef"
-            class="menu-item"
-            type="button"
-            role="menuitem"
-            @click="chooseSettings('agents')"
-          >
-            Agent 实例
-          </button>
-        </div>
-      </div>
     </div>
   </header>
 </template>
@@ -417,60 +283,13 @@ onBeforeUnmount(() => {
   opacity: 0.5;
 }
 
-.stop-btn {
-  color: var(--danger);
-}
-
-.stop-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--danger) 8%, var(--bg));
-  color: var(--danger);
-}
-
 .count {
   min-width: 1ch;
   text-align: center;
 }
 
-.more {
-  position: relative;
-}
-
-.menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  z-index: 30;
-  width: 168px;
-  padding: 4px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
-}
-
-.menu-item {
-  display: block;
-  width: 100%;
-  height: 34px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  font-size: 13px;
-  text-align: left;
-  cursor: pointer;
-}
-
-.menu-item:hover,
-.menu-item:focus-visible {
-  background: var(--surface);
-}
-
 .agent-trigger:focus-visible,
-.icon-btn:focus-visible,
-.menu-item:focus-visible {
+.icon-btn:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
@@ -501,15 +320,6 @@ onBeforeUnmount(() => {
   .status .dot,
   .chevron.spinning {
     animation: none;
-  }
-}
-.model-picker {
-  width: 154px;
-}
-
-@media (max-width: 720px) {
-  .model-picker {
-    width: 124px;
   }
 }
 </style>
