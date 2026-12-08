@@ -1734,3 +1734,25 @@ async def test_web_citations_are_capped_at_twenty(checkpointer) -> None:  # noqa
     assert len(events) == 1
     assert events[0]["payload"]["count"] == 20
     assert events[0]["payload"]["citations"] == web
+
+
+async def test_legacy_token_budget_is_automatic_by_default(checkpointer) -> None:
+    sink = FakeSink()
+    model = FakeModel([{"content": "completed without a total token cap"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-auto-token-budget",
+        snapshot=make_snapshot(token_budget=1, token_budget_auto=True),
+        user=USER,
+        user_text="finish",
+    )
+
+    assert result.status == "completed", result.error
+    assert result.output_payload.get("stop_reason") is None
+    assert "token_budget" not in result.output_payload

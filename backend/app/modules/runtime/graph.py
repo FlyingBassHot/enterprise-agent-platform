@@ -401,8 +401,11 @@ def build_agent_graph(
                 # A plan budget stop is a handoff, not a terminal failure:
                 # Build must get a chance to execute with its own budget.
                 build_budget = snapshot.build_token_budget
-                if build_budget is not None and snapshot.token_budget is not None:
-                    build_budget = min(int(build_budget), int(snapshot.token_budget))
+                execution_budget = (
+                    None if snapshot.token_budget_auto else snapshot.token_budget
+                )
+                if build_budget is not None and execution_budget is not None:
+                    build_budget = min(int(build_budget), int(execution_budget))
                 messages = list(state.get("messages", []))
                 messages.append({"role": "system", "content": BUILD_PHASE_PROMPT})
                 await sink.emit(
@@ -2020,8 +2023,11 @@ def build_agent_graph(
         )
         snapshot = AgentSnapshot.model_validate(state["agent_snapshot"])
         build_budget = snapshot.build_token_budget
-        if build_budget is not None and snapshot.token_budget is not None:
-            build_budget = min(int(build_budget), int(snapshot.token_budget))
+        execution_budget = (
+            None if snapshot.token_budget_auto else snapshot.token_budget
+        )
+        if build_budget is not None and execution_budget is not None:
+            build_budget = min(int(build_budget), int(execution_budget))
         return {
             "phase": PHASE_BUILD,
             "phase_start_steps": step,

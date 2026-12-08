@@ -271,6 +271,10 @@ class AgentSnapshot(BaseModel):
     verification_require_citations: bool = False
     verification_max_retries: int = 1
     token_budget: int | None = None
+    # OpenCode-style default: no fixed execution-wide token cap. Existing
+    # snapshots without this field are treated as automatic, so legacy
+    # platform defaults do not silently stop long but healthy runs.
+    token_budget_auto: bool = True
     workflow_id: str | None = None
     workflow_version_id: str | None = None
     required_permissions: list[str] = Field(default_factory=list)

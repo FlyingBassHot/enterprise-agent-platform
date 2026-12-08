@@ -59,6 +59,8 @@ def make_snapshot(**overrides: Any) -> AgentSnapshot:
         "approval_risk_levels": ["high", "critical"],
     }
     base.update(overrides)
+    if "token_budget" in overrides:
+        base.setdefault("token_budget_auto", False)
     return AgentSnapshot(**base)
 
 

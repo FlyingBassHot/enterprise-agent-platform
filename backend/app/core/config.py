@@ -152,8 +152,9 @@ class Settings(BaseSettings):
     execution_agent_default_queue_size: int = 20
     execution_queue_timeout_seconds: int = 1800
     execution_metrics_window_minutes: int = 60
-    # Last-resort resource guard per execution. 0 disables it.
-    execution_token_budget: int = 200_000
+    # Optional fixed resource guard per execution. 0 disables it; normal runs
+    # are bounded by context compaction and max_iterations instead.
+    execution_token_budget: int = 0
     # Upper bound on concurrently running tool calls in one batch.
     tool_max_parallel: int = 8
     # Char-based proxy for the model context budget. Older tool results are

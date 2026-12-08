@@ -140,6 +140,8 @@ class AgentService:
                 config.execution.workflow_id, actor  # type: ignore[arg-type]
             )
         now = datetime.now(UTC)
+        platform_token_budget = get_settings().execution_token_budget
+        agent_token_budget = config.execution.token_budget
         version_number = await self.repo.next_version_number(agent.id)
         version_id = new_id()
         snapshot = AgentSnapshot(
@@ -189,8 +191,12 @@ class AgentService:
             verification_require_citations=config.execution.verification.require_citations,
             verification_max_retries=config.execution.verification.max_retries,
             token_budget=effective_token_budget(
-                get_settings().execution_token_budget,
-                config.execution.token_budget,
+                platform_token_budget,
+                agent_token_budget,
+            ),
+            token_budget_auto=not (
+                int(platform_token_budget or 0) > 0
+                or int(agent_token_budget or 0) > 0
             ),
             workflow_id=(
                 workflow_snapshot.workflow_id if workflow_snapshot else None

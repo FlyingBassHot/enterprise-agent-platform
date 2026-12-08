@@ -591,11 +591,14 @@ class RuntimeService:
             else STRATEGY_DIRECT
         )
         phase = PHASE_PLAN if strategy == STRATEGY_PLAN_BUILD else PHASE_BUILD
+        execution_token_budget = (
+            None if snapshot.token_budget_auto else snapshot.token_budget
+        )
         initial_phase_budget = _phase_budget(
             snapshot.plan_token_budget
             if phase == PHASE_PLAN
             else snapshot.build_token_budget,
-            snapshot.token_budget,
+            execution_token_budget,
         )
         if phase == PHASE_PLAN:
             # Keep the phase contract next to the system prompt, but do not
@@ -663,7 +666,7 @@ class RuntimeService:
             "model_retry_attempts": 0,
             "context_compact_retry": False,
             "length_continuations": 0,
-            "token_budget": snapshot.token_budget,
+            "token_budget": execution_token_budget,
             "usage": {},
             "knowledge_citations": [
                 {
@@ -861,6 +864,8 @@ class RuntimeService:
         config: dict[str, Any],
         snapshot: AgentSnapshot | None,
     ) -> int:
+        if snapshot is not None and snapshot.token_budget_auto:
+            return 0
         fallback = int(
             (snapshot.token_budget if snapshot else 0)
             or get_settings().execution_token_budget
