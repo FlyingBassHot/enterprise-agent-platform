@@ -9,8 +9,18 @@ seen the current file.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+from app.core.contracts import (
+    ToolDescriptor,
+    ToolExecutionResult,
+    ToolGateway,
+    ToolInvocation,
+    UserContext,
+)
+from app.core.enums import ToolExecutionStatus
 
 READ_TOOL = "platform_read_file"
 WRITE_TOOLS = frozenset(
@@ -115,7 +125,95 @@ def record_success(
     return versions
 
 
+EventEmitter = Callable[[str, dict[str, Any]], Awaitable[Any]]
+
+
+class GuardedToolGateway:
+    """ToolGateway wrapper that enforces read-before-write for one execution.
+
+    The wrapper is deliberately transport-agnostic: workflow tool nodes, Agent
+    nodes inside a workflow, and any other caller that already goes through a
+    ``ToolGateway`` get the same guard.  It does not replace the tool layer's
+    ACL checks; ``inner.execute`` still resolves the workspace and authorizes
+    the user.  This class only decides whether an observed file version permits
+    a write.
+
+    ``versions`` is a plain mapping so the workflow graph can checkpoint it in
+    ``WorkflowState.file_versions`` and restore it when a paused graph resumes.
+    """
+
+    def __init__(
+        self,
+        inner: ToolGateway,
+        *,
+        workspace_path: str | None,
+        emit: EventEmitter | None = None,
+        versions: dict[str, str] | None = None,
+    ) -> None:
+        self.inner = inner
+        self.workspace_path = workspace_path
+        self._emit = emit
+        self._versions = dict(versions or {})
+
+    def set_versions(self, versions: dict[str, str] | None) -> None:
+        self._versions = dict(versions or {})
+
+    def export_versions(self) -> dict[str, str]:
+        return dict(self._versions)
+
+    async def describe(
+        self, names: Sequence[str], user: UserContext
+    ) -> list[ToolDescriptor]:
+        return await self.inner.describe(names, user)
+
+    async def execute(
+        self, invocation: ToolInvocation, user: UserContext
+    ) -> ToolExecutionResult:
+        arguments = dict(invocation.arguments or {})
+        relative, reason = check_write(
+            workspace_path=self.workspace_path,
+            tool_name=invocation.tool_name,
+            arguments=arguments,
+            versions=self._versions,
+        )
+        if reason:
+            path = relative or str(arguments.get("path") or "")[:1024]
+            if self._emit is not None:
+                await self._emit(
+                    "file_write_blocked",
+                    {
+                        "tool_call_id": invocation.tool_call_id,
+                        "tool_name": invocation.tool_name,
+                        "path": path,
+                        "reason": reason,
+                    },
+                )
+            return ToolExecutionResult(
+                ok=False,
+                status=ToolExecutionStatus.DENIED.value,
+                error=reason,
+                output={
+                    "code": "file_write_blocked",
+                    "path": path,
+                    "reason": reason,
+                },
+            )
+
+        result = await self.inner.execute(invocation, user)
+        if result.ok:
+            output = result.output if isinstance(result.output, dict) else {}
+            self._versions = record_success(
+                workspace_path=self.workspace_path,
+                tool_name=invocation.tool_name,
+                arguments=arguments,
+                versions=self._versions,
+                truncated=bool(output.get("truncated")),
+            )
+        return result
+
+
 __all__ = [
+    "GuardedToolGateway",
     "READ_TOOL",
     "WRITE_TOOLS",
     "check_write",

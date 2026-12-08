@@ -1466,7 +1466,11 @@ class ExecutionService:
                 if workflow_snapshot is not None:
                     conversation_name = workflow_snapshot.workflow_name
                     from app.modules.workflow.executor import WorkflowRuntime
+                    from app.modules.workspace.service import WorkspaceService
 
+                    workspace = await WorkspaceService(
+                        self.db
+                    ).resolve_execution_workspace(actor, execution_id)
                     runtime = WorkflowRuntime(
                         model_gateway=model_gateway,
                         tool_gateway=tool_gateway,
@@ -1475,6 +1479,7 @@ class ExecutionService:
                         agent_loader=loader,
                         sink=sink,
                         checkpointer=self._checkpointer,
+                        workspace_path=workspace.path,
                     )
                     if mode == "start":
                         result = await runtime.run(
