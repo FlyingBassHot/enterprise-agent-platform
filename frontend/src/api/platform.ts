@@ -10,6 +10,8 @@ import type {
   AgentVersion,
   AvailableModel,
   ModelConfig,
+  ModelCatalogEntry,
+  ModelCatalogLookup,
   ModelHealth,
   ModelProvider,
   PermissionInfo,
@@ -133,6 +135,14 @@ export const modelsApi = {
     client.patch<ModelProvider>(`/model-providers/${id}`, payload).then((r) => r.data),
   removeProvider: (id: string) => client.delete(`/model-providers/${id}`),
   configs: () => client.get<ModelConfig[]>('/model-configs').then((r) => r.data),
+  catalog: () =>
+    client.get<ModelCatalogEntry[]>('/model-catalog').then((r) => r.data),
+  lookupCatalog: (modelName: string, providerId?: string) =>
+    client
+      .get<ModelCatalogLookup>('/model-catalog/lookup', {
+        params: { model_name: modelName, provider_id: providerId || undefined },
+      })
+      .then((r) => r.data),
   available: () => client.get<AvailableModel[]>('/model-configs/available').then((r) => r.data),
   createConfig: (payload: Record<string, unknown>) =>
     client.post<ModelConfig>('/model-configs', payload).then((r) => r.data),

@@ -8,6 +8,8 @@ from app.core.contracts import UserContext
 from app.infrastructure.database.session import get_db
 from app.modules.model.schemas import (
     AvailableModelOut,
+    CatalogEntryOut,
+    ModelCatalogLookupOut,
     ModelConfigCreate,
     ModelConfigOut,
     ModelConfigUpdate,
@@ -55,6 +57,24 @@ async def delete_provider(
     db: AsyncSession = Depends(get_db),
 ):
     await ModelService(db).delete_provider(provider_id)
+
+
+@router.get("/model-catalog", response_model=list[CatalogEntryOut])
+async def list_model_catalog(
+    _: UserContext = Depends(require_permission("models:read")),
+    db: AsyncSession = Depends(get_db),
+):
+    return await ModelService(db).list_catalog()
+
+
+@router.get("/model-catalog/lookup", response_model=ModelCatalogLookupOut)
+async def lookup_model_catalog(
+    model_name: str,
+    provider_id: str | None = None,
+    _: UserContext = Depends(require_permission("models:read")),
+    db: AsyncSession = Depends(get_db),
+):
+    return await ModelService(db).lookup_catalog(model_name, provider_id)
 
 
 @router.get("/model-configs", response_model=list[ModelConfigOut])

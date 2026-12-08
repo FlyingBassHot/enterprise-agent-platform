@@ -7,7 +7,11 @@ import PageGuide from '@/components/PageGuide.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { modelsApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
-import type { ModelConfig, ModelProvider } from '@/types/api'
+import type {
+  ModelCatalogLookup,
+  ModelConfig,
+  ModelProvider,
+} from '@/types/api'
 import { formatDate } from '@/utils/format'
 
 const auth = useAuthStore()
@@ -37,6 +41,14 @@ const providerForm = ref({
 const configVisible = ref(false)
 const editingConfig = ref<ModelConfig | null>(null)
 const savingConfig = ref(false)
+const catalogLookup = ref<ModelCatalogLookup | null>(null)
+const catalogLoading = ref(false)
+const advancedOverride = ref(false)
+
+const catalogLocked = computed(
+  () => !advancedOverride.value && Boolean(catalogLookup.value?.entry),
+)
+const catalogContext = computed(() => catalogLookup.value?.entry?.context_window || 0)
 const configForm = ref({
   name: '',
   display_name: '',
@@ -252,7 +264,56 @@ function openConfigDialog(config?: ModelConfig) {
       extraText: '{}',
     }
   }
+  catalogLookup.value = config?.catalog
+    ? { model_name: config.model_name, entry: config.catalog, probe: null }
+    : null
+  advancedOverride.value = Boolean(config)
   configVisible.value = true
+}
+
+function applyCatalogValues(lookup: ModelCatalogLookup): void {
+  const entry = lookup.entry
+  if (!entry) return
+  const context = lookup.probe?.context_window || entry.context_window
+  const reserve = Math.min(entry.reserve_tokens, Math.max(0, context - 1024))
+  configForm.value.context_window = context
+  configForm.value.reserve_tokens = reserve
+  configForm.value.max_tokens = Math.min(
+    entry.max_tokens,
+    Math.max(1, context - reserve - 1),
+  )
+  configForm.value.supports_tools = entry.supports_tools
+  configForm.value.supports_streaming = entry.supports_streaming
+  configForm.value.supports_json = entry.supports_json
+  configForm.value.supports_reasoning = entry.supports_reasoning
+  configForm.value.supports_vision = entry.supports_vision
+  configForm.value.reasoning_field = entry.reasoning_field
+  configForm.value.thinking_format = entry.thinking_format
+}
+
+async function detectCatalog(): Promise<void> {
+  const modelName = configForm.value.model_name.trim()
+  if (!modelName) {
+    catalogLookup.value = null
+    return
+  }
+  catalogLoading.value = true
+  try {
+    const result = await modelsApi.lookupCatalog(
+      modelName,
+      configForm.value.provider_id || undefined,
+    )
+    catalogLookup.value = result
+    if (!advancedOverride.value) applyCatalogValues(result)
+  } catch {
+    catalogLookup.value = null
+  } finally {
+    catalogLoading.value = false
+  }
+}
+
+function onAdvancedOverrideChange(value: boolean): void {
+  if (!value) void detectCatalog()
 }
 
 function applyModelPreset(kind: 'deepseek' | 'qwen' | 'qwen_vl') {
@@ -322,6 +383,11 @@ async function saveConfig() {
     ElMessage.warning('请填写模型名称')
     return
   }
+  if (!advancedOverride.value) {
+    // A click can reach Save before the input blur handler finishes; make sure
+    // the detected catalog values are applied before validating the budget.
+    await detectCatalog()
+  }
   if (configForm.value.max_tokens >= configForm.value.context_window) {
     ElMessage.warning('Max Tokens 必须小于上下文窗口')
     return
@@ -363,6 +429,7 @@ async function saveConfig() {
     is_default: configForm.value.is_default,
     description: configForm.value.description,
     extra,
+    apply_catalog: !advancedOverride.value,
   }
   savingConfig.value = true
   try {
@@ -539,9 +606,22 @@ onMounted(load)
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="模型" min-width="150">
+            <el-table-column label="模型" min-width="190">
               <template #default="{ row }">
-                <span class="mono">{{ row.model_name }}</span>
+                <div class="name-cell">
+                  <span class="mono">{{ row.model_name }}</span>
+                  <span>
+                    <el-tag
+                      v-if="row.catalog"
+                      size="small"
+                      type="info"
+                      effect="plain"
+                    >
+                      目录 · {{ row.catalog.label }}
+                    </el-tag>
+                    <el-tag v-else size="small" effect="plain">自定义</el-tag>
+                  </span>
+                </div>
               </template>
             </el-table-column>
             <el-table-column label="参数" min-width="190">
@@ -671,12 +751,17 @@ onMounted(load)
           <el-button size="small" @click="applyModelPreset('qwen')">Qwen3 本地</el-button>
           <el-button size="small" @click="applyModelPreset('qwen_vl')">Qwen-VL 本地</el-button>
           <div class="inline-hint muted">
-            只填充能力与请求参数；Base URL、模型名、上下文窗口仍需按本地部署填写。
+            仍可使用预设快速填入请求参数；在下方模型名中填写已知 Qwen/DeepSeek 型号会自动匹配目录。
           </div>
         </el-form-item>
         <div class="grid-2">
           <el-form-item label="供应商" required>
-            <el-select v-model="configForm.provider_id" class="full" placeholder="选择供应商">
+            <el-select
+              v-model="configForm.provider_id"
+              class="full"
+              placeholder="选择供应商"
+              @change="detectCatalog"
+            >
               <el-option
                 v-for="provider in providers"
                 :key="provider.id"
@@ -687,8 +772,57 @@ onMounted(load)
             <div v-if="!providers.length" class="inline-hint muted">暂无供应商，请先创建供应商。</div>
           </el-form-item>
           <el-form-item label="模型名称" required>
-            <el-input v-model="configForm.model_name" placeholder="如 gpt-4o-mini" />
+            <el-input
+              v-model="configForm.model_name"
+              placeholder="如 gpt-4o-mini / Qwen/Qwen3.5-397B-A17B"
+              @blur="detectCatalog"
+            />
           </el-form-item>
+        </div>
+        <div class="catalog-line">
+          <el-tag
+            v-if="catalogLookup?.entry"
+            size="small"
+            type="success"
+            effect="plain"
+          >
+            目录 · {{ catalogLookup.entry.label }}
+          </el-tag>
+          <el-tag v-else-if="catalogLookup" size="small" effect="plain">
+            自定义模型
+          </el-tag>
+          <span v-if="catalogContext" class="muted mono">
+            目录 ctx {{ catalogContext.toLocaleString('zh-CN') }}
+          </span>
+          <span
+            v-if="catalogLookup?.probe?.context_window"
+            class="muted"
+            :title="catalogLookup.probe.message"
+          >
+            vLLM 探测 {{ catalogLookup.probe.context_window.toLocaleString('zh-CN') }}
+          </span>
+          <span v-else-if="catalogLookup?.probe && !catalogLookup.probe.ok" class="muted">
+            探测不可用，已回退目录/默认值
+          </span>
+          <el-button
+            link
+            type="primary"
+            :loading="catalogLoading"
+            @click="detectCatalog"
+          >
+            自动识别
+          </el-button>
+          <el-switch
+            v-model="advancedOverride"
+            active-text="高级覆盖"
+            @change="onAdvancedOverrideChange"
+          />
+        </div>
+        <div v-if="catalogLookup?.entry" class="inline-hint muted">
+          {{ advancedOverride ? '高级覆盖已开启：手动值优先，保存时不再自动套用目录。' : '已自动填充目录值；需要自定义上下文参数时请开启高级覆盖。' }}
+        </div>
+        <div v-else-if="catalogLookup" class="inline-hint muted">
+          未命中内置目录，将使用当前值或保守默认值；本地 vLLM 仍会尝试读取 /v1/models。
         </div>
         <div class="grid-3">
           <el-form-item label="Temperature">
@@ -707,6 +841,7 @@ onMounted(load)
               :min="1"
               :max="131072"
               :step="256"
+              :disabled="catalogLocked"
               class="full"
             />
           </el-form-item>
@@ -728,6 +863,7 @@ onMounted(load)
               :min="1024"
               :max="10000000"
               :step="1024"
+              :disabled="catalogLocked"
               class="full"
             />
           </el-form-item>
@@ -737,6 +873,7 @@ onMounted(load)
               :min="0"
               :max="1000000"
               :step="1024"
+              :disabled="catalogLocked"
               class="full"
             />
           </el-form-item>
@@ -746,6 +883,7 @@ onMounted(load)
               :min="1"
               :max="131072"
               :step="256"
+              :disabled="catalogLocked"
               class="full"
               placeholder="跟随 Max Tokens"
             />
@@ -823,6 +961,15 @@ onMounted(load)
   border: 1px solid var(--app-border);
   border-radius: 14px;
   padding: 10px 20px 18px;
+}
+
+.catalog-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: -4px 0 10px;
+  font-size: 12px;
 }
 
 .name-cell {

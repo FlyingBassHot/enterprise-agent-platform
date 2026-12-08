@@ -135,20 +135,9 @@ class ModelConfigCreate(BaseModel):
     is_default: bool = False
     description: str = ""
     extra: dict[str, Any] = Field(default_factory=dict)
-
-    @model_validator(mode="after")
-    def _validate_output_budget(self) -> ModelConfigCreate:
-        if self.params.max_tokens >= self.capabilities.context_window:
-            raise ValueError("params.max_tokens must be smaller than context_window")
-        if (
-            self.params.max_tokens + self.capabilities.reserve_tokens
-            >= self.capabilities.context_window
-        ):
-            raise ValueError(
-                "params.max_tokens + capabilities.reserve_tokens must be "
-                "smaller than context_window"
-            )
-        return self
+    # Known Qwen/DeepSeek names are filled from the built-in catalog unless
+    # the caller explicitly turns it off for an advanced override.
+    apply_catalog: bool = True
 
 
 class ModelConfigUpdate(BaseModel):
@@ -161,6 +150,36 @@ class ModelConfigUpdate(BaseModel):
     is_default: bool | None = None
     description: str | None = None
     extra: dict[str, Any] | None = None
+    apply_catalog: bool | None = None
+
+
+class CatalogEntryOut(BaseModel):
+    id: str
+    label: str
+    source: Literal["catalog"] = "catalog"
+    context_window: int
+    max_tokens: int
+    reserve_tokens: int
+    supports_tools: bool
+    supports_streaming: bool
+    supports_json: bool
+    supports_reasoning: bool
+    supports_vision: bool
+    reasoning_field: str
+    thinking_format: str
+
+
+class ModelProbeOut(BaseModel):
+    ok: bool = False
+    message: str = ""
+    context_window: int | None = None
+    latency_ms: int = 0
+
+
+class ModelCatalogLookupOut(BaseModel):
+    model_name: str
+    entry: CatalogEntryOut | None = None
+    probe: ModelProbeOut | None = None
 
 
 class ModelConfigOut(BaseModel):
@@ -177,6 +196,7 @@ class ModelConfigOut(BaseModel):
     is_default: bool
     description: str
     extra: dict[str, Any] = Field(default_factory=dict)
+    catalog: CatalogEntryOut | None = None
     created_at: datetime
 
 

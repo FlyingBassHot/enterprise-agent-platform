@@ -454,6 +454,48 @@ class OpenAICompatibleProvider(BaseModelProvider):
             usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
         yield ModelStreamEvent(kind="done", finish_reason=finish_reason, usage=usage)
 
+    async def probe_metadata(self, timeout: float = 3.0) -> dict[str, Any]:
+        """Best-effort GET /models metadata probe for local vLLM deployments."""
+
+        started = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(timeout, connect=min(timeout, 3.0))
+            ) as client:
+                response = await client.get(self._url("models"), headers=self._headers())
+            latency = round((time.perf_counter() - started) * 1000)
+            if response.status_code >= 400:
+                return {
+                    "ok": False,
+                    "message": f"HTTP {response.status_code}",
+                    "latency_ms": latency,
+                }
+            if not _is_json(_content_type(response)):
+                return {
+                    "ok": False,
+                    "message": "模型元数据不是 JSON",
+                    "latency_ms": latency,
+                }
+            parsed = parse_models_metadata(response.json(), self.resolved.model)
+            if parsed.get("context_window"):
+                return {
+                    "ok": True,
+                    "message": "已读取 vLLM /v1/models 元数据",
+                    "latency_ms": latency,
+                    **parsed,
+                }
+            return {
+                "ok": True,
+                "message": "已连接，但模型元数据没有上下文长度",
+                "latency_ms": latency,
+            }
+        except (httpx.HTTPError, ModelError, TypeError, ValueError) as exc:
+            return {
+                "ok": False,
+                "message": str(exc)[:200],
+                "latency_ms": round((time.perf_counter() - started) * 1000),
+            }
+
     async def health(self) -> tuple[bool, str]:
         started = time.perf_counter()
         try:
@@ -471,6 +513,70 @@ class OpenAICompatibleProvider(BaseModelProvider):
             return True, f"reachable in {latency}ms"
         except (httpx.HTTPError, ModelError) as exc:
             return False, str(exc)
+
+
+_CONTEXT_FIELDS = (
+    "max_model_len",
+    "context_length",
+    "max_context_length",
+    "context_window",
+    "max_input_tokens",
+)
+
+
+def _positive_int(value: Any) -> int | None:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _model_id_matches(candidate: str, model_name: str) -> bool:
+    left = candidate.strip().lower()
+    right = model_name.strip().lower()
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    return left.split("/")[-1] == right.split("/")[-1]
+
+
+def parse_models_metadata(payload: Any, model_name: str) -> dict[str, int]:
+    """Extract a context window from a /v1/models response.
+
+    Supports vLLM (``max_model_len``), LiteLLM/OpenRouter-style
+    ``context_length`` and nested ``model_info``/``meta`` objects. Unknown or
+    malformed payloads return an empty dict; probing must never raise.
+    """
+
+    if not isinstance(payload, dict):
+        return {}
+    data = payload.get("data")
+    if not isinstance(data, list) or not data:
+        return {}
+    entries = [item for item in data if isinstance(item, dict)]
+    if not entries:
+        return {}
+    matched = next(
+        (item for item in entries if _model_id_matches(str(item.get("id") or ""), model_name)),
+        None,
+    )
+    if matched is None and len(entries) == 1:
+        matched = entries[0]
+    if matched is None:
+        return {}
+    sources: list[dict[str, Any]] = [matched, payload]
+    for key in ("model_info", "meta"):
+        nested = matched.get(key)
+        if isinstance(nested, dict):
+            sources.append(nested)
+    for source in sources:
+        for field in _CONTEXT_FIELDS:
+            value = _positive_int(source.get(field))
+            if value is not None:
+                return {"context_window": value}
+    return {}
 
 
 def _content_type(response: Any) -> str:

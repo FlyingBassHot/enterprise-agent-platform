@@ -66,6 +66,35 @@ export interface ModelCapabilities {
   reserve_tokens: number
 }
 
+export interface ModelCatalogEntry {
+  id: string
+  label: string
+  source: 'catalog'
+  context_window: number
+  max_tokens: number
+  reserve_tokens: number
+  supports_tools: boolean
+  supports_streaming: boolean
+  supports_json: boolean
+  supports_reasoning: boolean
+  supports_vision: boolean
+  reasoning_field: string
+  thinking_format: 'none' | 'reasoning_content' | 'think_tags' | 'anthropic_thinking'
+}
+
+export interface ModelProbe {
+  ok: boolean
+  message: string
+  context_window: number | null
+  latency_ms: number
+}
+
+export interface ModelCatalogLookup {
+  model_name: string
+  entry: ModelCatalogEntry | null
+  probe: ModelProbe | null
+}
+
 export interface ModelConfig {
   id: string
   name: string
@@ -80,6 +109,7 @@ export interface ModelConfig {
   is_default: boolean
   description: string
   extra: Record<string, unknown>
+  catalog?: ModelCatalogEntry | null
   created_at: string
 }
 
