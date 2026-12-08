@@ -1,6 +1,7 @@
 import client from './client'
 import { asRecord, listFrom, readArray, readBoolean, readNumber, readString } from './normalize'
 import type {
+  ApprovalInfo,
   ArtifactInfo,
   AuthorizedDirectory,
   ConversationInfo,
@@ -142,6 +143,24 @@ export const executionsApi = {
       .then((r) => r.data),
   cancel: (id: string) =>
     client.post<{ execution_id: string; status: string }>(`/executions/${id}/cancel`).then((r) => r.data),
+}
+
+export const approvalsApi = {
+  list: (executionId: string, status = 'pending') =>
+    client
+      .get<ApprovalInfo[]>('/approvals', {
+        params: { execution_id: executionId, status },
+        silent: true,
+      })
+      .then((r) => r.data),
+  approve: (id: string, comment = '') =>
+    client
+      .post<ApprovalInfo>(`/approvals/${id}/approve`, { comment })
+      .then((r) => r.data),
+  reject: (id: string, comment = '') =>
+    client
+      .post<ApprovalInfo>(`/approvals/${id}/reject`, { comment })
+      .then((r) => r.data),
 }
 
 export const artifactsApi = {

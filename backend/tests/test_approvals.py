@@ -329,8 +329,14 @@ async def test_multiple_tool_calls_are_approved_sequentially(
 
 
 async def test_execution_owner_cannot_self_approve_non_superuser(
-    client: AsyncClient, admin: dict[str, str], install_runtime
+    client: AsyncClient,
+    admin: dict[str, str],
+    install_runtime,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "approval_allow_self", False)
     await client.post(
         f"{API}/users",
         headers=admin,
@@ -428,3 +434,51 @@ async def test_operator_can_run_agent_without_agents_write(
     )
     assert response.status_code == 201, response.text
     await _wait_for_status(client, operator, response.json()["id"], {"completed"})
+
+
+async def test_execution_owner_can_approve_own_tool_in_private_mode(
+    client: AsyncClient, admin: dict[str, str], install_runtime
+) -> None:
+    model, tools, snapshot = _high_risk_setup()
+    install_runtime(model=model, tools=tools, snapshot=snapshot)
+
+    username = f"owner_{uuid.uuid4().hex[:8]}"
+    created = await client.post(
+        f"{API}/users",
+        headers=admin,
+        json={
+            "username": username,
+            "password": "owner-pass-123",
+            "role_names": ["user"],
+        },
+    )
+    assert created.status_code == 201, created.text
+    login = await client.post(
+        f"{API}/auth/login", json={"username": username, "password": "owner-pass-123"}
+    )
+    assert login.status_code == 200, login.text
+    owner = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    execution = await client.post(
+        f"{API}/executions",
+        headers=owner,
+        json={"agent_id": "agent-approval", "input": "please wire money"},
+    )
+    assert execution.status_code == 201, execution.text
+    detail = await _wait_for_status(
+        client, owner, execution.json()["id"], {"waiting_approval"}
+    )
+    approval = detail["approvals"][0]
+    assert approval["payload"]["risk_level"] == "high"
+
+    approved = await client.post(
+        f"{API}/approvals/{approval['id']}/approve",
+        headers=owner,
+        json={"comment": "owner confirmed sandbox code"},
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["status"] == "approved"
+
+    finished = await _wait_for_status(client, owner, execution.json()["id"], {"completed"})
+    assert finished["output_text"] == "all set"
+    assert len(tools.invocations) == 1

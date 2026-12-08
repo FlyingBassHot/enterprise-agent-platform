@@ -14,6 +14,7 @@ import {
 } from '@shared/components/thinking'
 import AgentHeader from '@own/components/layout/AgentHeader.vue'
 import AgentSelector from '@own/components/layout/AgentSelector.vue'
+import ApprovalPrompt from '@own/components/chat/ApprovalPrompt.vue'
 import AppSidebar from '@own/components/layout/AppSidebar.vue'
 import Composer from '@own/components/chat/Composer.vue'
 import EmptyState from '@own/components/chat/EmptyState.vue'
@@ -23,12 +24,13 @@ import FileExplorer from '@own/components/files/FileExplorer.vue'
 import FilePreviewDialog from '@own/components/FilePreviewDialog.vue'
 import QuotaBar from '@own/components/QuotaBar.vue'
 import { describeError } from '@own/api/client'
-import { artifactsApi, executionsApi, filesApi, modelsApi, storageApi, userAgentsApi } from '@own/api/user'
+import { approvalsApi, artifactsApi, executionsApi, filesApi, modelsApi, storageApi, userAgentsApi } from '@own/api/user'
 import { useAgentsStore } from '@own/stores/agents'
 import { useAuthStore } from '@own/stores/auth'
 import type {
   AgentSuggestion,
   AgentView,
+  ApprovalInfo,
   ArtifactInfo,
   AvailableModel,
   ChatMessage,
@@ -217,6 +219,12 @@ const queuePosition = ref<number | null>(null)
 
 const sidebarCollapsed = ref(localStorage.getItem(SIDEBAR_STORAGE_KEY) === '1')
 const mobileOpen = ref(false)
+
+const pendingApproval = ref<ApprovalInfo | null>(null)
+const approvalLoading = ref(false)
+const canDecideApproval = computed(
+  () => auth.has('approvals:write') || auth.has('executions:write'),
+)
 
 const accountOpen = ref(false)
 const agentsOpen = ref(false)
@@ -490,6 +498,7 @@ function resetLiveState() {
 }
 
 function clearChat() {
+  pendingApproval.value = null
   viewEpoch += 1
   stopStream()
   selectedConversationId.value = ''
@@ -578,6 +587,7 @@ async function loadMessages(conversationId: string) {
     messages.value = mapMessages(list)
     if (artifactList) artifacts.value = artifactList
     reattachArtifacts()
+    void loadPendingApproval()
   } catch (err) {
     if (token === messagesToken) messagesError.value = describeError(err)
   } finally {
@@ -798,6 +808,48 @@ async function openAccount() {
     ElMessage.error(`账户信息加载失败：${describeError(err)}`)
   } finally {
     accountQuotaLoading.value = false
+  }
+}
+
+async function loadPendingApproval() {
+  const executionId = execution.value?.id
+  if (!executionId) {
+    pendingApproval.value = null
+    return
+  }
+  try {
+    const rows = await approvalsApi.list(executionId)
+    pendingApproval.value = rows.find((item) => item.status === 'pending') || null
+  } catch {
+    pendingApproval.value = null
+  }
+}
+
+async function decideApproval(approved: boolean) {
+  const approval = pendingApproval.value
+  if (!approval || approvalLoading.value) return
+  if (approved) {
+    try {
+      await ElMessageBox.confirm(
+        `批准后平台会执行工具 ${approval.tool_name}。请确认参数无误。`,
+        '确认批准工具调用',
+        { type: 'warning', confirmButtonText: '批准并继续', cancelButtonText: '取消' },
+      )
+    } catch {
+      return
+    }
+  }
+  approvalLoading.value = true
+  try {
+    if (approved) await approvalsApi.approve(approval.id)
+    else await approvalsApi.reject(approval.id)
+    pendingApproval.value = null
+    ElMessage.success(approved ? '已批准，执行继续' : '已拒绝该工具调用')
+    void loadPendingApproval()
+  } catch (err) {
+    ElMessage.error(`审批失败：${describeError(err)}`)
+  } finally {
+    approvalLoading.value = false
   }
 }
 
@@ -1232,9 +1284,13 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'approval_required':
       liveStatus.value = 'waiting_approval'
       thinkingHint.value = '等待人工审批…'
+      answering.value = false
+      stopDraftStreaming()
+      void loadPendingApproval()
       break
     case 'approval_resolved':
       liveStatus.value = 'running'
+      pendingApproval.value = null
       break
     case 'execution_completed': {
       stopDraftStreaming()
@@ -1687,6 +1743,13 @@ onBeforeUnmount(() => {
               :suggestions="suggestions"
               @pick="applySuggestion"
             />
+            <ApprovalPrompt
+              v-if="pendingApproval"
+              :approval="pendingApproval"
+              :can-decide="canDecideApproval"
+              :loading="approvalLoading"
+              @decide="decideApproval"
+            />
             <div class="empty-composer">
               <Composer
                 v-model="draft"
@@ -1724,6 +1787,13 @@ onBeforeUnmount(() => {
               :error="chatAlert"
               @open-artifact="openArtifact"
               @copy="notifyCopied"
+            />
+            <ApprovalPrompt
+              v-if="pendingApproval"
+              :approval="pendingApproval"
+              :can-decide="canDecideApproval"
+              :loading="approvalLoading"
+              @decide="decideApproval"
             />
             <div class="composer-dock">
               <Composer

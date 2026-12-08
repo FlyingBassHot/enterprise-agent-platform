@@ -5,6 +5,7 @@ export interface UserProfile {
   avatar?: string | null
   role?: string | null
   roles?: string[] | null
+  permissions?: string[] | null
   status?: string | null
   storage_quota_bytes?: number | null
   storage_quota?: number | null
@@ -102,6 +103,21 @@ export interface MessageInfo {
   tool_calls?: unknown[] | null
   execution_id?: string | null
   created_at: string
+}
+
+export interface ApprovalInfo {
+  id: string
+  execution_id: string
+  kind: string
+  tool_call_id?: string | null
+  tool_name: string
+  arguments: Record<string, unknown>
+  payload?: Record<string, unknown>
+  status: string
+  requested_at: string
+  resolved_at?: string | null
+  resolved_by?: string | null
+  comment?: string | null
 }
 
 export interface ExecutionInfo {

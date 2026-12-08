@@ -159,6 +159,10 @@ class Settings(BaseSettings):
     # Optional fixed resource guard per execution. 0 disables it; normal runs
     # are bounded by context compaction and max_iterations instead.
     execution_token_budget: int = 0
+    # Private deployments can let the execution owner confirm their own
+    # approvals. Enterprise deployments should disable this to enforce
+    # separation of duties.
+    approval_allow_self: bool = True
     # Upper bound on concurrently running tool calls in one batch.
     tool_max_parallel: int = 8
     # Char-based proxy for the model context budget. Older tool results are

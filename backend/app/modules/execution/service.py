@@ -1052,7 +1052,6 @@ class ExecutionService:
         approved: bool,
         comment: str = "",
     ) -> ApprovalOut:
-        self._require(actor, "approvals:write")
         approval = await self.repo.get_approval(approval_id)
         if approval is None:
             raise NotFoundError(f"Approval {approval_id} not found")
@@ -1062,11 +1061,19 @@ class ExecutionService:
         execution = await self._load_execution(approval.execution_id)
         can_read_all = actor.is_superuser or actor.has("approvals:read_all")
         can_override = actor.is_superuser or actor.has("approvals:override")
-        if execution.user_id == actor.user_id and not can_override:
+        is_owner = execution.user_id == actor.user_id
+        owner_self_service = (
+            is_owner
+            and bool(get_settings().approval_allow_self)
+            and actor.has("executions:write")
+        )
+        if not (actor.has("approvals:write") or owner_self_service):
+            raise PermissionDeniedError("No permission to resolve approvals")
+        if is_owner and not can_override and not owner_self_service:
             raise PermissionDeniedError(
-                "Self-approval is not allowed; another approver must decide"
+                "Self-approval is disabled; another approver must decide"
             )
-        if not (can_read_all or execution.user_id == actor.user_id):
+        if not (can_read_all or is_owner):
             await PermissionService(self.db).require_resource_access(
                 actor,
                 resource_type="execution",
