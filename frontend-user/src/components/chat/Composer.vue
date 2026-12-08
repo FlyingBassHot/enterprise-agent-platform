@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { formatBytes } from '@shared/utils/format'
-import type { ArtifactInfo } from '@own/types'
+import AttachmentPreview from './AttachmentPreview.vue'
+import type { ArtifactInfo, AvailableModel } from '@own/types'
 
 const props = withDefaults(
   defineProps<{
     modelValue: string
     attachments: ArtifactInfo[]
+    models: AvailableModel[]
+    modelId: string
+    modelDisabled: boolean
     sending: boolean
     uploading: boolean
     canSend: boolean
@@ -17,6 +21,9 @@ const props = withDefaults(
   {
     modelValue: '',
     attachments: () => [],
+    models: () => [],
+    modelId: '',
+    modelDisabled: false,
     sending: false,
     uploading: false,
     canSend: false,
@@ -32,6 +39,7 @@ const emit = defineEmits<{
   stop: []
   attach: [files: File[]]
   'remove-attachment': [index: number]
+  'update:model-id': [value: string]
 }>()
 
 const TEXTAREA_MIN_HEIGHT = 56
@@ -110,6 +118,35 @@ function onFileChange(event: Event) {
   emit('attach', files)
 }
 
+let clipboardSequence = 0
+
+function onModelChange(event: Event) {
+  emit('update:model-id', (event.target as HTMLSelectElement).value)
+}
+
+function onPaste(event: ClipboardEvent) {
+  if (!canAcceptFiles.value) return
+  const items = event.clipboardData?.items
+  if (!items) return
+  const files: File[] = []
+  for (const item of Array.from(items)) {
+    if (item.kind !== 'file' || !item.type.startsWith('image/')) continue
+    const file = item.getAsFile()
+    if (!file) continue
+    const extension = item.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png'
+    clipboardSequence += 1
+    files.push(
+      new File([file], file.name || `clipboard-${Date.now()}-${clipboardSequence}.${extension}`, {
+        type: item.type,
+        lastModified: Date.now(),
+      }),
+    )
+  }
+  if (!files.length) return
+  event.preventDefault()
+  emit('attach', files)
+}
+
 function isFileDrag(event: DragEvent) {
   const types = event.dataTransfer?.types
   return types ? Array.from(types).includes('Files') : false
@@ -173,6 +210,7 @@ function resetDrag() {
         title="Enter 发送，Shift + Enter 换行"
         @input="onInput"
         @keydown="onKeydown"
+        @paste="onPaste"
         @compositionstart="composing = true"
         @compositionend="composing = false"
       />
@@ -207,10 +245,26 @@ function resetDrag() {
             @change="onFileChange"
           />
 
+          <label v-if="models.length" class="model-picker" title="选择本次对话使用的模型">
+            <span class="model-label">模型</span>
+            <select
+              class="model-select"
+              :value="modelId"
+              :disabled="modelDisabled"
+              aria-label="选择模型"
+              @change="onModelChange"
+            >
+              <option v-for="model in models" :key="model.id" :value="model.id">
+                {{ model.display_name || model.name }}
+              </option>
+            </select>
+          </label>
+
           <span v-if="uploading" class="upload-state" role="status">上传中…</span>
 
           <div v-if="attachments.length" class="attachments" aria-label="已选附件">
             <span v-for="(file, index) in attachments" :key="file.id || `${file.filename}-${index}`" class="chip">
+              <AttachmentPreview :artifact="file" compact :interactive="false" />
               <span class="chip-name" :title="file.filename">{{ file.filename }}</span>
               <span class="chip-size">{{ formatBytes(file.size) }}</span>
               <button
@@ -394,6 +448,37 @@ function resetDrag() {
 
 .file-input {
   display: none;
+}
+
+.model-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 190px;
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--app-muted);
+}
+
+.model-label {
+  flex: 0 0 auto;
+}
+
+.model-select {
+  min-width: 0;
+  max-width: 150px;
+  padding: 3px 5px;
+  border: 1px solid var(--app-border);
+  border-radius: 6px;
+  background: var(--app-surface);
+  color: var(--app-fg);
+  font: inherit;
+  outline: none;
+}
+
+.model-select:focus-visible {
+  border-color: var(--el-color-primary);
 }
 
 .upload-state {

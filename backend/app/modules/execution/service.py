@@ -818,11 +818,17 @@ class ExecutionService:
             token_usage={},
         )
         await self.repo.create_execution(execution)
-        await self.repo.add_message(
+        user_message = await self.repo.add_message(
             conversation_id=conversation.id,
             role="user",
             content=user_text,
             execution_id=execution_id,
+        )
+        await self.repo.bind_user_attachments(
+            artifact_ids=payload.artifact_ids,
+            conversation_id=conversation.id,
+            execution_id=execution_id,
+            message_id=user_message.id,
         )
         await self.db.commit()
 

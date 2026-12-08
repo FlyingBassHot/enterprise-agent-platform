@@ -875,3 +875,78 @@ async def test_custom_conversation_title_is_not_overwritten(
     assert fetched.status_code == 200, fetched.text
     assert fetched.json()["title"] == "自定义标题"
     assert model.title_calls == []
+
+
+async def test_uploaded_artifact_binds_to_user_message(
+    client: AsyncClient, admin: dict[str, str], install_runtime
+) -> None:
+    install_runtime()
+    upload = await client.post(
+        f"{API}/artifacts",
+        headers=admin,
+        files={"file": ("clipboard.png", b"not-a-real-png", "image/png")},
+    )
+    assert upload.status_code == 201, upload.text
+    artifact = upload.json()
+
+    execution = await _create_execution(
+        client, admin, input="what is in this image?", artifact_ids=[artifact["id"]]
+    )
+    await _wait_for_status(client, admin, execution["id"], {"completed"})
+    messages = (
+        await client.get(
+            f"{API}/conversations/{execution['conversation_id']}/messages", headers=admin
+        )
+    ).json()
+    user_message = next(message for message in messages if message["role"] == "user")
+
+    listed = await client.get(
+        f"{API}/conversations/{execution['conversation_id']}/artifacts", headers=admin
+    )
+    assert listed.status_code == 200, listed.text
+    [bound] = listed.json()
+    assert bound["id"] == artifact["id"]
+    assert bound["message_id"] == user_message["id"]
+    assert bound["execution_id"] == execution["id"]
+
+
+async def test_artifact_version_creates_new_row_and_rejects_non_editable(
+    client: AsyncClient, admin: dict[str, str], install_runtime
+) -> None:
+    install_runtime()
+    upload = await client.post(
+        f"{API}/artifacts",
+        headers=admin,
+        files={"file": ("report.md", b"# draft", "text/markdown")},
+    )
+    assert upload.status_code == 201, upload.text
+    original = upload.json()
+
+    created = await client.post(
+        f"{API}/artifacts/{original['id']}/versions",
+        headers=admin,
+        json={"content": "# final\n"},
+    )
+    assert created.status_code == 201, created.text
+    version = created.json()
+    assert version["id"] != original["id"]
+    assert version["version"] == original["version"] + 1
+    assert version["filename"] == original["filename"]
+    assert version["size"] == len(b"# final\n")
+
+    original_body = await client.get(f"{API}/artifacts/{original['id']}", headers=admin)
+    assert original_body.content == b"# draft"
+    version_body = await client.get(f"{API}/artifacts/{version['id']}", headers=admin)
+    assert version_body.content == b"# final\n"
+
+    binary = await client.post(
+        f"{API}/artifacts",
+        headers=admin,
+        files={"file": ("data.xlsx", b"binary", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    rejected = await client.post(
+        f"{API}/artifacts/{binary.json()['id']}/versions",
+        headers=admin,
+        json={"content": "nope"},
+    )
+    assert rejected.status_code == 422, rejected.text

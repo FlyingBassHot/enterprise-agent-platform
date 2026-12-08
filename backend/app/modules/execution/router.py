@@ -35,6 +35,7 @@ from app.modules.execution.schemas import (
     ApprovalDecision,
     ApprovalOut,
     ArtifactOut,
+    ArtifactVersionCreate,
     CompactionEntryOut,
     ConversationCreate,
     ConversationOut,
@@ -466,6 +467,18 @@ async def download_artifact(
             "Cache-Control": "private, no-store",
         },
     )
+
+
+@router.post(
+    "/artifacts/{artifact_id}/versions", response_model=ArtifactOut, status_code=201
+)
+async def create_artifact_version(
+    artifact_id: str,
+    payload: ArtifactVersionCreate,
+    actor: UserContext = Depends(require_permission("executions:write")),
+    service: ArtifactService = Depends(get_artifact_service),
+):
+    return await service.create_version(actor, artifact_id, payload.content)
 
 
 @router.get("/artifacts/{artifact_id}")

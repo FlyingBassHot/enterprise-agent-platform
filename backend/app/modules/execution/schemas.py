@@ -239,6 +239,10 @@ class ExecutionQueueOut(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class ArtifactVersionCreate(BaseModel):
+    content: str = Field(min_length=1, max_length=4_000_000)
+
+
 class ArtifactOut(_ORMModel):
     id: str
     filename: str

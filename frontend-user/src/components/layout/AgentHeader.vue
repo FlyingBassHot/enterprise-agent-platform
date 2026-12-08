@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import type { AgentView, AvailableModel } from '@own/types'
+import type { AgentView } from '@own/types'
 
 const props = withDefaults(
   defineProps<{
@@ -12,12 +12,9 @@ const props = withDefaults(
     artifactCount: number
     rightOpen: boolean
     conversationTitle?: string
-    models?: AvailableModel[]
-    modelId?: string
-    modelDisabled?: boolean
     loading?: boolean
   }>(),
-  { conversationTitle: '', models: () => [], modelId: '', modelDisabled: false, loading: false },
+  { conversationTitle: '', loading: false },
 )
 
 const emit = defineEmits<{
@@ -25,7 +22,6 @@ const emit = defineEmits<{
   'toggle-files': []
   stop: []
   'open-settings': [command: 'account' | 'agents']
-  'update:model-id': [value: string]
 }>()
 
 const moreRef = ref<HTMLElement | null>(null)
@@ -170,23 +166,6 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="right">
-      <el-select
-        v-if="models.length"
-        :model-value="modelId"
-        class="model-picker"
-        size="small"
-        clearable
-        placeholder="Agent 默认模型"
-        :disabled="modelDisabled"
-        @update:model-value="emit('update:model-id', String($event || ''))"
-      >
-        <el-option
-          v-for="model in models"
-          :key="model.id"
-          :label="model.display_name || model.name"
-          :value="model.id"
-        />
-      </el-select>
       <button
         v-if="canStop"
         class="icon-btn stop-btn"

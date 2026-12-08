@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 import { Check, CopyDocument } from '@element-plus/icons-vue'
 import MessageBubble from '@shared/components/MessageBubble.vue'
 import ArtifactCard from '@shared/components/artifacts/ArtifactCard.vue'
+import AttachmentPreview from './AttachmentPreview.vue'
 import type { ArtifactInfo, ChatMessage } from '@own/types'
 
 const props = defineProps<{ message: ChatMessage }>()
@@ -15,6 +16,16 @@ const tone = computed(() => {
   if (props.message.role === 'user') return 'user'
   if (props.message.role === 'assistant') return 'agent'
   return 'note'
+})
+
+const displayContent = computed(() => {
+  if (tone.value !== 'user' || !props.message.artifacts?.length) {
+    return props.message.content
+  }
+  const text = props.message.content
+    .replace(/\[附件\][^\n]*/g, '')
+    .trim()
+  return text || ' '
 })
 
 const copied = ref(false)
@@ -54,14 +65,22 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
   >
     <MessageBubble
       :role="message.role"
-      :content="message.content"
+      :content="displayContent"
       :created-at="message.created_at"
       :streaming="message.streaming"
       :pending="message.pending"
       :error="message.error"
     >
       <template v-if="message.artifacts?.length" #artifacts>
-        <div class="message-artifacts">
+        <div v-if="tone === 'user'" class="user-attachments">
+          <AttachmentPreview
+            v-for="artifact in message.artifacts"
+            :key="artifact.id"
+            :artifact="artifact"
+            @open="openArtifact"
+          />
+        </div>
+        <div v-else class="message-artifacts">
           <ArtifactCard
             v-for="artifact in message.artifacts"
             :key="artifact.id"
@@ -186,6 +205,20 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
 .message-item :deep(.message-row .content td) {
   word-break: normal;
   overflow-wrap: break-word;
+}
+
+.user-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.user-attachments :deep(.attachment-preview) {
+  padding: 5px 7px;
+  border: 1px solid var(--app-border);
+  border-radius: 9px;
+  background: var(--app-surface);
 }
 
 .message-artifacts {

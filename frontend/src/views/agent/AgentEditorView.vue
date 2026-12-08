@@ -153,13 +153,7 @@ function scopeLabel(scope: string): string {
 
 function emptyConfig(): AgentConfig {
   return {
-    model: {
-      config_id: '',
-      temperature: 0.2,
-      top_p: 1,
-      thinking_level: 'auto',
-      thinking_budget_tokens: null,
-    },
+    model: null,
     prompt: { prompt_id: '', version_id: null, variables: {} },
     tools: [],
     knowledge_base_ids: [],
@@ -206,15 +200,7 @@ async function loadOptions() {
       workflowApi.list(),
     ])
 
-  if (modelResult.status === 'fulfilled') {
-    models.value = modelResult.value
-    if (!config.value.model.config_id) {
-      const preferred =
-        modelResult.value.find((item) => item.is_default && item.enabled) ||
-        modelResult.value.find((item) => item.enabled)
-      if (preferred) config.value.model.config_id = preferred.id
-    }
-  }
+  if (modelResult.status === 'fulfilled') models.value = modelResult.value
   modelsLoading.value = false
 
   if (promptResult.status === 'fulfilled') prompts.value = promptResult.value
@@ -306,10 +292,6 @@ async function loadAgent(id: string) {
 function validateForm(): boolean {
   if (name.value.trim().length < 2) {
     ElMessage.warning('名称至少需要 2 个字符')
-    return false
-  }
-  if (!config.value.model.config_id) {
-    ElMessage.warning('请选择模型配置')
     return false
   }
   if (!config.value.prompt.prompt_id) {
@@ -544,87 +526,6 @@ onMounted(async () => {
             placeholder="描述 Agent 的适用场景与能力边界"
           />
         </el-form-item>
-      </div>
-
-      <div class="card">
-        <div class="section-head">
-          <h3>模型</h3>
-          <span class="muted">选择已启用的模型配置，并覆盖采样参数</span>
-        </div>
-        <div class="grid-3">
-          <el-form-item label="模型配置" required class="span-2">
-            <el-select
-              v-model="config.model.config_id"
-              filterable
-              :loading="modelsLoading"
-              placeholder="选择模型配置"
-              class="full"
-            >
-              <el-option
-                v-for="model in models"
-                :key="model.id"
-                :label="`${model.name} · ${model.model_name}`"
-                :value="model.id"
-              >
-                <div class="option-row">
-                  <span>{{ model.name }}</span>
-                  <span class="muted">{{ model.provider_name }} · {{ model.model_name }}</span>
-                  <el-tag v-if="model.is_default" size="small" type="success" effect="plain">
-                    默认
-                  </el-tag>
-                  <el-tag v-if="!model.enabled" size="small" type="info" effect="plain">
-                    已停用
-                  </el-tag>
-                </div>
-              </el-option>
-            </el-select>
-            <div v-if="!modelsLoading && !models.length" class="inline-hint muted">
-              暂无模型配置，请先在「模型管理」中创建。
-            </div>
-          </el-form-item>
-          <el-form-item label="Temperature">
-            <el-input-number
-              v-model="config.model.temperature"
-              :min="0"
-              :max="2"
-              :step="0.1"
-              :precision="2"
-              class="full"
-            />
-          </el-form-item>
-          <el-form-item label="Top P">
-            <el-input-number
-              v-model="config.model.top_p"
-              :min="0.01"
-              :max="1"
-              :step="0.05"
-              :precision="2"
-              class="full"
-            />
-          </el-form-item>
-          <el-form-item label="Thinking Level">
-            <el-select v-model="config.model.thinking_level" class="full">
-              <el-option label="Auto（按阶段/模型默认）" value="auto" />
-              <el-option label="Off（不请求推理）" value="off" />
-              <el-option label="Low" value="low" />
-              <el-option label="Medium" value="medium" />
-              <el-option label="High" value="high" />
-              <el-option label="Max" value="max" />
-            </el-select>
-            <div class="inline-hint muted">
-              Plan 阶段会自动使用 Low；Build/Verify 使用此处设置。
-            </div>
-          </el-form-item>
-          <el-form-item label="Thinking Token 预算">
-            <el-input-number
-              v-model="config.model.thinking_budget_tokens"
-              :min="256"
-              :step="1024"
-              class="full"
-            />
-            <div class="inline-hint muted">留空表示不限制；服务商无预算字段时按此上限收敛输出。</div>
-          </el-form-item>
-        </div>
       </div>
 
       <div class="card">

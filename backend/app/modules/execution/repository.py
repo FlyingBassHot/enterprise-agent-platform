@@ -352,6 +352,25 @@ class ExecutionRepository:
         )
         return (await self.db.execute(stmt)).scalars().first()
 
+    async def bind_user_attachments(
+        self,
+        *,
+        artifact_ids: Sequence[str],
+        conversation_id: str,
+        execution_id: str,
+        message_id: str,
+    ) -> None:
+        """Associate uploads with the user message that referenced them."""
+
+        if not artifact_ids:
+            return
+        for artifact in await self.list_artifacts(artifact_ids):
+            if artifact.conversation_id not in (None, conversation_id):
+                continue
+            artifact.conversation_id = conversation_id
+            artifact.execution_id = execution_id
+            artifact.message_id = message_id
+
     async def attach_artifacts_to_message(
         self, execution_id: str, message_id: str
     ) -> None:

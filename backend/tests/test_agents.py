@@ -588,3 +588,36 @@ async def test_system_preview_handles_missing_or_unpublished_prompt(
     assert unpublished_body["prompt_available"] is False
     assert "no published version" in (unpublished_body["prompt_error"] or "")
     assert unpublished_body["compiled_preview"] == PLATFORM_KERNEL_PROMPT
+
+
+async def test_agent_can_publish_without_model_binding(
+    client: AsyncClient, admin: dict[str, str]
+) -> None:
+    prompt_bundle = await create_prompt(client, admin)
+    config = agent_config(
+        config_id="unused", prompt_id=prompt_bundle["prompt"]["id"]
+    )
+    config.pop("model")
+    created = await client.post(
+        AGENTS,
+        headers=admin,
+        json={
+            "name": unique_name("agent-no-model"),
+            "description": "model selected per conversation",
+            "config": config,
+        },
+    )
+    assert created.status_code == 201, created.text
+    agent_id = created.json()["id"]
+
+    validation = await client.post(f"{AGENTS}/{agent_id}/validate", headers=admin)
+    assert validation.status_code == 200, validation.text
+    assert validation.json()["valid"] is True, validation.json()
+    assert any("no model binding" in warning for warning in validation.json()["warnings"])
+
+    published = await client.post(f"{AGENTS}/{agent_id}/publish", headers=admin)
+    assert published.status_code == 200, published.text
+    versions = await client.get(f"{AGENTS}/{agent_id}/versions", headers=admin)
+    assert versions.status_code == 200
+    snapshot = versions.json()[0]["snapshot"]
+    assert snapshot["model"]["config_id"] is None

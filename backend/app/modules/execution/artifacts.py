@@ -143,6 +143,64 @@ class ArtifactService:
         await self.db.commit()
         return to_out(artifact)
 
+    async def create_version(
+        self, actor: UserContext, artifact_id: str, content: str
+    ) -> ArtifactOut:
+        """Create an editable text artifact as a new version row."""
+
+        previous = await self._load(actor, artifact_id)
+        await self._require_write(actor, previous)
+        self._require_ready(previous)
+        artifact_format = resolve_format(previous.format, previous.filename)
+        editable = {"html", "md", "markdown", "txt", "svg", "json", "xml", "yaml", "yml", "csv"}
+        if artifact_format not in editable:
+            raise ValidationError(
+                f"{artifact_format or 'this format'} artifacts cannot be edited inline"
+            )
+        data = content.encode("utf-8")
+        settings = get_settings()
+        if len(data) > settings.max_upload_mb * 1024 * 1024:
+            raise PayloadTooLargeError("Edited content exceeds the upload limit")
+        current_usage = await self.repo.sum_artifact_size(previous.owner_id)
+        quota_bytes = await storage_limit_bytes(self.db, previous.owner_id, settings=settings)
+        if quota_bytes and current_usage + len(data) > quota_bytes:
+            raise PayloadTooLargeError("Artifact storage quota exceeded")
+        new_artifact_id = new_id()
+        extension = Path(previous.storage_key).suffix or Path(previous.filename).suffix
+        storage_key = f"artifacts/{new_artifact_id}{extension}"
+        stored = await self.storage.put(storage_key, data, previous.content_type)
+        artifact = Artifact(
+            id=new_artifact_id,
+            owner_id=previous.owner_id,
+            filename=previous.filename,
+            content_type=previous.content_type,
+            size=stored.size,
+            storage_key=storage_key,
+            conversation_id=previous.conversation_id,
+            format=previous.format,
+            status="ready",
+            version=previous.version + 1,
+            execution_id=previous.execution_id,
+            message_id=previous.message_id,
+            checksum=hashlib.sha256(data).hexdigest(),
+            tenant_id=previous.tenant_id,
+            agent_id=previous.agent_id,
+        )
+        await self.repo.create_artifact(artifact)
+        await self.db.commit()
+        return to_out(artifact)
+
+    async def _require_write(self, actor: UserContext, artifact: Artifact) -> None:
+        if actor.is_superuser or artifact.owner_id == actor.user_id:
+            return
+        await self.permissions.require_resource_access(
+            actor,
+            resource_type="artifact",
+            resource_id=artifact.id,
+            action="write",
+            owner_id=artifact.owner_id,
+        )
+
     async def _load(self, actor: UserContext, artifact_id: str) -> Artifact:
         artifact = await self.repo.get_artifact(artifact_id)
         if artifact is None:

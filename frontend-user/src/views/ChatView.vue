@@ -276,7 +276,7 @@ const canSend = computed(
     !isActive.value &&
     !sending.value &&
     !uploading.value &&
-    draft.value.trim().length > 0,
+    (draft.value.trim().length > 0 || attachments.value.length > 0),
 )
 
 const composerDisabled = computed(() => !selectedAgent.value || sending.value)
@@ -508,7 +508,12 @@ function clearChat() {
 
 async function loadAvailableModels() {
   try {
-    availableModels.value = await modelsApi.available()
+    const models = await modelsApi.available()
+    availableModels.value = models
+    if (!selectedModelId.value) {
+      selectedModelId.value =
+        models.find((item) => item.is_default)?.id || models[0]?.id || ''
+    }
   } catch {
     availableModels.value = []
   }
@@ -941,6 +946,12 @@ function openArtifact(artifact: ArtifactInfo) {
   rightVisible.value = true
 }
 
+function onArtifactUpdated(artifact: ArtifactInfo) {
+  upsertArtifact(artifact)
+  attachArtifactToMessage(artifact)
+  activeArtifact.value = artifact
+}
+
 function textField(value: unknown, fallback: string): string {
   if (value === undefined || value === null || value === '') return fallback
   return String(value)
@@ -1364,6 +1375,7 @@ async function send() {
         role: 'user',
         content: text,
         created_at: new Date().toISOString(),
+        artifacts: uploaded.length ? [...uploaded] : undefined,
       })
       draft.value = ''
       attachments.value = []
@@ -1567,6 +1579,7 @@ watch(
     if (next === previous) return
     if (next) persistAgent(next)
     selectedModelId.value = ''
+    void loadAvailableModels()
     clearChat()
     resetRuntimes()
     autoSelectPending = true
@@ -1656,15 +1669,11 @@ onBeforeUnmount(() => {
           :artifact-count="panelArtifacts.length"
           :right-open="rightVisible"
           :conversation-title="selectedConversation?.title || ''"
-          :models="availableModels"
-          :model-id="selectedModelId"
-          :model-disabled="isActive || sending"
           :loading="agentsStore.loading"
           @open-agents="openAgents"
           @toggle-files="togglePreview"
           @stop="cancelGeneration"
           @open-settings="handleSettings"
-          @update:model-id="selectedModelId = $event"
         />
 
         <button
@@ -1712,6 +1721,9 @@ onBeforeUnmount(() => {
               <Composer
                 v-model="draft"
                 :attachments="attachments"
+                :models="availableModels"
+                :model-id="selectedModelId"
+                :model-disabled="isActive || sending"
                 :sending="sending"
                 :uploading="uploading"
                 :can-send="canSend"
@@ -1722,6 +1734,7 @@ onBeforeUnmount(() => {
                 @stop="cancelGeneration"
                 @attach="onAttach"
                 @remove-attachment="removeAttachment"
+                @update:model-id="selectedModelId = $event"
               />
             </div>
           </div>
@@ -1746,6 +1759,9 @@ onBeforeUnmount(() => {
               <Composer
                 v-model="draft"
                 :attachments="attachments"
+                :models="availableModels"
+                :model-id="selectedModelId"
+                :model-disabled="isActive || sending"
                 :sending="sending"
                 :uploading="uploading"
                 :can-send="canSend"
@@ -1756,6 +1772,7 @@ onBeforeUnmount(() => {
                 @stop="cancelGeneration"
                 @attach="onAttach"
                 @remove-attachment="removeAttachment"
+                @update:model-id="selectedModelId = $event"
               />
             </div>
           </template>
@@ -1836,6 +1853,7 @@ onBeforeUnmount(() => {
               :open="true"
               @close="closeArtifact"
               @select="selectArtifact"
+              @updated="onArtifactUpdated"
             />
 
             <div v-show="fileTab === 'files'" class="preview-body">

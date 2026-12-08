@@ -199,7 +199,7 @@ export interface AgentPermissionSettings {
 }
 
 export interface AgentConfig {
-  model: AgentModelBinding
+  model?: AgentModelBinding | null
   prompt: AgentPromptBinding
   tools: string[]
   knowledge_base_ids: string[]

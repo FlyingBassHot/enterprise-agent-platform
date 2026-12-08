@@ -58,7 +58,9 @@ class RetrievalSettings(BaseModel):
 
 
 class AgentConfig(BaseModel):
-    model: AgentModelBinding
+    # Legacy agents may pin a model. New agents leave this unset and the
+    # user selects a model per conversation.
+    model: AgentModelBinding | None = None
     prompt: PromptBinding
     tools: list[str] = Field(default_factory=list)
     knowledge_base_ids: list[str] = Field(default_factory=list)

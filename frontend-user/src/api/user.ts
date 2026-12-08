@@ -166,6 +166,10 @@ export const artifactsApi = {
     client
       .get<Blob>(`/artifacts/${id}/download`, { responseType: 'blob' })
       .then((r) => r.data),
+  createVersion: (id: string, content: string) =>
+    client
+      .post<ArtifactInfo>(`/artifacts/${id}/versions`, { content })
+      .then((r) => r.data),
 }
 
 export const filesApi = {

@@ -153,13 +153,17 @@ class AgentService:
             plan_max_steps=config.execution.plan_max_steps,
             plan_token_budget=config.execution.plan_token_budget,
             build_token_budget=config.execution.build_token_budget,
-            model={
-                "config_id": config.model.config_id,
-                "temperature": config.model.temperature,
-                "top_p": config.model.top_p,
-                "thinking_level": config.model.thinking_level,
-                "thinking_budget_tokens": config.model.thinking_budget_tokens,
-            },
+            model=(
+                {
+                    "config_id": config.model.config_id,
+                    "temperature": config.model.temperature,
+                    "top_p": config.model.top_p,
+                    "thinking_level": config.model.thinking_level,
+                    "thinking_budget_tokens": config.model.thinking_budget_tokens,
+                }
+                if config.model is not None
+                else {}
+            ),
             system_prompt=resolved.system_prompt,
             task_prompt=resolved.task_prompt,
             tool_instructions=resolved.tool_instructions,
@@ -524,20 +528,27 @@ class AgentService:
         tool_names = list(dict.fromkeys([*config.tools, *required_tools]))
         descriptors: Sequence[ToolDescriptor] = []
 
-        model_service = self._model_service()
-        try:
-            await model_service.resolve(config.model.config_id)
-        except AppError as exc:
-            errors.append(f"Model configuration: {exc.message}")
+        if config.model is not None:
+            model_service = self._model_service()
+            try:
+                await model_service.resolve(config.model.config_id)
+            except AppError as exc:
+                errors.append(f"Model configuration: {exc.message}")
+            else:
+                if tool_names:
+                    try:
+                        supports_tools = await model_service.supports_tools(
+                            config.model.config_id
+                        )
+                    except AppError as exc:
+                        errors.append(f"Model tool support: {exc.message}")
+                    else:
+                        if not supports_tools:
+                            errors.append("Selected model does not support tool calls")
         else:
-            if tool_names:
-                try:
-                    supports_tools = await model_service.supports_tools(config.model.config_id)
-                except AppError as exc:
-                    errors.append(f"Model tool support: {exc.message}")
-                else:
-                    if not supports_tools:
-                        errors.append("Selected model does not support tool calls")
+            warnings.append(
+                "Agent has no model binding; users must select a model per conversation"
+            )
 
         prompt_service = self._prompt_service()
         try:
