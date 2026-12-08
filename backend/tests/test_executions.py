@@ -525,6 +525,7 @@ async def test_budget_exhaustion_is_resumable(
                 "content": "partial answer",
                 "tool_calls": [{"name": "echo", "arguments": {"value": 1}}],
             },
+            {"tool_calls": [{"name": "echo", "arguments": {"value": 2}}]},
             {"content": "final answer"},
         ]
     )
@@ -533,9 +534,10 @@ async def test_budget_exhaustion_is_resumable(
 
     execution = await _create_execution(client, admin, input="do the job")
     body = await _wait_for_status(client, admin, execution["id"], {"incomplete"})
-    assert body["output_text"] == "partial answer"
-    assert body["output_payload"]["partial"] is True
-    assert body["error"] is None
+    assert body["output_text"] is None
+    assert body["output_payload"]["stop_reason"] == "empty_response"
+    assert body["output_payload"]["partial"] is False
+    assert body["error"] is not None
 
     events = await client.get(f"{API}/executions/{execution['id']}/events", headers=admin)
     assert events.status_code == 200, events.text

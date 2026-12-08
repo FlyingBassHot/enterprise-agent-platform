@@ -122,6 +122,8 @@ class AgentState(TypedDict, total=False):
     context_compact_retry: Annotated[bool, _last_update]
     # Number of bounded continuations after finish_reason=length.
     length_continuations: Annotated[int, _last_update]
+    # One text-only model call after max_iterations, with tools disabled.
+    step_limit_finalizing: Annotated[bool, _last_update]
 
 
 @dataclass(slots=True)
@@ -559,7 +561,9 @@ def model_profile_from_resolver(
         max_output_tokens=max_output,
         reserve_tokens=safety_margin,
         safety_margin=safety_margin,
-        input_target=_safe_int(getattr(settings, "context_input_target", 16000), 16000),
+        # OpenCode-style: use the full window left after output/safety; source
+        # limits scale with this target instead of a fixed 16k input target.
+        input_target=max(0, context_window - max_output - safety_margin),
     )
 
 

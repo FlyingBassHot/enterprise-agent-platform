@@ -49,8 +49,17 @@ class ContextBudgetManager:
         self._source_soft_limits = dict(source_soft_limits or {})
         self._default_input_target = default_input_target
 
-    def limits_for(self, request: ContextRequest) -> dict[str, int]:
-        limits = dict(DEFAULT_SOURCE_SOFT_LIMITS)
+    def limits_for(
+        self, request: ContextRequest, *, scale: float = 1.0
+    ) -> dict[str, int]:
+        # Scale default source limits with the available context target. A
+        # 32k target gets roughly 2x the history/skill room of the old fixed
+        # 16k target; explicit request limits still win.
+        factor = max(1.0, scale)
+        limits = {
+            source: max(1, int(tokens * factor))
+            for source, tokens in DEFAULT_SOURCE_SOFT_LIMITS.items()
+        }
         limits.update(self._source_soft_limits)
         if request.source_soft_limits:
             limits.update(request.source_soft_limits)
@@ -80,7 +89,9 @@ class ContextBudgetManager:
         mandatory_tokens = count_messages_tokens(request.mandatory_messages)
         remaining = target - mandatory_tokens - protocol_overhead
 
-        limits = self.limits_for(request)
+        limits = self.limits_for(
+            request, scale=(target / DEFAULT_INPUT_TARGET)
+        )
         candidates = list(request.candidates)
         merged = merge_items(candidates)
         warnings: list[str] = []

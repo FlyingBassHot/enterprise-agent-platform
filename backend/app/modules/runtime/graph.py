@@ -84,6 +84,7 @@ from app.modules.runtime.thinking_policy import resolve_thinking_effort
 from app.modules.runtime.tool_results import spill_tool_output
 from app.modules.runtime.turn_policy import (
     LENGTH_CONTINUATION_PROMPT,
+    MAX_STEPS_PROMPT,
     TurnOutcome,
     bounded_length_outcome,
 )
@@ -446,9 +447,21 @@ def build_agent_graph(
                 "final_output": partial,
                 "stop_reason": "phase_token_budget",
             }
-        if steps >= max_iterations:
-            # The loop is out of budget. A partial answer is still worth
-            # returning: the execution becomes resumable instead of failing.
+        step_limit_finalizing = (
+            bool(state.get("step_limit_finalizing")) and steps >= max_iterations
+        )
+        if steps >= max_iterations and not step_limit_finalizing:
+            # OpenCode semantics: spend exactly one final call with tools
+            # disabled, asking for a text-only summary instead of returning a
+            # partial answer mid-tool-loop.
+            messages.append({"role": "user", "content": MAX_STEPS_PROMPT})
+            step_limit_finalizing = True
+            await sink.emit(
+                "max_steps_finalizing",
+                {"step": steps, "max_iterations": max_iterations},
+            )
+        elif steps >= max_iterations and step_limit_finalizing:
+            # A previous forced-summary call already ran; do not loop again.
             if partial:
                 return {
                     "error": None,
@@ -550,11 +563,15 @@ def build_agent_graph(
                     }
         else:
             descriptors = [ToolDescriptor.model_validate(item) for item in stored]
-        specs = [
-            descriptor.to_spec()
-            for descriptor in descriptors
-            if descriptor.enabled and phase_allows_tool(phase, descriptor.name)
-        ]
+        specs = (
+            []
+            if step_limit_finalizing
+            else [
+                descriptor.to_spec()
+                for descriptor in descriptors
+                if descriptor.enabled and phase_allows_tool(phase, descriptor.name)
+            ]
+        )
         tool_payloads = (
             [spec.model_dump(exclude_none=True) for spec in specs]
             if supports_tools
@@ -626,6 +643,12 @@ def build_agent_graph(
             1, int(snapshot.timeout_seconds or settings.execution_timeout_seconds)
         )
 
+        # Keep deterministic trim aligned with the actual token budget instead
+        # of a fixed character cap; 3 chars/token is conservative.
+        context_char_budget = min(
+            max(4000, int(settings.context_char_budget)),
+            max(4000, int(message_budget) * 3),
+        )
         # LLM compaction is the semantic fallback before deterministic tool
         # result trimming. It replaces the checkpoint transcript so a tool
         # loop does not pay for the same summary on every step.
@@ -702,7 +725,7 @@ def build_agent_graph(
 
         compacted, saved = trim_messages(
             messages,
-            budget_chars=int(settings.context_char_budget),
+            budget_chars=context_char_budget,
             keep_recent=int(settings.context_keep_recent_messages),
         )
         if saved > 0:
@@ -710,7 +733,7 @@ def build_agent_graph(
                 "context_compacted",
                 {
                     "chars_saved": saved,
-                    "budget_chars": int(settings.context_char_budget),
+                    "budget_chars": context_char_budget,
                     "messages": len(messages),
                 },
             )
@@ -1071,17 +1094,34 @@ def build_agent_graph(
                 used_ids.add(call_id)
                 normalized_calls.append(call.model_copy(update={"id": call_id}))
             tool_calls = normalized_calls
+        if step_limit_finalizing and tool_calls:
+            await sink.emit(
+                "max_steps_tool_calls_dropped",
+                {"step": steps, "count": len(tool_calls)},
+            )
+            tool_calls = []
         max_tokens = model_max_tokens
         has_incomplete_arguments = any(
             "_raw" in (call.arguments or {}) for call in tool_calls
         )
-        truncated = (
-            finish_reason in {"length", "max_tokens"} or has_incomplete_arguments
+        truncated_tool_calls = (
+            has_incomplete_arguments
+            and bool(tool_calls)
+            and finish_reason in {"length", "max_tokens"}
         )
-        truncated_tool_calls = has_incomplete_arguments and bool(tool_calls)
+        malformed_tool_calls = (
+            has_incomplete_arguments
+            and bool(tool_calls)
+            and not truncated_tool_calls
+        )
+        next_steps = steps + 1
+        truncated = (
+            finish_reason in {"length", "max_tokens"} or truncated_tool_calls
+        )
         continuations = int(state.get("length_continuations", 0) or 0)
         can_continue_output = (
-            bounded_length_outcome(continuations) is TurnOutcome.LENGTH_CONTINUATION
+            not step_limit_finalizing
+            and bounded_length_outcome(continuations) is TurnOutcome.LENGTH_CONTINUATION
             and steps + 1 < max_iterations
             and not (
                 token_budget and int(usage.get("total_tokens", 0)) >= int(token_budget)
@@ -1114,6 +1154,72 @@ def build_agent_graph(
                     "hint": hint,
                 },
             )
+        if malformed_tool_calls:
+            # Invalid JSON is not truncation. Return a paired tool error like
+            # OpenCode's tool-input-error path, then let the model retry with
+            # complete arguments. Never execute or silently drop the batch.
+            replay_calls = [
+                call.model_copy(update={"arguments": {}})
+                if "_raw" in (call.arguments or {})
+                else call
+                for call in tool_calls
+            ]
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": text,
+                    "tool_calls": [call.model_dump() for call in replay_calls],
+                }
+            )
+            for call in tool_calls:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "name": call.name,
+                        "content": truncate_tool_output(
+                            json.dumps(
+                                tool_error_content(
+                                    "tool_failed",
+                                    code="invalid_arguments",
+                                    error="Tool arguments are not complete valid JSON.",
+                                    tool=call.name,
+                                    hint=(
+                                        "Regenerate this tool call with a complete JSON "
+                                        "object. Do not execute partial arguments."
+                                    ),
+                                    retryable=True,
+                                ),
+                                ensure_ascii=False,
+                                default=str,
+                            )
+                        ),
+                    }
+                )
+            await sink.emit(
+                "tool_call_malformed",
+                {
+                    "step": steps,
+                    "tool_names": sorted({call.name for call in tool_calls}),
+                    "raw_chars": {
+                        call.name: len(
+                            str((call.arguments or {}).get("_raw") or "")
+                        )
+                        for call in tool_calls
+                    },
+                },
+            )
+            return {
+                "messages": messages,
+                "steps": next_steps,
+                "error": None,
+                "pending_tool_calls": [],
+                "final_output": None,
+                "stop_reason": None,
+                "usage": usage,
+                "empty_response_retry": True,
+                "step_limit_finalizing": step_limit_finalizing,
+            }
         if truncated_tool_calls:
             # OpenCode semantics: finish=length may have cut tool calls off.
             # Never enqueue a partial JSON call; keep only assistant text and
@@ -1168,7 +1274,11 @@ def build_agent_graph(
             decision = bounded_length_outcome(continuations)
             if text:
                 messages.append({"role": "assistant", "content": text})
-            if decision is TurnOutcome.LENGTH_CONTINUATION and steps + 1 < max_iterations:
+            if (
+                not step_limit_finalizing
+                and decision is TurnOutcome.LENGTH_CONTINUATION
+                and steps + 1 < max_iterations
+            ):
                 messages.append(
                     {"role": "user", "content": LENGTH_CONTINUATION_PROMPT}
                 )
@@ -1388,6 +1498,7 @@ def build_agent_graph(
                 "empty_response_retry": False,
                 "reasoning_effort_retry": False,
                 "length_continuations": 0,
+                "step_limit_finalizing": step_limit_finalizing,
             }
         return {
             "messages": messages,
@@ -1400,6 +1511,7 @@ def build_agent_graph(
             "empty_response_retry": False,
             "reasoning_effort_retry": False,
             "length_continuations": 0,
+            "step_limit_finalizing": step_limit_finalizing,
         }
 
     async def tools_node(state: AgentState) -> dict[str, Any]:

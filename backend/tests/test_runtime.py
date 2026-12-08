@@ -713,22 +713,31 @@ async def test_resume_with_fresh_checkpointer_connection(tmp_path) -> None:
         await close_checkpointer(fresh)
 
 
-async def test_max_iterations_reports_failure(checkpointer) -> None:
+async def test_max_iterations_requests_text_only_summary(checkpointer) -> None:
     sink = FakeSink()
     tools = FakeTools([make_tool("echo", "low")])
-    model = FakeModel([{"tool_calls": [{"name": "echo", "arguments": {}}]}])
+    model = FakeModel(
+        [
+            {"tool_calls": [{"name": "echo", "arguments": {}}]},
+            {"content": "summary after maximum steps"},
+        ]
+    )
     runtime = RuntimeService(
         model_gateway=model, tool_gateway=tools, sink=sink, checkpointer=checkpointer
     )
     result = await runtime.run(
         execution_id="exec-loop",
-        snapshot=make_snapshot(tool_names=["echo"], max_iterations=2),
+        snapshot=make_snapshot(tool_names=["echo"], max_iterations=1),
         user=USER,
         user_text="loop",
     )
-    assert result.status == "failed"
-    assert "maximum iterations" in (result.error or "")
-    assert len(model.calls) == 2
+    assert result.status == "completed", result.error
+    assert result.output_text == "summary after maximum steps"
+    assert "max_steps_finalizing" in sink.types()
+    assert model.calls[-1]["tools"] == []
+    assert any(
+        "MAXIMUM STEPS" in message.content for message in model.calls[-1]["messages"]
+    )
 
 
 async def test_platform_risk_overrides_agent_approval_list(checkpointer) -> None:
@@ -2174,3 +2183,42 @@ async def test_incomplete_stream_retries_before_output(checkpointer) -> None:
     retry = next(event for event in sink.events if event["type"] == "model_retry")
     assert retry["payload"]["failure_kind"] == "provider_stream_interrupted"
     assert retry["payload"]["attempt"] == 1
+
+
+async def test_malformed_tool_arguments_return_error_and_retry(checkpointer) -> None:
+    sink = FakeSink()
+    model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "name": "echo",
+                        "arguments": {"_raw": '{"value":'},
+                    }
+                ]
+            },
+            {"content": "recovered after malformed arguments"},
+        ]
+    )
+    tools = FakeTools([make_tool("echo", "low")])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=tools,
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-malformed-tool",
+        snapshot=make_snapshot(tool_names=["echo"]),
+        user=USER,
+        user_text="call the tool",
+    )
+
+    assert result.status == "completed", result.error
+    assert result.output_text == "recovered after malformed arguments"
+    assert tools.invocations == []
+    assert "tool_call_malformed" in sink.types()
+    retry_messages = model.calls[1]["messages"]
+    tool_error = next(message for message in retry_messages if message.role == "tool")
+    assert "invalid_arguments" in tool_error.content

@@ -666,6 +666,7 @@ class RuntimeService:
             "model_retry_attempts": 0,
             "context_compact_retry": False,
             "length_continuations": 0,
+            "step_limit_finalizing": False,
             "token_budget": execution_token_budget,
             "usage": {},
             "knowledge_citations": [
