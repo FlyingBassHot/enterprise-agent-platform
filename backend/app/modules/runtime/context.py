@@ -541,30 +541,23 @@ def model_profile_from_resolver(
     safety_margin = _safe_int(
         getattr(settings, "context_safety_margin_tokens", 2048), 2048
     )
-    reserve_value = getattr(resolved, "reserve_tokens", None)
-    if reserve_value is None:
-        reserve_value = legacy_extra.get("reserve_tokens")
-    reserve_tokens = _safe_int(
-        reserve_value if reserve_value is not None else 16384, 16384
-    )
-    # A reserve larger than the window would make every request impossible;
-    # fall back to a quarter window while keeping the safety margin.
-    if reserve_tokens >= context_window:
-        reserve_tokens = max(0, context_window // 4)
-    effective_reserve = max(reserve_tokens, safety_margin)
+    # OpenCode-style budgeting ignores a separate configured input reserve:
+    # output is fitted to the prompt and only a small safety/headroom margin is
+    # held back. Legacy ``reserve_tokens`` values are intentionally not
+    # subtracted here; compaction decides what history to keep.
     min_input = max(256, min(2048, context_window // 8))
     max_output = max(
         1,
         min(
             requested_output,
-            context_window - effective_reserve - min_input,
+            context_window - safety_margin - min_input,
         ),
     )
     return ModelProfile(
         model=str(getattr(resolved, "model", "") or "unknown"),
         context_window=context_window,
         max_output_tokens=max_output,
-        reserve_tokens=reserve_tokens,
+        reserve_tokens=safety_margin,
         safety_margin=safety_margin,
         input_target=_safe_int(getattr(settings, "context_input_target", 16000), 16000),
     )

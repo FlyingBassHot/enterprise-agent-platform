@@ -362,7 +362,7 @@ class RuntimeService:
             0,
             profile.context_window
             - profile.max_output_tokens
-            - max(profile.reserve_tokens, profile.safety_margin),
+            - profile.safety_margin,
         )
         # Keep tool output well below the input budget. The two-chars-per-token
         # factor is deliberately conservative for mixed Chinese/code output.

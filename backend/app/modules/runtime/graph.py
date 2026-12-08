@@ -21,7 +21,12 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from app.core.config import get_settings
-from app.core.context import ContextEngine, ContextRequest, count_tokens
+from app.core.context import (
+    ContextEngine,
+    ContextRequest,
+    count_messages_tokens,
+    count_tokens,
+)
 from app.core.context.registry import get_context_inspector
 from app.core.contracts import (
     AgentSnapshot,
@@ -34,6 +39,7 @@ from app.core.contracts import (
     ToolInvocation,
     UserContext,
 )
+from app.core.output_limit import fit_output_limit, fit_thinking_budget
 from app.core.plan import PLAN_TOOL_NAME, normalize_plan, render_plan_section
 from app.core.policy import PolicyEffect, decide_tool_call
 from app.modules.runtime.compaction import (
@@ -155,13 +161,6 @@ _REASONING_LENGTH_FEEDBACK = (
     "下一次调用必须停止内部推理，直接执行下一步：优先调用 platform_write_file "
     "分块写入工作区（append=true），不要先在 reasoning 中写完整文件。"
     "只输出一个必要的工具调用或简短最终答案。"
-)
-_TRUNCATED_TOOL_FEEDBACK = (
-    "上一次工具调用参数在生成过程中被截断，平台没有执行该调用。"
-    "不要再次一次性输出大段文件内容。需要生成大文件时，先用 "
-    "platform_write_file 分块写入当前工作区（首块 append=false，后续块 "
-    "append=true），再用 create_artifact 的 source_path 引用该文件；"
-    "小文件才直接使用 content。只重新生成失败的工具调用，不要重复已完成的步骤。"
 )
 
 
@@ -504,13 +503,11 @@ def build_agent_graph(
         thinking_budget = (
             snapshot.model.thinking_budget_tokens if reasoning_effort else None
         )
-        if thinking_budget and not getattr(resolved, "thinking_budget_field", ""):
-            # Provider cannot honor a separate reasoning budget; cap the total
-            # completion budget so reasoning cannot consume the whole answer
-            # window. Leave at least 2k tokens for the answer/tool call.
-            model_max_tokens = min(
-                model_max_tokens or thinking_budget + 2048,
-                max(2048, int(thinking_budget) + 2048),
+        if thinking_budget:
+            # OpenCode semantics: thinking may use at most half the output
+            # budget, leaving the other half for the answer or tool call.
+            thinking_budget = fit_thinking_budget(
+                int(thinking_budget), model_max_tokens or None
             )
         if selection.reason.endswith("_downgraded"):
             await sink.emit(
@@ -556,7 +553,7 @@ def build_agent_graph(
             0,
             profile.context_window
             - profile.max_output_tokens
-            - max(profile.reserve_tokens, profile.safety_margin),
+            - profile.safety_margin,
         )
         if hard_input_limit <= 0:
             await sink.emit(
@@ -565,9 +562,7 @@ def build_agent_graph(
                     "reason": "no_input_budget",
                     "context_window": profile.context_window,
                     "max_output_tokens": profile.max_output_tokens,
-                    "reserve_tokens": max(
-                        profile.reserve_tokens, profile.safety_margin
-                    ),
+                    "reserve_tokens": profile.safety_margin,
                 },
             )
             return {
@@ -575,7 +570,7 @@ def build_agent_graph(
                     "context_overflow: model window leaves no input budget "
                     f"(context={profile.context_window}, "
                     f"output={profile.max_output_tokens}, "
-                    f"reserve={max(profile.reserve_tokens, profile.safety_margin)})"
+                    f"reserve={profile.safety_margin})"
                 ),
                 "steps": steps,
                 "pending_tool_calls": [],
@@ -789,6 +784,25 @@ def build_agent_graph(
             },
         )
         chat_messages = to_chat_messages(fitted_dicts)
+        prompt_tokens = count_messages_tokens(
+            [message.model_dump(exclude_none=True) for message in chat_messages]
+        ) + protocol_tokens
+        requested_max_tokens = model_max_tokens
+        model_max_tokens = fit_output_limit(
+            model_max_tokens,
+            profile.context_window,
+            prompt_tokens,
+        )
+        if model_max_tokens != requested_max_tokens:
+            await sink.emit(
+                "model_output_budget",
+                {
+                    "requested": requested_max_tokens,
+                    "fitted": model_max_tokens,
+                    "prompt_tokens": prompt_tokens,
+                    "context_window": profile.context_window,
+                },
+            )
 
         started = time.perf_counter()
         usage = accumulate_usage(
@@ -1051,19 +1065,15 @@ def build_agent_graph(
             finish_reason in {"length", "max_tokens"} or has_incomplete_arguments
         )
         truncated_tool_calls = has_incomplete_arguments and bool(tool_calls)
-        already_retried_truncation = any(
-            message.get("role") == "system"
-            and message.get("content") == _TRUNCATED_TOOL_FEEDBACK
-            for message in messages
-        )
-        retry_truncated = (
-            truncated_tool_calls
-            and not already_retried_truncation
+        continuations = int(state.get("length_continuations", 0) or 0)
+        can_continue_output = (
+            bounded_length_outcome(continuations) is TurnOutcome.LENGTH_CONTINUATION
             and steps + 1 < max_iterations
             and not (
                 token_budget and int(usage.get("total_tokens", 0)) >= int(token_budget)
             )
         )
+        retry_truncated = truncated_tool_calls and can_continue_output
         if truncated:
             truncated_tools = sorted(
                 {call.name for call in tool_calls if "_raw" in (call.arguments or {})}
@@ -1091,26 +1101,16 @@ def build_agent_graph(
                 },
             )
         if truncated_tool_calls:
-            # Never enqueue a partial JSON tool call: its arguments cannot be
-            # validated and executing it would only produce a confusing error.
-            # Keep only the assistant text, pair nothing, and retry with a
-            # chunked-file recovery instruction; after the first retry, spend
-            # the bounded length-continuation budget instead of failing at once.
+            # OpenCode semantics: finish=length may have cut tool calls off.
+            # Never enqueue a partial JSON call; keep only assistant text and
+            # spend one of the bounded output-limit continuations with the same
+            # synthetic user instruction used for ordinary length stops.
             messages.append({"role": "assistant", "content": text})
             next_steps = steps + 1
-            continuations = int(state.get("length_continuations", 0) or 0)
-            decision = bounded_length_outcome(continuations)
-            can_continue = (
-                (retry_truncated or decision is TurnOutcome.LENGTH_CONTINUATION)
-                and next_steps < max_iterations
-            )
-            if can_continue:
-                prompt = (
-                    _TRUNCATED_TOOL_FEEDBACK
-                    if retry_truncated
-                    else LENGTH_CONTINUATION_PROMPT
+            if can_continue_output:
+                messages.append(
+                    {"role": "user", "content": LENGTH_CONTINUATION_PROMPT}
                 )
-                messages.append({"role": "system", "content": prompt})
                 await sink.emit(
                     "model_output_limit_continuation",
                     {
@@ -1151,7 +1151,6 @@ def build_agent_graph(
             # OpenCode-style output-limit continuation: the attempt is
             # preserved, but no possibly-cut tool call is executed. The next
             # turn gets a synthetic instruction to break work into pieces.
-            continuations = int(state.get("length_continuations", 0) or 0)
             decision = bounded_length_outcome(continuations)
             if text:
                 messages.append({"role": "assistant", "content": text})
@@ -1374,6 +1373,7 @@ def build_agent_graph(
                 "usage": usage,
                 "empty_response_retry": False,
                 "reasoning_effort_retry": False,
+                "length_continuations": 0,
             }
         return {
             "messages": messages,
@@ -1385,6 +1385,7 @@ def build_agent_graph(
             "usage": usage,
             "empty_response_retry": False,
             "reasoning_effort_retry": False,
+            "length_continuations": 0,
         }
 
     async def tools_node(state: AgentState) -> dict[str, Any]:

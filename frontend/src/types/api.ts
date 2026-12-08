@@ -58,6 +58,7 @@ export interface ModelCapabilities {
   supports_json: boolean
   context_window: number
   max_output_tokens: number | null
+  auto_output_limit: boolean
   supports_reasoning: boolean
   reasoning_efforts: string[]
   reasoning_field: string

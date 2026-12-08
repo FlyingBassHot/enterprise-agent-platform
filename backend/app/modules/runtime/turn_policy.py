@@ -14,8 +14,7 @@ MAX_OUTPUT_LIMIT_CONTINUATIONS = 2
 LENGTH_CONTINUATION_PROMPT = (
     "Your last response hit the output token limit (stop reason: length). "
     "Do not apologize, recap, or repeat yourself. Break the remaining work "
-    "into smaller pieces. If a file is required, use platform_write_file "
-    "with append=true for chunks, then create_artifact(source_path=...)."
+    "into smaller pieces."
 )
 
 

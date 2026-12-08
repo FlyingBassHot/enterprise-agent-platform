@@ -64,6 +64,7 @@ const configForm = ref({
   supports_json: true,
   context_window: 32768,
   max_output_tokens: null as number | null,
+  auto_output_limit: true,
   reserve_tokens: 16384,
   supports_reasoning: false,
   reasoning_efforts: [] as string[],
@@ -224,6 +225,7 @@ function openConfigDialog(config?: ModelConfig) {
       supports_json: config.capabilities.supports_json,
       context_window: config.capabilities.context_window ?? 32768,
       max_output_tokens: config.capabilities.max_output_tokens ?? null,
+      auto_output_limit: config.capabilities.auto_output_limit !== false,
       reserve_tokens: config.capabilities.reserve_tokens ?? 16384,
       supports_reasoning: config.capabilities.supports_reasoning ?? false,
       reasoning_efforts: [...(config.capabilities.reasoning_efforts || [])],
@@ -252,6 +254,7 @@ function openConfigDialog(config?: ModelConfig) {
       supports_json: true,
       context_window: 32768,
       max_output_tokens: null,
+      auto_output_limit: true,
       reserve_tokens: 16384,
       supports_reasoning: false,
       reasoning_efforts: [],
@@ -423,6 +426,7 @@ async function saveConfig() {
       supports_json: configForm.value.supports_json,
       context_window: configForm.value.context_window,
       max_output_tokens: configForm.value.max_output_tokens,
+      auto_output_limit: configForm.value.auto_output_limit,
       reserve_tokens: configForm.value.reserve_tokens,
       supports_reasoning: configForm.value.supports_reasoning,
       reasoning_efforts: configForm.value.reasoning_efforts,
@@ -849,15 +853,16 @@ onMounted(load)
               class="full"
             />
           </el-form-item>
-          <el-form-item label="Max Tokens">
+          <el-form-item label="Max Tokens（兼容）">
             <el-input-number
               v-model="configForm.max_tokens"
               :min="1"
               :max="131072"
               :step="256"
-              :disabled="catalogLocked"
+              :disabled="catalogLocked || configForm.auto_output_limit"
               class="full"
             />
+            <div class="inline-hint muted">自动拟合开启时不作为单次请求上限。</div>
           </el-form-item>
           <el-form-item label="Top P">
             <el-input-number
@@ -899,10 +904,20 @@ onMounted(load)
               :step="256"
               :disabled="catalogLocked"
               class="full"
-              placeholder="跟随 Max Tokens"
+              placeholder="未知时回退 32000"
             />
           </el-form-item>
         </div>
+        <el-form-item label="输出预算">
+          <el-switch
+            v-model="configForm.auto_output_limit"
+            active-text="按上下文自动拟合"
+            inactive-text="使用 Max Tokens"
+          />
+          <div class="inline-hint muted">
+            开启后每次请求按提示词占用从上下文窗口中计算输出上限；未声明最大输出时回退 32000。
+          </div>
+        </el-form-item>
         <el-form-item label="能力">
           <el-checkbox v-model="configForm.supports_tools">支持工具调用</el-checkbox>
           <el-checkbox v-model="configForm.supports_streaming">支持流式输出</el-checkbox>

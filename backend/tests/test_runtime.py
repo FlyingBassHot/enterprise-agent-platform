@@ -1339,7 +1339,7 @@ async def test_llm_compaction_replaces_old_transcript_before_the_model_call() ->
     assert result["usage"] == {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12}
 
 
-def test_model_profile_clamps_output_and_honors_typed_reserve() -> None:
+def test_model_profile_clamps_output_to_context_room() -> None:
     resolved = ModelConfigResolver(
         context_window=4096,
         max_tokens=8192,
@@ -1349,7 +1349,9 @@ def test_model_profile_clamps_output_and_honors_typed_reserve() -> None:
     profile = model_profile_from_resolver(resolved, make_snapshot(), get_settings())
 
     assert profile.context_window == 4096
-    assert profile.reserve_tokens == 1024
+    # The runtime uses only the safety/headroom margin; old reserve_tokens is
+    # not subtracted from the input budget.
+    assert profile.reserve_tokens == 2048
     assert profile.max_output_tokens == 1536
     assert profile.max_output_tokens < profile.context_window
 
@@ -1408,7 +1410,7 @@ async def test_truncated_tool_call_is_not_executed_and_retries_once(
     assert len(model.calls) >= 2
     retry_messages = model.calls[1]["messages"]
     assert any(
-        message.role == "system" and "platform_write_file" in message.content
+        message.role == "user" and "output token limit" in message.content
         for message in retry_messages
     )
     truncated = [
@@ -1526,16 +1528,6 @@ def test_hard_input_limit_drops_whole_old_turns() -> None:
     assert trimmed[-1]["content"] == "latest question"
 
 
-def test_zero_reserve_is_honored() -> None:
-    resolved = ModelConfigResolver(
-        context_window=32768,
-        max_tokens=8192,
-        reserve_tokens=0,
-    )
-    profile = model_profile_from_resolver(resolved, make_snapshot(), get_settings())
-    assert profile.reserve_tokens == 0
-
-
 class _ContextOverflowOnceModel(FakeModel):
     def __init__(self) -> None:
         super().__init__([{"content": "after compact"}])
@@ -1573,8 +1565,8 @@ async def test_provider_context_overflow_compacts_and_retries_once() -> None:
         "agent_snapshot": snapshot.model_dump(),
         "messages": [
             {"role": "system", "content": "system"},
-            {"role": "user", "content": "old question " * 1200},
-            {"role": "assistant", "content": "old answer " * 1200},
+            {"role": "user", "content": "old question " * 5000},
+            {"role": "assistant", "content": "old answer " * 5000},
             {"role": "user", "content": "latest question"},
         ],
         "pending_tool_calls": [],
@@ -2080,4 +2072,39 @@ async def test_thinking_budget_caps_total_output_without_provider_field(checkpoi
     )
 
     assert result.status == "completed", result.error
-    assert model.calls[0]["max_tokens"] == 6144
+    # Thinking budget is capped at half the output budget but no longer
+    # silently shrinks the total completion request.
+    assert model.calls[0]["max_tokens"] == 8192
+
+
+class _LargeWindowModel(FakeModel):
+    async def resolve(self, model_config_id: str | None) -> ModelConfigResolver:
+        return ModelConfigResolver(
+            config_id=model_config_id,
+            provider_type="mock",
+            provider_name="fake-provider",
+            model="large-window",
+            context_window=65536,
+            max_tokens=32000,
+        )
+
+
+async def test_model_call_fits_output_limit_to_context(checkpointer) -> None:
+    sink = FakeSink()
+    model = _LargeWindowModel([{"content": "ok"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-output-fit",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="short request",
+    )
+
+    assert result.status == "completed", result.error
+    assert model.calls[0]["max_tokens"] == 32000

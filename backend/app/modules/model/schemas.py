@@ -64,6 +64,10 @@ class ModelCapabilities(BaseModel):
     supports_json: bool = True
     context_window: int = Field(default=32768, ge=1024, le=10_000_000)
     max_output_tokens: int | None = Field(default=None, ge=1, le=131072)
+    # OpenCode-style auto budget: fit the request output to the context window.
+    # Existing configs default to auto so legacy fixed limits do not silently
+    # cap every call.
+    auto_output_limit: bool = True
     supports_reasoning: bool = False
     reasoning_efforts: list[Literal["default", "low", "medium", "high", "max"]] = Field(
         default_factory=list

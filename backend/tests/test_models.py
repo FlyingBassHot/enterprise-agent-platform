@@ -165,3 +165,68 @@ async def test_model_capabilities_round_trip_and_budget_validation(
         },
     )
     assert invalid_reserve.status_code == 422, invalid_reserve.text
+
+
+async def test_auto_output_limit_uses_context_fallback(
+    client: AsyncClient, admin: dict[str, str], db
+) -> None:
+    from app.modules.model.service import ModelService
+
+    provider = await client.post(
+        "/api/v1/model-providers",
+        headers=admin,
+        json={"name": "auto-output-provider", "provider_type": "mock"},
+    )
+    assert provider.status_code == 201, provider.text
+    provider_id = provider.json()["id"]
+
+    config = await client.post(
+        "/api/v1/model-configs",
+        headers=admin,
+        json={
+            "name": "auto-output-model",
+            "provider_id": provider_id,
+            "model_name": "mock-agent",
+            "params": {"max_tokens": 16384},
+            "capabilities": {"context_window": 65536},
+        },
+    )
+    assert config.status_code == 201, config.text
+    resolved = await ModelService(db).resolve(config.json()["id"])
+    assert resolved.max_tokens == 32000
+
+    capped = await client.post(
+        "/api/v1/model-configs",
+        headers=admin,
+        json={
+            "name": "capped-output-model",
+            "provider_id": provider_id,
+            "model_name": "mock-agent",
+            "params": {"max_tokens": 16384},
+            "capabilities": {
+                "context_window": 65536,
+                "max_output_tokens": 4096,
+            },
+        },
+    )
+    assert capped.status_code == 201, capped.text
+    resolved_capped = await ModelService(db).resolve(capped.json()["id"])
+    assert resolved_capped.max_tokens == 4096
+
+    fixed = await client.post(
+        "/api/v1/model-configs",
+        headers=admin,
+        json={
+            "name": "fixed-output-model",
+            "provider_id": provider_id,
+            "model_name": "mock-agent",
+            "params": {"max_tokens": 16384},
+            "capabilities": {
+                "context_window": 65536,
+                "auto_output_limit": False,
+            },
+        },
+    )
+    assert fixed.status_code == 201, fixed.text
+    resolved_fixed = await ModelService(db).resolve(fixed.json()["id"])
+    assert resolved_fixed.max_tokens == 16384

@@ -15,6 +15,7 @@ from app.core.contracts import (
     ToolSpec,
 )
 from app.core.exceptions import ConflictError, ModelError, NotFoundError, ValidationError
+from app.core.output_limit import OUTPUT_TOKEN_FALLBACK
 from app.core.security import decrypt_secret, encrypt_secret
 from app.infrastructure.model_gateway.base import BaseModelProvider
 from app.infrastructure.model_gateway.mock import MockModelProvider
@@ -175,10 +176,26 @@ class ModelService(ModelGateway):
         if context_window_value is None:
             context_window_value = extra.get("context_window")
         context_window = int(context_window_value if context_window_value is not None else 32768)
-        max_tokens = int(params.get("max_tokens", 8192))
         capability_output = capabilities.get("max_output_tokens")
-        if capability_output:
-            max_tokens = min(max_tokens, int(capability_output))
+        auto_output_limit = bool(capabilities.get("auto_output_limit", True))
+        if auto_output_limit:
+            # OpenCode-style: the context-fitting policy owns the request
+            # budget; the legacy max_tokens value is only used when automatic
+            # fitting is explicitly disabled.
+            requested_output = (
+                int(capability_output)
+                if capability_output
+                else OUTPUT_TOKEN_FALLBACK
+            )
+            max_tokens = min(
+                requested_output,
+                max(1, context_window // 2),
+                max(1, context_window - 1024),
+            )
+        else:
+            max_tokens = int(params.get("max_tokens", 8192))
+            if capability_output:
+                max_tokens = min(max_tokens, int(capability_output))
         reserve_value = capabilities.get("reserve_tokens")
         if reserve_value is None:
             reserve_value = extra.get("reserve_tokens", 16384)
