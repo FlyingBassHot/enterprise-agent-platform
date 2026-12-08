@@ -2110,3 +2110,67 @@ async def test_model_call_fits_output_limit_to_context(checkpointer) -> None:
 
     assert result.status == "completed", result.error
     assert model.calls[0]["max_tokens"] == 32000
+
+
+class _InterruptedStreamModel(FakeModel):
+    """First stream sends reasoning then the provider drops the connection."""
+
+    def __init__(self) -> None:
+        super().__init__([{"content": "recovered after reconnect"}])
+        self.failures = 1
+
+    def stream_chat(self, **kwargs: Any) -> AsyncIterator[ModelStreamEvent]:
+        self.calls.append(
+            {
+                "messages": list(kwargs["messages"]),
+                "tools": [],
+                "execution_id": None,
+                "max_tokens": kwargs.get("max_tokens"),
+                "reasoning_effort": kwargs.get("reasoning_effort"),
+                "thinking_budget_tokens": kwargs.get("thinking_budget_tokens"),
+            }
+        )
+        failure = self.failures > 0
+        if failure:
+            self.failures -= 1
+
+        async def generator() -> AsyncIterator[ModelStreamEvent]:
+            if failure:
+                yield ModelStreamEvent(kind="thinking", content="working before drop")
+                raise ModelError(
+                    "Model stream failed: peer closed connection without sending "
+                    "complete message body (incomplete chunked read)"
+                )
+            yield ModelStreamEvent(kind="delta", content="recovered after reconnect")
+            yield ModelStreamEvent(
+                kind="done",
+                finish_reason="stop",
+                usage=Usage(prompt_tokens=7, completion_tokens=3, total_tokens=10),
+            )
+
+        return generator()
+
+
+async def test_incomplete_stream_retries_before_output(checkpointer) -> None:
+    sink = FakeSink()
+    model = _InterruptedStreamModel()
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-stream-interrupted",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="retry the dropped stream",
+    )
+
+    assert result.status == "completed", result.error
+    assert result.output_text == "recovered after reconnect"
+    assert len(model.calls) == 2
+    retry = next(event for event in sink.events if event["type"] == "model_retry")
+    assert retry["payload"]["failure_kind"] == "provider_stream_interrupted"
+    assert retry["payload"]["attempt"] == 1

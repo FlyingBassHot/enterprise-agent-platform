@@ -105,6 +105,16 @@ _MAX_THINKING_EVENT_CHARS = 4000
 
 def _classify_model_failure(error: str | None, finish_reason: str) -> str:
     text = (error or "").lower()
+    if any(
+        token in text
+        for token in (
+            "peer closed connection",
+            "incomplete chunked read",
+            "remote protocol",
+            "read error",
+        )
+    ):
+        return "provider_stream_interrupted"
     if "timed out" in text or "timeout" in text:
         return "provider_timeout"
     if "429" in text or "rate limit" in text:
@@ -1004,6 +1014,7 @@ def build_agent_graph(
                 "provider_5xx",
                 "provider_429",
                 "provider_timeout",
+                "provider_stream_interrupted",
             }
             if (
                 retryable
