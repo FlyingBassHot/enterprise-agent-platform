@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ProviderCreate(BaseModel):
@@ -47,14 +48,84 @@ class ProviderOut(BaseModel):
 
 class ModelParams(BaseModel):
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=2048, ge=1, le=131072)
+    max_tokens: int = Field(default=8192, ge=1, le=131072)
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
 
 
 class ModelCapabilities(BaseModel):
     supports_tools: bool = True
     supports_streaming: bool = True
+    # Native image input. Off by default so existing configs keep their
+    # text/tool behaviour and never receive an unexpected image block.
+    supports_vision: bool = False
+    vision_formats: list[str] = Field(
+        default_factory=lambda: ["png", "jpeg", "webp", "gif"]
+    )
     supports_json: bool = True
+    context_window: int = Field(default=32768, ge=1024, le=10_000_000)
+    max_output_tokens: int | None = Field(default=None, ge=1, le=131072)
+    # OpenCode-style auto budget: fit the request output to the context window.
+    # Existing configs default to auto so legacy fixed limits do not silently
+    # cap every call.
+    auto_output_limit: bool = True
+    supports_reasoning: bool = False
+    reasoning_efforts: list[Literal["default", "low", "medium", "high", "max"]] = Field(
+        default_factory=list
+    )
+    reasoning_field: str = Field(default="reasoning_content", min_length=1, max_length=64)
+    thinking_format: Literal[
+        "none", "reasoning_content", "think_tags", "anthropic_thinking"
+    ] = "none"
+    # Optional top-level request field for providers that accept a token
+    # budget (for example ``thinking_budget``). Empty means never send one.
+    thinking_budget_field: str = Field(default="", max_length=64)
+    reserve_tokens: int = Field(default=16384, ge=0, le=1_000_000)
+
+    @field_validator("vision_formats")
+    @classmethod
+    def _normalize_vision_formats(cls, value: list[str]) -> list[str]:
+        allowed = {"png", "jpeg", "webp", "gif"}
+        normalized: list[str] = []
+        for item in value:
+            fmt = str(item).strip().lower().lstrip(".")
+            if fmt == "jpg":
+                fmt = "jpeg"
+            if fmt not in allowed:
+                raise ValueError(f"Unsupported vision format: {item!r}")
+            if fmt not in normalized:
+                normalized.append(fmt)
+        return normalized
+
+    @field_validator("thinking_budget_field")
+    @classmethod
+    def _safe_budget_field(cls, value: str) -> str:
+        if not value:
+            return value
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", value):
+            raise ValueError("thinking_budget_field must be a safe key")
+        reserved = {
+            "model",
+            "messages",
+            "temperature",
+            "max_tokens",
+            "top_p",
+            "stream",
+            "stream_options",
+            "tools",
+            "tool_choice",
+        }
+        if value in reserved:
+            raise ValueError("thinking_budget_field cannot override a core field")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_output_budget(self) -> ModelCapabilities:
+        if (
+            self.max_output_tokens is not None
+            and self.max_output_tokens >= self.context_window
+        ):
+            raise ValueError("max_output_tokens must be smaller than context_window")
+        return self
 
 
 class ModelConfigCreate(BaseModel):
@@ -68,6 +139,9 @@ class ModelConfigCreate(BaseModel):
     is_default: bool = False
     description: str = ""
     extra: dict[str, Any] = Field(default_factory=dict)
+    # Known Qwen/DeepSeek names are filled from the built-in catalog unless
+    # the caller explicitly turns it off for an advanced override.
+    apply_catalog: bool = True
 
 
 class ModelConfigUpdate(BaseModel):
@@ -80,6 +154,36 @@ class ModelConfigUpdate(BaseModel):
     is_default: bool | None = None
     description: str | None = None
     extra: dict[str, Any] | None = None
+    apply_catalog: bool | None = None
+
+
+class CatalogEntryOut(BaseModel):
+    id: str
+    label: str
+    source: Literal["catalog"] = "catalog"
+    context_window: int
+    max_tokens: int
+    reserve_tokens: int
+    supports_tools: bool
+    supports_streaming: bool
+    supports_json: bool
+    supports_reasoning: bool
+    supports_vision: bool
+    reasoning_field: str
+    thinking_format: str
+
+
+class ModelProbeOut(BaseModel):
+    ok: bool = False
+    message: str = ""
+    context_window: int | None = None
+    latency_ms: int = 0
+
+
+class ModelCatalogLookupOut(BaseModel):
+    model_name: str
+    entry: CatalogEntryOut | None = None
+    probe: ModelProbeOut | None = None
 
 
 class ModelConfigOut(BaseModel):
@@ -96,6 +200,7 @@ class ModelConfigOut(BaseModel):
     is_default: bool
     description: str
     extra: dict[str, Any] = Field(default_factory=dict)
+    catalog: CatalogEntryOut | None = None
     created_at: datetime
 
 
@@ -103,3 +208,15 @@ class ModelHealthOut(BaseModel):
     ok: bool
     message: str
     latency_ms: int = 0
+
+
+class AvailableModelOut(BaseModel):
+    """A user-selectable model without provider secrets or admin metadata."""
+
+    id: str
+    name: str
+    display_name: str
+    provider_type: str
+    model_name: str
+    is_default: bool = False
+    description: str = ""

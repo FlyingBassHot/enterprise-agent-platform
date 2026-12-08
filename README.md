@@ -60,7 +60,7 @@ Agent 执行链路：
 | Execution | execution_id、状态机（含 `incomplete` 未完成态）、事件序号、SSE 断线重连、取消、失败恢复、预算追加续跑；空模型回答自动纠正重试并标记未完成，不再进入验证重试循环；首轮完成后自动生成对话摘要标题；长期记忆自动抽取、去重并动态注入 |
 | Task | 任务实体（目标/约束/成功标准）、计划步骤持久化、跨执行续跑（`task_id`） |
 | Approval | 高风险工具人工审批、拒绝回传、批准后恢复、禁止非管理员自批 |
-| Artifacts | 文件上传/下载、类型与大小校验、会话归属校验、工具按 artifact_id 读取；内置 `create_artifact` 真实生成 MD/HTML/DOCX/PDF/XLSX，会话成果列表、预览/下载鉴权、右侧工作台按原格式预览（详见 [docs/artifacts.md](docs/artifacts.md)） |
+| Artifacts | 文件上传/下载、类型与大小校验、会话归属校验、工具按 artifact_id 读取；内置 `create_artifact` 真实生成 MD/HTML/DOCX/PDF/XLSX/CSV/JSON，会话成果列表、预览/下载鉴权、右侧工作台按原格式预览（详见 [docs/artifacts.md](docs/artifacts.md)） |
 | Observability | 执行事件、LLM 调用、Tool 调用、Token 用量、Dashboard 聚合 |
 | Audit Pack | Excel/CSV 解析、字段识别、重复付款/大额/短期重复/数据质量、行号定位、报告导出 |
 
@@ -187,7 +187,7 @@ make build-user  # 用户端生产构建
 |---|---|---|---|
 | `platform_current_time` | low | 否 | 返回当前时间、日期、星期、时区偏移与时间戳，支持 IANA 时区；运行上下文也会注入当前时间 |
 | `platform_update_plan` | low | 是 | 维护本次任务的计划清单；计划作为 loop 状态每轮重新注入，不写入消息历史 |
-| `create_artifact` | low | 是 | 生成并持久化真实文件（md/html/docx/pdf/xlsx）；content 按格式 JSON Schema 校验，不执行模型代码 |
+| `create_artifact` | low | 是 | 生成并持久化真实文件（md/html/docx/pdf/xlsx/csv/json）；content 按格式 JSON Schema 校验，不执行模型代码 |
 | `platform_read_artifact` | low | 是 | 读取当前用户有权访问的上传附件；文本类附件返回正文摘录，PDF/Office 等受支持文档解析为正文与分节元数据，不支持的二进制附件只返回元数据 |
 | `platform_parse_artifact` | low | 否 | 解析 PDF、DOCX、XLSX、TXT、MD、CSV 等附件，按页/章节/工作表返回定位片段与续读偏移 |
 | `platform_http_request` | medium | 是 | 向管理员白名单内的服务发起 GET/POST；白名单为空时禁止出网，内网/保留地址一律拒绝，不自动跟随重定向 |
@@ -224,7 +224,7 @@ APP_HTTP_TOOL_MAX_RESPONSE_KB=256   # 单次响应截断上限，默认 256 KB
 - **工具错误语义**：失败的 tool 消息携带 `error_code`（`tool_timeout` / `permission_denied` / `tool_unavailable` / `approval_rejected` / `tool_failed` / `tool_cancelled`）、`retryable` 与 `hint`，模型据此决定修正参数重试还是如实报告限制，而不是重复盲试。
 - **环境声明**：运行开始前打开 `ArtifactWorkspace`，把本次可用的附件（会话附件 + 显式附带）以资源清单写入 system prompt（只读、单资源 `APP_ENVIRONMENT_MAX_RESOURCE_BYTES` 上限），并发出 `environment_opened`。`platform_read_artifact` 在运行中只接受该清单内的资源；工作区之外的 artifact 即使属于同一用户也会被拒绝。执行暂停等待审批时环境保持打开，终态时关闭。
 - **网页引用**：`platform_web_search` / `platform_web_fetch` 的成功结果按 URL 去重并编号为 `W1…`，写入执行状态与输出；前端执行详情展示引用来源，便于追溯模型使用的公开网页。
-- **Token 资源兜底**：`APP_EXECUTION_TOKEN_BUDGET`（默认 200000，0 关闭）限制单次执行累计 `usage.total_tokens`，Agent 可按 `execution.token_budget` 收紧但不能放宽。达到上限后不再发起模型调用、不执行本轮工具，有文本则 `incomplete`（`stop_reason=token_budget`），无文本则 `failed`；`resume` 可带 `extra_tokens` 追加额度。
+- **Token 资源兜底**：`APP_EXECUTION_TOKEN_BUDGET`（默认 0 关闭；需要固定上限时显式设置）限制单次执行累计 `usage.total_tokens`，Agent 可按 `execution.token_budget` 收紧但不能放宽。达到上限后不再发起模型调用、不执行本轮工具，有文本则 `incomplete`（`stop_reason=token_budget`），无文本则 `failed`；`resume` 可带 `extra_tokens` 追加额度。
 - **无进展检测**：同一工具 + 同一参数 + 相同结果的调用最多执行两次；第三次直接拒绝（`repeated_call`，不可重试）并以 `stop_reason=no_progress` 收尾，避免"重试同一个错误"和"完成后继续空转"消耗预算。
 - **工具幂等重放**：`tool_executions` 以 `(execution_id, tool_call_id)` 唯一标识一次调用；重放同一调用返回已记录的结果（成功或失败，`replayed=true`），不重复副作用；主动重试需使用新的 call id。
 - **策略决策**：工具访问、审批要求、资源授权统一由 `app/core/policy.py` 的纯函数判定（`allow` / `require_approval` / `deny` + `code` + `reason`）。运行时、ToolService、Workflow 节点与 `PermissionService` 共用同一结论；审批与拒绝事件都带 `policy`，Agent 配置只能加严、不能降低平台风险下限。

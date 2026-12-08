@@ -35,6 +35,8 @@ from app.modules.execution.schemas import (
     ApprovalDecision,
     ApprovalOut,
     ArtifactOut,
+    ArtifactVersionCreate,
+    CompactionEntryOut,
     ConversationCreate,
     ConversationOut,
     ExecutionCreate,
@@ -122,6 +124,18 @@ async def list_execution_events(
     service: ExecutionService = Depends(get_execution_service),
 ):
     return await service.list_events(actor, execution_id, after_seq=after_seq, limit=limit)
+
+
+@router.get(
+    "/executions/{execution_id}/compactions",
+    response_model=list[CompactionEntryOut],
+)
+async def list_execution_compactions(
+    execution_id: str,
+    actor: UserContext = Depends(require_permission("executions:read")),
+    service: ExecutionService = Depends(get_execution_service),
+):
+    return await service.list_compactions(actor, execution_id)
 
 
 @router.get("/executions/{execution_id}/queue", response_model=ExecutionQueueOut)
@@ -453,6 +467,18 @@ async def download_artifact(
             "Cache-Control": "private, no-store",
         },
     )
+
+
+@router.post(
+    "/artifacts/{artifact_id}/versions", response_model=ArtifactOut, status_code=201
+)
+async def create_artifact_version(
+    artifact_id: str,
+    payload: ArtifactVersionCreate,
+    actor: UserContext = Depends(require_permission("executions:write")),
+    service: ArtifactService = Depends(get_artifact_service),
+):
+    return await service.create_version(actor, artifact_id, payload.content)
 
 
 @router.get("/artifacts/{artifact_id}")

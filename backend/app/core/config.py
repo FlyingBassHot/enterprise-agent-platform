@@ -73,6 +73,17 @@ class Settings(BaseSettings):
     browser_timeout_seconds: int = 30
     browser_max_text_chars: int = 12000
 
+    # Native image input for vision-capable models. Images are read from the
+    # execution workspace (same ACL as tools) and sent as bounded data URIs;
+    # OCR remains the fallback when the model does not declare vision support.
+    vision_enabled: bool = True
+    vision_max_images: int = 4
+    vision_image_max_mb: int = 8
+    # OpenCode-style inline media budget: trim oldest images when total bytes
+    # cross the trigger, down to the target.
+    vision_total_trigger_mb: int = 25
+    vision_total_target_mb: int = 15
+
     # Scanned-PDF OCR. Requires pdftoppm/tesseract and the configured language
     # data (install chi_sim for Chinese).
     ocr_enabled: bool = True
@@ -145,8 +156,9 @@ class Settings(BaseSettings):
     execution_agent_default_queue_size: int = 20
     execution_queue_timeout_seconds: int = 1800
     execution_metrics_window_minutes: int = 60
-    # Last-resort resource guard per execution. 0 disables it.
-    execution_token_budget: int = 200_000
+    # Optional fixed resource guard per execution. 0 disables it; normal runs
+    # are bounded by context compaction and max_iterations instead.
+    execution_token_budget: int = 0
     # Upper bound on concurrently running tool calls in one batch.
     tool_max_parallel: int = 8
     # Char-based proxy for the model context budget. Older tool results are

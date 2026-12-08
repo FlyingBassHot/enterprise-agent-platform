@@ -53,7 +53,47 @@ export interface ModelParams {
 export interface ModelCapabilities {
   supports_tools: boolean
   supports_streaming: boolean
+  supports_vision: boolean
+  vision_formats: string[]
   supports_json: boolean
+  context_window: number
+  max_output_tokens: number | null
+  auto_output_limit: boolean
+  supports_reasoning: boolean
+  reasoning_efforts: string[]
+  reasoning_field: string
+  thinking_format: 'none' | 'reasoning_content' | 'think_tags' | 'anthropic_thinking'
+  thinking_budget_field: string
+  reserve_tokens: number
+}
+
+export interface ModelCatalogEntry {
+  id: string
+  label: string
+  source: 'catalog'
+  context_window: number
+  max_tokens: number
+  reserve_tokens: number
+  supports_tools: boolean
+  supports_streaming: boolean
+  supports_json: boolean
+  supports_reasoning: boolean
+  supports_vision: boolean
+  reasoning_field: string
+  thinking_format: 'none' | 'reasoning_content' | 'think_tags' | 'anthropic_thinking'
+}
+
+export interface ModelProbe {
+  ok: boolean
+  message: string
+  context_window: number | null
+  latency_ms: number
+}
+
+export interface ModelCatalogLookup {
+  model_name: string
+  entry: ModelCatalogEntry | null
+  probe: ModelProbe | null
 }
 
 export interface ModelConfig {
@@ -70,7 +110,18 @@ export interface ModelConfig {
   is_default: boolean
   description: string
   extra: Record<string, unknown>
+  catalog?: ModelCatalogEntry | null
   created_at: string
+}
+
+export interface AvailableModel {
+  id: string
+  name: string
+  display_name: string
+  provider_type: string
+  model_name: string
+  is_default: boolean
+  description: string
 }
 
 export interface ModelHealth {
@@ -119,8 +170,9 @@ export interface ResolvedPrompt {
 export interface AgentModelBinding {
   config_id: string
   temperature: number
-  max_tokens: number
   top_p: number
+  thinking_level?: 'auto' | 'off' | 'low' | 'medium' | 'high' | 'max'
+  thinking_budget_tokens?: number | null
 }
 
 export interface AgentPromptBinding {
@@ -132,6 +184,8 @@ export interface AgentPromptBinding {
 export interface AgentExecutionSettings {
   mode: 'agent' | 'workflow' | 'hybrid'
   workflow_id?: string | null
+  strategy: 'direct' | 'plan_build'
+  plan_max_steps: number
   max_iterations: number
   timeout_seconds: number
   approval_risk_levels: string[]
@@ -144,7 +198,7 @@ export interface AgentPermissionSettings {
 }
 
 export interface AgentConfig {
-  model: AgentModelBinding
+  model?: AgentModelBinding | null
   prompt: AgentPromptBinding
   tools: string[]
   knowledge_base_ids: string[]
@@ -394,6 +448,18 @@ export interface ExecutionEventInfo {
   execution_id: string
   type: string
   payload: Record<string, unknown>
+  created_at: string
+}
+
+export interface CompactionEntryInfo {
+  id: string
+  execution_id: string
+  summary: string
+  first_kept_entry_id: string | null
+  boundary_index: number
+  tokens_before: number
+  tokens_after: number
+  usage: Record<string, number>
   created_at: string
 }
 

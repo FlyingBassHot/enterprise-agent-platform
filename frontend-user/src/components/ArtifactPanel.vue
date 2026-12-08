@@ -14,6 +14,7 @@ import {
   Close,
   Document,
   Download,
+  EditPen,
   FullScreen,
   Loading,
   RefreshRight,
@@ -35,7 +36,7 @@ const props = withDefaults(
   { siblings: () => [], open: true },
 )
 
-const emit = defineEmits<{ close: []; select: [id: string] }>()
+const emit = defineEmits<{ close: []; select: [id: string]; updated: [artifact: ArtifactInfo] }>()
 
 const renderers: Record<string, Component> = {
   md: defineAsyncComponent(() =>
@@ -93,6 +94,21 @@ const isGenerating = computed(
 const isFailed = computed(() => props.artifact.status === 'failed')
 const isReady = computed(() => !isGenerating.value && !isFailed.value)
 const canDownload = computed(() => !isGenerating.value)
+const EDITABLE_FORMATS = new Set([
+  'html',
+  'md',
+  'markdown',
+  'txt',
+  'svg',
+  'json',
+  'xml',
+  'yaml',
+  'yml',
+  'csv',
+])
+const canEdit = computed(
+  () => isReady.value && EDITABLE_FORMATS.has(previewFormat.value),
+)
 const unsupportedLabel = computed(() =>
   formatLabel.value === '文件' ? '该文件' : `${formatLabel.value} 文件`,
 )
@@ -181,6 +197,46 @@ async function download() {
     ElMessage.error(`下载失败：${describeError(err)}`)
   } finally {
     downloading.value = false
+  }
+}
+
+const editorOpen = ref(false)
+const editorContent = ref('')
+const editorLoading = ref(false)
+const editorSaving = ref(false)
+
+async function startEditing() {
+  if (!canEdit.value) return
+  editorOpen.value = true
+  editorContent.value = textContent.value
+  if (editorContent.value) return
+  editorLoading.value = true
+  try {
+    const blob = await artifactsApi.preview(props.artifact.id)
+    editorContent.value = await blob.text()
+  } catch (err) {
+    ElMessage.error(`读取文件失败：${describeError(err)}`)
+    editorOpen.value = false
+  } finally {
+    editorLoading.value = false
+  }
+}
+
+async function saveVersion() {
+  if (!editorContent.value.trim() || editorSaving.value) return
+  editorSaving.value = true
+  try {
+    const next = await artifactsApi.createVersion(
+      props.artifact.id,
+      editorContent.value,
+    )
+    emit('updated', next)
+    editorOpen.value = false
+    ElMessage.success(`已保存为 v${next.version}`)
+  } catch (err) {
+    ElMessage.error(`保存失败：${describeError(err)}`)
+  } finally {
+    editorSaving.value = false
   }
 }
 
@@ -477,6 +533,15 @@ onBeforeUnmount(() => {
           />
         </el-select>
         <el-button
+          v-if="canEdit"
+          link
+          size="small"
+          :icon="EditPen"
+          title="编辑此文件并保存为新版本"
+          aria-label="编辑此文件"
+          @click="startEditing"
+        />
+        <el-button
           link
           size="small"
           :icon="Download"
@@ -570,6 +635,28 @@ onBeforeUnmount(() => {
         </el-button>
       </div>
     </div>
+
+    <el-dialog
+      v-model="editorOpen"
+      :title="`编辑 ${artifact.filename}`"
+      width="min(900px, 92vw)"
+      destroy-on-close
+    >
+      <el-input
+        v-model="editorContent"
+        type="textarea"
+        :rows="22"
+        spellcheck="false"
+        class="artifact-editor"
+        placeholder="编辑文件内容…"
+      />
+      <template #footer>
+        <el-button @click="editorOpen = false">取消</el-button>
+        <el-button type="primary" :loading="editorSaving" @click="saveVersion">
+          保存为新版本
+        </el-button>
+      </template>
+    </el-dialog>
   </section>
 </template>
 
@@ -597,6 +684,12 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   background: var(--bg);
+}
+
+.artifact-editor :deep(textarea) {
+  font-family: var(--app-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  line-height: 1.55;
 }
 
 .panel-head {

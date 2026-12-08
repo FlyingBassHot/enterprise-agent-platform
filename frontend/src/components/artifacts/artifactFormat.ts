@@ -9,7 +9,7 @@ const EXTENSION_ALIASES: Record<string, string> = {
   doc: 'docx',
   xls: 'xlsx',
   text: 'txt',
-  csv: 'xlsx',
+  csv: 'csv',
 }
 
 export function resolveArtifactFormat(format: string | null | undefined, filename: string): string {

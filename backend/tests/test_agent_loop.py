@@ -215,7 +215,7 @@ async def test_iteration_budget_returns_partial_answer(checkpointer) -> None:  #
                 "content": "already learned something",
                 "tool_calls": [{"name": "echo", "arguments": {"value": 1}}],
             },
-            {"content": "unreachable"},
+            {"content": "summary after budget"},
         ]
     )
     tools = FakeTools([make_tool("echo", "low")])
@@ -228,10 +228,10 @@ async def test_iteration_budget_returns_partial_answer(checkpointer) -> None:  #
         user_text="go",
     )
 
-    assert result.status == "incomplete"
-    assert result.output_text == "already learned something"
-    assert result.output_payload["partial"] is True
-    assert result.output_payload["stop_reason"] == "max_iterations"
+    assert result.status == "completed"
+    assert result.output_text == "summary after budget"
+    assert result.output_payload.get("partial") is not True
+    assert "max_steps_finalizing" in sink.types()
     assert len(tools.invocations) == 1
     assert result.error is None
 
@@ -249,9 +249,8 @@ async def test_iteration_budget_without_text_fails(checkpointer) -> None:  # noq
         user_text="go",
     )
 
-    assert result.status == "failed"
-    assert result.error is not None
-    assert "maximum iterations" in result.error
+    assert result.status == "incomplete"
+    assert "max_steps_finalizing" in sink.types()
 
 
 async def test_resume_extends_the_iteration_budget(checkpointer) -> None:  # noqa: F811
@@ -262,6 +261,7 @@ async def test_resume_extends_the_iteration_budget(checkpointer) -> None:  # noq
                 "content": "partial",
                 "tool_calls": [{"name": "echo", "arguments": {"value": 1}}],
             },
+            {"tool_calls": [{"name": "echo", "arguments": {"value": 2}}]},
             {"content": "finished after resume"},
         ]
     )
@@ -298,6 +298,7 @@ async def test_workspace_facts_flow_into_platform_context_on_resume(
                 "content": "partial",
                 "tool_calls": [{"name": "echo", "arguments": {"value": 1}}],
             },
+            {"tool_calls": [{"name": "echo", "arguments": {"value": 2}}]},
             {"content": "finished after resume"},
         ]
     )
@@ -327,7 +328,7 @@ async def test_workspace_facts_flow_into_platform_context_on_resume(
         workspace_writable=False,
     )
     assert second.status == "completed"
-    second_l0 = model.calls[1]["messages"][-1].content
+    second_l0 = model.calls[2]["messages"][-1].content
     assert "工作区=未采集" in second_l0
     assert "可写=否" in second_l0
     assert "/tmp/agent-workspace" not in second_l0
@@ -787,6 +788,7 @@ async def test_resume_after_iteration_failure_without_text(checkpointer) -> None
     model = FakeModel(
         [
             {"tool_calls": [{"id": "a1", "name": "echo", "arguments": {"value": 1}}]},
+            {"tool_calls": [{"id": "a2", "name": "echo", "arguments": {"value": 2}}]},
             {"content": "finished after extension"},
         ]
     )
@@ -800,9 +802,8 @@ async def test_resume_after_iteration_failure_without_text(checkpointer) -> None
         user_text="go",
     )
 
-    assert first.status == "failed"
-    assert first.error is not None and "maximum iterations" in first.error
-    assert len(model.calls) == 1
+    assert first.status == "incomplete"
+    assert len(model.calls) == 2
 
     second = await runtime.resume(
         execution_id="exec-error-resume",
@@ -813,7 +814,7 @@ async def test_resume_after_iteration_failure_without_text(checkpointer) -> None
 
     assert second.status == "completed"
     assert second.output_text == "finished after extension"
-    assert len(model.calls) == 2
+    assert len(model.calls) == 3
     assert len(tools.invocations) == 1
 
 
@@ -1734,3 +1735,27 @@ async def test_web_citations_are_capped_at_twenty(checkpointer) -> None:  # noqa
     assert len(events) == 1
     assert events[0]["payload"]["count"] == 20
     assert events[0]["payload"]["citations"] == web
+
+
+async def test_legacy_token_budget_is_automatic_by_default(
+    checkpointer,  # noqa: F811 - pytest fixture
+) -> None:
+    sink = FakeSink()
+    model = FakeModel([{"content": "completed without a total token cap"}])
+    runtime = RuntimeService(
+        model_gateway=model,
+        tool_gateway=FakeTools(),
+        sink=sink,
+        checkpointer=checkpointer,
+    )
+
+    result = await runtime.run(
+        execution_id="exec-auto-token-budget",
+        snapshot=make_snapshot(token_budget=1, token_budget_auto=True),
+        user=USER,
+        user_text="finish",
+    )
+
+    assert result.status == "completed", result.error
+    assert result.output_payload.get("stop_reason") is None
+    assert "token_budget" not in result.output_payload

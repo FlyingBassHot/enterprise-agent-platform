@@ -13,7 +13,7 @@ import json
 import re
 import time
 import weakref
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -21,7 +21,12 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from app.core.config import get_settings
-from app.core.context import ContextEngine, ContextRequest
+from app.core.context import (
+    ContextEngine,
+    ContextRequest,
+    count_messages_tokens,
+    count_tokens,
+)
 from app.core.context.registry import get_context_inspector
 from app.core.contracts import (
     AgentSnapshot,
@@ -34,15 +39,27 @@ from app.core.contracts import (
     ToolInvocation,
     UserContext,
 )
+from app.core.output_limit import fit_output_limit, fit_thinking_budget
 from app.core.plan import PLAN_TOOL_NAME, normalize_plan, render_plan_section
 from app.core.policy import PolicyEffect, decide_tool_call
+from app.modules.runtime.compaction import (
+    DEFAULT_KEEP_RECENT_TOKENS,
+    DEFAULT_RESERVE_TOKENS,
+    CompactionConfig,
+    should_compact,
+)
+from app.modules.runtime.compaction import (
+    compact_messages as compact_context,
+)
 from app.modules.runtime.context import (
+    MAX_TOOL_RESULT_CHARS_PER_PHASE,
     AgentState,
+    CompactionRecord,
     ExecutionSink,
     LLMCallRecord,
     accumulate_usage,
-    compact_messages,
     completion_feedback,
+    enforce_hard_input_limit,
     enforce_token_budget,
     mask_arguments,
     model_profile_from_resolver,
@@ -51,6 +68,26 @@ from app.modules.runtime.context import (
     to_chat_messages,
     tool_error_content,
     truncate_tool_output,
+    truncate_tool_output_to_budget,
+)
+from app.modules.runtime.context import (
+    compact_messages as trim_messages,
+)
+from app.modules.runtime.execution_phase import (
+    BUILD_PHASE_PROMPT,
+    PHASE_BUILD,
+    PHASE_PLAN,
+    phase_allows_tool,
+)
+from app.modules.runtime.file_guard import check_write, record_success
+from app.modules.runtime.thinking_policy import resolve_thinking_effort
+from app.modules.runtime.tool_input_repair import repair_tool_arguments
+from app.modules.runtime.tool_results import spill_tool_output
+from app.modules.runtime.turn_policy import (
+    LENGTH_CONTINUATION_PROMPT,
+    MAX_STEPS_PROMPT,
+    TurnOutcome,
+    bounded_length_outcome,
 )
 from app.modules.tool.builtin import BASELINE_TOOL_NAMES, SEARCH_TOOL_NAME
 
@@ -65,6 +102,47 @@ _TOOL_SEMAPHORES: weakref.WeakKeyDictionary[Any, asyncio.Semaphore] = (
 _WEB_CITATION_TOOLS = frozenset({"platform_web_search", "platform_web_fetch"})
 _MAX_WEB_CITATIONS = 20
 _MAX_EVENT_OUTPUT_CHARS = 4000
+_MAX_THINKING_EVENT_CHARS = 4000
+
+
+def _classify_model_failure(error: str | None, finish_reason: str) -> str:
+    text = (error or "").lower()
+    if any(
+        token in text
+        for token in (
+            "peer closed connection",
+            "incomplete chunked read",
+            "remote protocol",
+            "read error",
+        )
+    ):
+        return "provider_stream_interrupted"
+    if "timed out" in text or "timeout" in text:
+        return "provider_timeout"
+    if "429" in text or "rate limit" in text:
+        return "provider_429"
+    if any(code in text for code in ("500", "502", "503", "504")):
+        return "provider_5xx"
+    if "context" in text and any(
+        token in text for token in ("length", "maximum", "too long", "token")
+    ):
+        return "context_overflow"
+    if finish_reason in {"length", "max_tokens"}:
+        return "length"
+    if "empty stream" in text:
+        return "provider_empty_stream"
+    return "provider_error"
+
+
+def _thinking_chunks(
+    content: str, limit: int = _MAX_THINKING_EVENT_CHARS
+) -> Iterator[str]:
+    """Split one provider reasoning chunk so no persisted event grows unbounded."""
+
+    for start in range(0, len(content), limit):
+        chunk = content[start : start + limit]
+        if chunk:
+            yield chunk
 
 
 def _event_output_preview(value: Any, limit: int = _MAX_EVENT_OUTPUT_CHARS) -> Any:
@@ -89,6 +167,12 @@ _EMPTY_RESPONSE_FEEDBACK = (
     "上一次模型调用没有产生最终回答，可能只产生了推理内容。"
     "请直接给出最终答案，不要输出推理过程；"
     "如果信息不足，请明确说明缺少什么，而不是返回空内容。"
+)
+_REASONING_LENGTH_FEEDBACK = (
+    "上一次调用把全部输出预算用于内部推理，没有产生正文或工具调用。"
+    "下一次调用必须停止内部推理，直接执行下一步：优先调用 platform_write_file "
+    "分块写入工作区（append=true），不要先在 reasoning 中写完整文件。"
+    "只输出一个必要的工具调用或简短最终答案。"
 )
 
 
@@ -232,15 +316,28 @@ def extract_artifact_tool_call(
             continue
         if not isinstance(payload, dict):
             continue
-        if set(payload) - {"filename", "format", "content"}:
+        if set(payload) - {"filename", "format", "content", "source_path"}:
             continue
-        if not {"filename", "format", "content"} <= set(payload):
+        if not {"filename", "format"} <= set(payload):
             continue
         if not isinstance(payload["filename"], str) or not payload["filename"].strip():
             continue
-        if payload["format"] not in {"md", "html", "docx", "pdf", "xlsx"}:
+        if payload["format"] not in {
+            "md",
+            "html",
+            "docx",
+            "pdf",
+            "xlsx",
+            "csv",
+            "json",
+        }:
             continue
-        if not isinstance(payload["content"], dict):
+        has_content = isinstance(payload.get("content"), dict)
+        has_source = (
+            isinstance(payload.get("source_path"), str)
+            and bool(payload["source_path"].strip())
+        )
+        if not (has_content or has_source):
             continue
         return ToolCall(
             id=f"structured_artifact_{step}",
@@ -277,6 +374,7 @@ def build_agent_graph(
         snapshot = AgentSnapshot.model_validate(state["agent_snapshot"])
         execution_id = state.get("execution_id", "")
         steps = int(state.get("steps", 0))
+        phase = str(state.get("phase") or PHASE_BUILD)
         max_iterations = int(
             state.get("max_iterations")
             or snapshot.max_iterations
@@ -299,9 +397,21 @@ def build_agent_graph(
                 "final_output": partial,
                 "stop_reason": "token_budget",
             }
-        if steps >= max_iterations:
-            # The loop is out of budget. A partial answer is still worth
-            # returning: the execution becomes resumable instead of failing.
+        step_limit_finalizing = (
+            bool(state.get("step_limit_finalizing")) and steps >= max_iterations
+        )
+        if steps >= max_iterations and not step_limit_finalizing:
+            # OpenCode semantics: spend exactly one final call with tools
+            # disabled, asking for a text-only summary instead of returning a
+            # partial answer mid-tool-loop.
+            messages.append({"role": "user", "content": MAX_STEPS_PROMPT})
+            step_limit_finalizing = True
+            await sink.emit(
+                "max_steps_finalizing",
+                {"step": steps, "max_iterations": max_iterations},
+            )
+        elif steps >= max_iterations and step_limit_finalizing:
+            # A previous forced-summary call already ran; do not loop again.
             if partial:
                 return {
                     "error": None,
@@ -326,35 +436,6 @@ def build_agent_graph(
         # content changes when the plan changes, so the prefix stays cacheable.
         messages = sync_plan_message(messages, render_plan_section(plan))
 
-        compacted, saved = compact_messages(
-            messages,
-            budget_chars=int(settings.context_char_budget),
-            keep_recent=int(settings.context_keep_recent_messages),
-        )
-        if saved > 0:
-            await sink.emit(
-                "context_compacted",
-                {
-                    "chars_saved": saved,
-                    "budget_chars": int(settings.context_char_budget),
-                    "messages": len(messages),
-                },
-            )
-        chat_messages = to_chat_messages(compacted)
-        chat_messages.append(
-            ChatMessage(
-                role="system",
-                content=render_platform_context(
-                    user=user,
-                    execution_id=execution_id,
-                    snapshot=snapshot,
-                    memory=state.get("memory_context", ""),
-                    workspace_path=state.get("workspace_path"),
-                    workspace_writable=bool(state.get("workspace_writable")),
-                ),
-            )
-        )
-
         resolved: Any | None = None
         provider = ""
         model_name = ""
@@ -369,6 +450,52 @@ def build_agent_graph(
                 model_config_id = resolved.config_id
         except Exception:  # noqa: BLE001 - surfaced by the model call below
             provider = "unknown"
+
+        model_max_tokens = int(getattr(resolved, "max_tokens", 0) or 0)
+        resolved_extra = getattr(resolved, "extra", {}) or {}
+        strategy = str(state.get("strategy") or "direct")
+        base_reasoning_effort = str(
+            resolved_extra.get("reasoning_effort") or ""
+        ).strip().lower()
+        selection = resolve_thinking_effort(
+            level=snapshot.model.thinking_level,
+            phase=phase,
+            strategy=strategy,
+            default_effort=base_reasoning_effort,
+            allowed=list(getattr(resolved, "reasoning_efforts", None) or []),
+        )
+        reasoning_effort = selection.effort
+        if (
+            state.get("reasoning_effort_retry")
+            and reasoning_effort in {"high", "medium"}
+        ):
+            allowed = {
+                str(item).strip().lower()
+                for item in (getattr(resolved, "reasoning_efforts", None) or [])
+                if str(item).strip()
+            }
+            if not allowed or "low" in allowed:
+                reasoning_effort = "low"
+        thinking_budget = (
+            snapshot.model.thinking_budget_tokens if reasoning_effort else None
+        )
+        if thinking_budget:
+            # OpenCode semantics: thinking may use at most half the output
+            # budget, leaving the other half for the answer or tool call.
+            thinking_budget = fit_thinking_budget(
+                int(thinking_budget), model_max_tokens or None
+            )
+        if selection.reason.endswith("_downgraded"):
+            await sink.emit(
+                "model_capability_downgraded",
+                {
+                    "capability": "reasoning_effort",
+                    "requested": selection.requested,
+                    "selected": selection.effort,
+                    "phase": phase,
+                    "reason": selection.reason,
+                },
+            )
 
         stored = state.get("tool_descriptors")
         if stored is None:
@@ -386,18 +513,226 @@ def build_agent_graph(
                     }
         else:
             descriptors = [ToolDescriptor.model_validate(item) for item in stored]
-        specs = [descriptor.to_spec() for descriptor in descriptors if descriptor.enabled]
+        specs = (
+            []
+            if step_limit_finalizing
+            else [
+                descriptor.to_spec()
+                for descriptor in descriptors
+                if descriptor.enabled and phase_allows_tool(phase, descriptor.name)
+            ]
+        )
+        tool_payloads = (
+            [spec.model_dump(exclude_none=True) for spec in specs]
+            if supports_tools
+            else []
+        )
 
         profile = model_profile_from_resolver(resolved, snapshot, settings)
+        # Fit output before the hard input check so a small window leaves room
+        # for the actual prompt and tool schemas, matching OpenCode's
+        # prompt-aware output limit.
+        early_prompt_tokens = count_messages_tokens(
+            [message.model_dump(exclude_none=True) for message in to_chat_messages(messages)]
+        ) + count_tokens(json.dumps(tool_payloads, ensure_ascii=False, default=str))
+        early_prompt_tokens += count_tokens(
+            render_platform_context(
+                user=user,
+                execution_id=execution_id,
+                snapshot=snapshot,
+                memory=state.get("memory_context", ""),
+                workspace_path=state.get("workspace_path"),
+                workspace_writable=bool(state.get("workspace_writable")),
+            )
+        )
+        fitted_output = fit_output_limit(
+            model_max_tokens or profile.max_output_tokens,
+            profile.context_window,
+            early_prompt_tokens,
+            reserve_tokens=profile.safety_margin,
+        )
+        model_max_tokens = fitted_output
+        profile = profile.model_copy(update={"max_output_tokens": fitted_output})
         hard_input_limit = max(
             0,
             profile.context_window
             - profile.max_output_tokens
             - profile.safety_margin,
         )
+        if hard_input_limit <= 0:
+            await sink.emit(
+                "context_overflow",
+                {
+                    "reason": "no_input_budget",
+                    "context_window": profile.context_window,
+                    "max_output_tokens": profile.max_output_tokens,
+                    "reserve_tokens": profile.safety_margin,
+                },
+            )
+            return {
+                "error": (
+                    "context_overflow: model window leaves no input budget "
+                    f"(context={profile.context_window}, "
+                    f"output={profile.max_output_tokens}, "
+                    f"reserve={profile.safety_margin})"
+                ),
+                "steps": steps,
+                "pending_tool_calls": [],
+                "final_output": None,
+                "stop_reason": "context_overflow",
+            }
+        protocol_tokens = (
+            count_tokens(json.dumps(tool_payloads, ensure_ascii=False, default=str))
+            if tool_payloads
+            else 0
+        )
+        message_budget = hard_input_limit - protocol_tokens
+        if message_budget <= 0:
+            await sink.emit(
+                "context_overflow",
+                {
+                    "reason": "tool_schema_overhead",
+                    "context_window": profile.context_window,
+                    "token_budget": hard_input_limit,
+                    "tool_tokens": protocol_tokens,
+                },
+            )
+            return {
+                "error": (
+                    "context_overflow: tool schemas consume the input budget "
+                    f"({protocol_tokens} >= {hard_input_limit})"
+                ),
+                "steps": steps,
+                "pending_tool_calls": [],
+                "final_output": None,
+                "stop_reason": "context_overflow",
+            }
+        # The catalog's requested output may be larger than the window allows;
+        # use the same clamped value for the provider call and the budget.
+        model_max_tokens = min(
+            model_max_tokens or profile.max_output_tokens,
+            profile.max_output_tokens,
+        )
+        timeout_seconds = max(
+            1, int(snapshot.timeout_seconds or settings.execution_timeout_seconds)
+        )
+
+        # Keep deterministic trim aligned with the actual token budget instead
+        # of a fixed character cap; 3 chars/token is conservative.
+        context_char_budget = min(
+            max(4000, int(settings.context_char_budget)),
+            max(4000, int(message_budget) * 3),
+        )
+        # LLM compaction is the semantic fallback before deterministic tool
+        # result trimming. It replaces the checkpoint transcript so a tool
+        # loop does not pay for the same summary on every step.
+        compaction_usage: dict[str, int] = {}
+        if message_budget > 0:
+            # OpenCode keeps a large reserve (15% or 16k) and a recent tail;
+            # the summary gets a meaningful output budget instead of a fixed
+            # 2k slice.
+            reserve_tokens = min(
+                max(DEFAULT_RESERVE_TOKENS, int(profile.context_window * 0.15)),
+                max(1024, int(profile.context_window * 0.5)),
+            )
+            keep_recent_tokens = min(
+                DEFAULT_KEEP_RECENT_TOKENS,
+                max(512, int(profile.context_window * 0.20)),
+            )
+            compaction_config = CompactionConfig(
+                reserve_tokens=reserve_tokens,
+                keep_recent_tokens=keep_recent_tokens,
+                summary_max_tokens=min(8192, max(2048, message_budget // 2)),
+            )
+            compaction_window = message_budget + reserve_tokens
+            if should_compact(
+                messages,
+                context_window=compaction_window,
+                config=compaction_config,
+            ):
+                summary_result = None
+                compaction_error: str | None = None
+                try:
+                    async with asyncio.timeout(min(60, timeout_seconds)):
+                        summary_result = await compact_context(
+                            model_gateway,
+                            model_config_id,
+                            messages,
+                            context_window=compaction_window,
+                            config=compaction_config,
+                        )
+                except Exception as exc:  # noqa: BLE001 - fall back to trimming
+                    compaction_error = str(exc)[:300]
+                if summary_result is not None and summary_result.compacted:
+                    messages = summary_result.messages
+                    compaction_usage = dict(summary_result.usage)
+                    await sink.record_compaction(
+                        CompactionRecord(
+                            summary=summary_result.summary,
+                            first_kept_entry_id=(
+                                f"index:{summary_result.boundary_index}"
+                            ),
+                            boundary_index=summary_result.boundary_index,
+                            tokens_before=summary_result.tokens_before,
+                            tokens_after=summary_result.tokens_after,
+                            usage=dict(summary_result.usage),
+                        )
+                    )
+                    await sink.emit(
+                        "context_compacted",
+                        {
+                            "mode": "llm_summary",
+                            "step": steps,
+                            "tokens_before": summary_result.tokens_before,
+                            "tokens_after": summary_result.tokens_after,
+                            "summarized_messages": summary_result.summarized_messages,
+                            "kept_messages": summary_result.kept_messages,
+                            "token_budget": message_budget,
+                            "usage": summary_result.usage,
+                        },
+                    )
+                else:
+                    await sink.emit(
+                        "context_compaction_degraded",
+                        {
+                            "mode": "deterministic_fallback",
+                            "step": steps,
+                            "token_budget": message_budget,
+                            "reason": compaction_error or "summary_not_smaller",
+                        },
+                    )
+
+        compacted, saved = trim_messages(
+            messages,
+            budget_chars=context_char_budget,
+            keep_recent=int(settings.context_keep_recent_messages),
+        )
+        if saved > 0:
+            await sink.emit(
+                "context_compacted",
+                {
+                    "chars_saved": saved,
+                    "budget_chars": context_char_budget,
+                    "messages": len(messages),
+                },
+            )
+        chat_messages = to_chat_messages(compacted)
+        chat_messages.append(
+            ChatMessage(
+                role="system",
+                content=render_platform_context(
+                    user=user,
+                    execution_id=execution_id,
+                    snapshot=snapshot,
+                    memory=state.get("memory_context", ""),
+                    workspace_path=state.get("workspace_path"),
+                    workspace_writable=bool(state.get("workspace_writable")),
+                ),
+            )
+        )
         fitted_dicts, tokens_saved = enforce_token_budget(
             [message.model_dump(exclude_none=True) for message in chat_messages],
-            budget_tokens=hard_input_limit,
+            budget_tokens=message_budget,
             keep_recent=int(settings.context_keep_recent_messages),
         )
         if tokens_saved > 0:
@@ -407,16 +742,51 @@ def build_agent_graph(
                     "chars_saved": 0,
                     "budget_chars": int(settings.context_char_budget),
                     "tokens_saved": tokens_saved,
-                    "token_budget": hard_input_limit,
+                    "token_budget": message_budget,
                     "messages": len(chat_messages),
                 },
             )
+        hard_fitted, dropped_messages = enforce_hard_input_limit(
+            fitted_dicts, budget_tokens=message_budget
+        )
+        if hard_fitted is None:
+            await sink.emit(
+                "context_overflow",
+                {
+                    "reason": "mandatory_messages_exceed_budget",
+                    "context_window": profile.context_window,
+                    "token_budget": message_budget,
+                    "tool_tokens": protocol_tokens,
+                    "messages": len(fitted_dicts),
+                },
+            )
+            return {
+                "error": (
+                    "context_overflow: mandatory system/user messages exceed "
+                    f"the {message_budget}-token input budget"
+                ),
+                "steps": steps,
+                "pending_tool_calls": [],
+                "final_output": None,
+                "stop_reason": "context_overflow",
+            }
+        if dropped_messages:
+            await sink.emit(
+                "context_hard_trimmed",
+                {
+                    "dropped_messages": dropped_messages,
+                    "token_budget": message_budget,
+                    "tool_tokens": protocol_tokens,
+                },
+            )
+        fitted_dicts = hard_fitted
         bundle = ContextEngine(
             settings=settings, inspector=get_context_inspector()
         ).build(
             ContextRequest(
                 model=profile,
                 mandatory_messages=fitted_dicts,
+                tools=tool_payloads,
                 execution_id=execution_id,
             )
         )
@@ -429,16 +799,85 @@ def build_agent_graph(
             },
         )
         chat_messages = to_chat_messages(fitted_dicts)
+        prompt_tokens = count_messages_tokens(
+            [message.model_dump(exclude_none=True) for message in chat_messages]
+        ) + protocol_tokens
+        requested_max_tokens = model_max_tokens
+        model_max_tokens = fit_output_limit(
+            model_max_tokens,
+            profile.context_window,
+            prompt_tokens,
+            reserve_tokens=profile.safety_margin,
+        )
+        if model_max_tokens != requested_max_tokens:
+            await sink.emit(
+                "model_output_budget",
+                {
+                    "requested": requested_max_tokens,
+                    "fitted": model_max_tokens,
+                    "prompt_tokens": prompt_tokens,
+                    "context_window": profile.context_window,
+                },
+            )
 
         started = time.perf_counter()
-        usage_before = dict(state.get("usage") or {})
+        usage = accumulate_usage(
+            state.get("usage", {}),
+            int(compaction_usage.get("prompt_tokens", 0)),
+            int(compaction_usage.get("completion_tokens", 0)),
+            int(compaction_usage.get("total_tokens", 0)),
+        )
+        call_usage: dict[str, int] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         finish_reason = "stop"
-        usage = accumulate_usage(state.get("usage", {}), 0, 0, 0)
         call_completion_tokens = 0
         error: str | None = None
-        timeout_seconds = max(1, int(snapshot.timeout_seconds or settings.execution_timeout_seconds))
+        failure = None
+        failure_http_status = None
+        failure_operation = None
+        retry_after_ms = None
+        reasoning_started: float | None = None
+        reasoning_chars = 0
+        reasoning_total_chars = 0
+        thinking_buffer: list[str] = []
+        thinking_buffer_chars = 0
+
+        async def flush_thinking() -> None:
+            """Coalesce provider deltas so one thought does not become 18k events."""
+            nonlocal thinking_buffer, thinking_buffer_chars
+            if not thinking_buffer:
+                return
+            content = "".join(thinking_buffer)
+            thinking_buffer = []
+            thinking_buffer_chars = 0
+            for chunk in _thinking_chunks(content, 2000):
+                await sink.emit(
+                    "model_thinking_delta",
+                    {"content": chunk, "step": steps},
+                )
+
+        async def close_reasoning() -> None:
+            """Close the current reasoning segment with timing for the UI."""
+            nonlocal reasoning_started, reasoning_chars
+            await flush_thinking()
+            if reasoning_started is None:
+                return
+            await sink.emit(
+                "model_thinking_completed",
+                {
+                    "step": steps,
+                    "chars": reasoning_chars,
+                    "duration_ms": int((time.perf_counter() - reasoning_started) * 1000),
+                },
+            )
+            reasoning_started = None
+            reasoning_chars = 0
+
         try:
             async with asyncio.timeout(timeout_seconds):
                 stream = model_gateway.stream_chat(
@@ -446,23 +885,51 @@ def build_agent_graph(
                     messages=chat_messages,
                     tools=specs if supports_tools else (),
                     temperature=snapshot.model.temperature,
-                    max_tokens=snapshot.model.max_tokens,
+                    max_tokens=model_max_tokens or None,
+                    **(
+                        {"reasoning_effort": reasoning_effort}
+                        if reasoning_effort
+                        else {}
+                    ),
+                    **(
+                        {"thinking_budget_tokens": thinking_budget}
+                        if thinking_budget
+                        else {}
+                    ),
                     execution_id=execution_id,
                 )
                 async for event in stream:
-                    if event.kind == "delta" and event.content:
+                    if event.kind == "thinking" and event.content:
+                        if reasoning_started is None:
+                            reasoning_started = time.perf_counter()
+                        reasoning_chars += len(event.content)
+                        reasoning_total_chars += len(event.content)
+                        thinking_buffer.append(str(event.content))
+                        thinking_buffer_chars += len(event.content)
+                        if thinking_buffer_chars >= 800:
+                            await flush_thinking()
+                    elif event.kind == "delta" and event.content:
+                        await close_reasoning()
                         text_parts.append(event.content)
                         await sink.emit(
                             "message_delta",
                             {"content": event.content, "delta": event.content},
                         )
                     elif event.kind == "tool_call" and event.tool_call is not None:
+                        await close_reasoning()
                         tool_calls.append(event.tool_call)
                     elif event.kind == "done":
+                        await close_reasoning()
                         finish_reason = event.finish_reason or finish_reason
                         call_completion_tokens = event.usage.completion_tokens
+                        call_usage = accumulate_usage(
+                            call_usage,
+                            event.usage.prompt_tokens,
+                            event.usage.completion_tokens,
+                            event.usage.total_tokens,
+                        )
                         usage = accumulate_usage(
-                            state.get("usage", {}),
+                            usage,
                             event.usage.prompt_tokens,
                             event.usage.completion_tokens,
                             event.usage.total_tokens,
@@ -472,26 +939,56 @@ def build_agent_graph(
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - model errors surface as failed executions
+            failure = getattr(exc, "failure", None)
             error = f"model call failed: {exc}"
 
+        # Flush a reasoning buffer on timeout/error too; the provider may have
+        # delivered useful thinking before the failure.
+        await close_reasoning()
+
+        if failure is not None:
+            raw_kind = getattr(failure.kind, "value", str(failure.kind))
+            failure_kind = {
+                "incomplete_stream": "provider_stream_interrupted",
+                "transport": "provider_stream_interrupted",
+                "provider_internal": "provider_5xx",
+                "rate_limit": "provider_429",
+                "timeout": "provider_timeout",
+                "authentication": "provider_auth",
+                "context_overflow": "context_overflow",
+                "invalid_request": "provider_invalid_request",
+            }.get(raw_kind, "provider_error")
+            retryable = bool(getattr(failure, "retryable", False))
+            retry_after_ms = getattr(failure, "retry_after_ms", None)
+            failure_http_status = getattr(failure, "http_status", None)
+            failure_operation = getattr(failure, "operation", None)
+        else:
+            failure_kind = (
+                _classify_model_failure(error, finish_reason) if error else None
+            )
+            retryable = failure_kind in {
+                "provider_5xx",
+                "provider_429",
+                "provider_timeout",
+                "provider_stream_interrupted",
+            }
+            retry_after_ms = None
+            failure_http_status = None
+            failure_operation = None
         latency_ms = int((time.perf_counter() - started) * 1000)
         await sink.record_llm_call(
             LLMCallRecord(
                 model_config_id=model_config_id,
                 provider=provider,
                 model=model_name,
-                prompt_tokens=usage.get("prompt_tokens", 0),
-                completion_tokens=usage.get("completion_tokens", 0),
-                total_tokens=usage.get("total_tokens", 0),
+                prompt_tokens=call_usage["prompt_tokens"],
+                completion_tokens=call_usage["completion_tokens"],
+                total_tokens=call_usage["total_tokens"],
                 latency_ms=latency_ms,
                 status="failed" if error else "success",
                 error=error,
             )
         )
-        call_usage = {
-            key: max(0, int(usage.get(key, 0)) - int(usage_before.get(key, 0)))
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-        }
         await sink.emit(
             "llm_call_completed",
             {
@@ -505,8 +1002,109 @@ def build_agent_graph(
                 "duration_ms": latency_ms,
                 "status": "failed" if error else "success",
                 "error": error,
+                "failure_kind": failure_kind,
+                "retryable": retryable if failure_kind else None,
+                "http_status": failure_http_status,
+                "operation": failure_operation,
+                "retry_after_ms": retry_after_ms,
+                "reasoning_chars": reasoning_total_chars,
             },
         )
+        if error and failure_kind:
+            await sink.emit(
+                "model_call_failed",
+                {
+                    "step": steps,
+                    "failure_kind": failure_kind,
+                    "retryable": retryable,
+                    "http_status": failure_http_status,
+                    "operation": failure_operation,
+                    "retry_after_ms": retry_after_ms,
+                    "error": error[:500],
+                },
+            )
+            if (
+                failure_kind == "context_overflow"
+                and not state.get("context_compact_retry")
+                and not text_parts
+                and not tool_calls
+            ):
+                trimmed, dropped = enforce_hard_input_limit(
+                    messages, budget_tokens=max(256, message_budget // 2)
+                )
+                if trimmed is not None:
+                    await sink.emit(
+                        "context_compaction_retry",
+                        {
+                            "step": steps,
+                            "failure_kind": failure_kind,
+                            "dropped_messages": dropped,
+                            "token_budget": max(256, message_budget // 2),
+                        },
+                    )
+                    return {
+                        "messages": trimmed,
+                        "steps": steps,
+                        "error": None,
+                        "pending_tool_calls": [],
+                        "final_output": None,
+                        "stop_reason": None,
+                        "usage": usage,
+                        "empty_response_retry": True,
+                        "context_compact_retry": True,
+                    }
+            attempts = int(state.get("model_retry_attempts", 0) or 0)
+            timeout_attempts = int(state.get("model_timeout_retry_attempts", 0) or 0)
+            retry_limit = (
+                3
+                if failure_kind == "provider_timeout"
+                else 10
+            )
+            timeout_exhausted = (
+                failure_kind == "provider_timeout" and timeout_attempts >= 3
+            )
+            if (
+                retryable
+                and attempts < retry_limit
+                and not timeout_exhausted
+                and not text_parts
+                and not tool_calls
+                and reasoning_chars == 0
+            ):
+                # OpenCode-style exponential retry: 2s, 4s, 8s, then 10s.
+                delay = min(10.0, 2.0 * (2**attempts))
+                if retry_after_ms:
+                    delay = max(delay, min(900.0, retry_after_ms / 1000))
+                await sink.emit(
+                    "model_retry",
+                    {
+                        "step": steps,
+                        "attempt": attempts + 1,
+                        "max_attempts": retry_limit,
+                        "failure_kind": failure_kind,
+                        "retryable": True,
+                        "delay_ms": int(delay * 1000),
+                        "recovery": "retry_same_provider",
+                    },
+                )
+                await asyncio.sleep(delay)
+                return {
+                    "messages": messages,
+                    "steps": steps,
+                    "error": None,
+                    "pending_tool_calls": [],
+                    "final_output": None,
+                    "stop_reason": None,
+                    "usage": usage,
+                    "empty_response_retry": True,
+                    "model_retry_attempts": attempts + 1,
+                    "model_timeout_retry_attempts": (
+                        timeout_attempts + 1
+                        if failure_kind == "provider_timeout"
+                        else timeout_attempts
+                    ),
+                }
+            error = f"{failure_kind}: {error}"
 
         text = "".join(text_parts)
         if not tool_calls and not supports_tools:
@@ -531,13 +1129,40 @@ def build_agent_graph(
                 used_ids.add(call_id)
                 normalized_calls.append(call.model_copy(update={"id": call_id}))
             tool_calls = normalized_calls
-        max_tokens = int(snapshot.model.max_tokens or 0)
+        if step_limit_finalizing and tool_calls:
+            await sink.emit(
+                "max_steps_tool_calls_dropped",
+                {"step": steps, "count": len(tool_calls)},
+            )
+            tool_calls = []
+        max_tokens = model_max_tokens
         has_incomplete_arguments = any(
             "_raw" in (call.arguments or {}) for call in tool_calls
         )
-        truncated = (
-            finish_reason in {"length", "max_tokens"} or has_incomplete_arguments
+        truncated_tool_calls = (
+            has_incomplete_arguments
+            and bool(tool_calls)
+            and finish_reason in {"length", "max_tokens"}
         )
+        malformed_tool_calls = (
+            has_incomplete_arguments
+            and bool(tool_calls)
+            and not truncated_tool_calls
+        )
+        next_steps = steps + 1
+        truncated = (
+            finish_reason in {"length", "max_tokens"} or truncated_tool_calls
+        )
+        continuations = int(state.get("length_continuations", 0) or 0)
+        can_continue_output = (
+            not step_limit_finalizing
+            and bounded_length_outcome(continuations) is TurnOutcome.LENGTH_CONTINUATION
+            and steps + 1 < max_iterations
+            and not (
+                token_budget and int(usage.get("total_tokens", 0)) >= int(token_budget)
+            )
+        )
+        retry_truncated = truncated_tool_calls and can_continue_output
         if truncated:
             truncated_tools = sorted(
                 {call.name for call in tool_calls if "_raw" in (call.arguments or {})}
@@ -545,8 +1170,8 @@ def build_agent_graph(
             hint = (
                 f"模型输出达到 max_tokens={max_tokens or 'unknown'} 上限"
                 + (f"，工具 {', '.join(truncated_tools)} 的参数被截断" if truncated_tools else "，正文可能不完整")
-                + "。请在 Agent 配置中提高模型 max_tokens（当前 "
-                + f"{max_tokens or 'unknown'}），或缩小本次文件内容/参数后重试。"
+                + "。大文件应分块写入工作区后用 source_path 生成；"
+                "也可在模型管理中提高 max_tokens，或缩小本次内容/参数后重试。"
             )
             await sink.emit(
                 "model_output_truncated",
@@ -555,9 +1180,187 @@ def build_agent_graph(
                     "max_tokens": max_tokens,
                     "completion_tokens": call_completion_tokens,
                     "tool_names": truncated_tools,
+                    "retry": retry_truncated,
+                    "recovery": (
+                        "chunked_file_write"
+                        if retry_truncated and truncated_tool_calls
+                        else None
+                    ),
                     "hint": hint,
                 },
             )
+        if malformed_tool_calls:
+            # Invalid JSON is not truncation. Return a paired tool error like
+            # OpenCode's tool-input-error path, then let the model retry with
+            # complete arguments. Never execute or silently drop the batch.
+            replay_calls = [
+                call.model_copy(update={"arguments": {}})
+                if "_raw" in (call.arguments or {})
+                else call
+                for call in tool_calls
+            ]
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": text,
+                    "tool_calls": [call.model_dump() for call in replay_calls],
+                }
+            )
+            for call in tool_calls:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "name": call.name,
+                        "content": truncate_tool_output(
+                            json.dumps(
+                                tool_error_content(
+                                    "tool_failed",
+                                    code="invalid_arguments",
+                                    error="Tool arguments are not complete valid JSON.",
+                                    tool=call.name,
+                                    hint=(
+                                        "Regenerate this tool call with a complete JSON "
+                                        "object. Do not execute partial arguments."
+                                    ),
+                                    retryable=True,
+                                ),
+                                ensure_ascii=False,
+                                default=str,
+                            )
+                        ),
+                    }
+                )
+            await sink.emit(
+                "tool_call_malformed",
+                {
+                    "step": steps,
+                    "tool_names": sorted({call.name for call in tool_calls}),
+                    "raw_chars": {
+                        call.name: len(
+                            str((call.arguments or {}).get("_raw") or "")
+                        )
+                        for call in tool_calls
+                    },
+                },
+            )
+            return {
+                "messages": messages,
+                "steps": next_steps,
+                "error": None,
+                "pending_tool_calls": [],
+                "final_output": None,
+                "stop_reason": None,
+                "usage": usage,
+                "empty_response_retry": True,
+                "step_limit_finalizing": step_limit_finalizing,
+            }
+        if truncated_tool_calls:
+            # OpenCode semantics: finish=length may have cut tool calls off.
+            # Never enqueue a partial JSON call; keep only assistant text and
+            # spend one of the bounded output-limit continuations with the same
+            # synthetic user instruction used for ordinary length stops.
+            messages.append({"role": "assistant", "content": text})
+            next_steps = steps + 1
+            if can_continue_output:
+                messages.append(
+                    {"role": "user", "content": LENGTH_CONTINUATION_PROMPT}
+                )
+                await sink.emit(
+                    "model_output_limit_continuation",
+                    {
+                        "step": steps,
+                        "attempt": continuations + 1,
+                        "max_attempts": 2,
+                        "partial_chars": len(text),
+                        "tool_calls_dropped": len(tool_calls),
+                        "reason": "truncated_tool_call",
+                    },
+                )
+                return {
+                    "messages": messages,
+                    "steps": next_steps,
+                    "error": None,
+                    "pending_tool_calls": [],
+                    "final_output": None,
+                    "stop_reason": None,
+                    "usage": usage,
+                    "empty_response_retry": True,
+                    "length_continuations": continuations + 1,
+                    "reasoning_effort_retry": bool(
+                        state.get("reasoning_effort_retry")
+                    )
+                    or reasoning_effort in {"high", "medium"},
+                }
+            return {
+                "messages": messages,
+                "steps": next_steps,
+                "error": None,
+                "pending_tool_calls": [],
+                "final_output": text or None,
+                "stop_reason": "output_truncated",
+                "usage": usage,
+                "empty_response_retry": False,
+            }
+        if finish_reason in {"length", "max_tokens"}:
+            # OpenCode-style output-limit continuation: the attempt is
+            # preserved, but no possibly-cut tool call is executed. The next
+            # turn gets a synthetic instruction to break work into pieces.
+            decision = bounded_length_outcome(continuations)
+            if text:
+                messages.append({"role": "assistant", "content": text})
+            if (
+                not step_limit_finalizing
+                and decision is TurnOutcome.LENGTH_CONTINUATION
+                and steps + 1 < max_iterations
+            ):
+                messages.append(
+                    {"role": "user", "content": LENGTH_CONTINUATION_PROMPT}
+                )
+                await sink.emit(
+                    "model_output_limit_continuation",
+                    {
+                        "step": steps,
+                        "attempt": continuations + 1,
+                        "max_attempts": 2,
+                        "partial_chars": len(text),
+                        "tool_calls_dropped": len(tool_calls),
+                    },
+                )
+                return {
+                    "messages": messages,
+                    "steps": steps + 1,
+                    "error": None,
+                    "pending_tool_calls": [],
+                    "final_output": None,
+                    "stop_reason": None,
+                    "usage": usage,
+                    "empty_response_retry": True,
+                    "length_continuations": continuations + 1,
+                    "reasoning_effort_retry": bool(
+                        state.get("reasoning_effort_retry")
+                    )
+                    or reasoning_effort in {"high", "medium"},
+                }
+            await sink.emit(
+                "model_output_limit_exhausted",
+                {
+                    "step": steps,
+                    "continuations": continuations,
+                    "partial_chars": len(text),
+                    "tool_calls_dropped": len(tool_calls),
+                },
+            )
+            return {
+                "messages": messages,
+                "steps": steps + 1,
+                "error": None,
+                "pending_tool_calls": [],
+                "final_output": text or None,
+                "stop_reason": "output_limit",
+                "usage": usage,
+                "empty_response_retry": False,
+            }
 
         assistant_message: dict[str, Any] = {"role": "assistant", "content": text}
         if tool_calls:
@@ -591,11 +1394,21 @@ def build_agent_graph(
 
         next_steps = steps + 1
         empty_response = not text.strip() and not tool_calls and not error
+        reasoning_only_length = (
+            empty_response
+            and finish_reason in {"length", "max_tokens"}
+            and reasoning_total_chars > 0
+        )
         if empty_response and not (
             token_budget and int(usage.get("total_tokens", 0)) >= int(token_budget)
         ):
             attempt = int(state.get("empty_response_attempts", 0))
             retry = attempt < _EMPTY_RESPONSE_MAX_RETRIES and next_steps < max_iterations
+            fallback_to_low = (
+                retry
+                and finish_reason in {"length", "max_tokens"}
+                and reasoning_effort in {"high", "medium"}
+            )
             await sink.emit(
                 "model_empty_response",
                 {
@@ -604,20 +1417,37 @@ def build_agent_graph(
                     "provider": provider,
                     "model": model_name,
                     "finish_reason": finish_reason,
+                    "reasoning_effort": reasoning_effort or None,
+                    "fallback_reasoning_effort": "low" if fallback_to_low else None,
                     "prompt_tokens": usage.get("prompt_tokens", 0),
                     "completion_tokens": usage.get("completion_tokens", 0),
                     "total_tokens": usage.get("total_tokens", 0),
+                    "reasoning_chars": reasoning_total_chars,
+                    "reasoning_only_length": reasoning_only_length,
                     "message": (
-                        "模型未返回有效回答，正在以简短提示重试一次。"
-                        if retry
-                        else "模型未返回有效回答；本轮标记为未完成，可继续发送下一条消息。"
+                        "模型把输出预算用于推理，正在以 low reasoning effort 重试一次。"
+                        if fallback_to_low
+                        else (
+                            "模型未返回有效回答，正在以简短提示重试一次。"
+                            if retry
+                            else (
+                                "模型把输出预算用于推理且没有正文；本轮标记为未完成。"
+                                if reasoning_only_length
+                                else "模型未返回有效回答；本轮标记为未完成，可继续发送下一条消息。"
+                            )
+                        )
                     ),
                 },
             )
             if retry:
+                feedback = (
+                    _REASONING_LENGTH_FEEDBACK
+                    if reasoning_only_length
+                    else _EMPTY_RESPONSE_FEEDBACK
+                )
                 return {
                     "messages": messages
-                    + [{"role": "system", "content": _EMPTY_RESPONSE_FEEDBACK}],
+                    + [{"role": "system", "content": feedback}],
                     "steps": next_steps,
                     "error": None,
                     "pending_tool_calls": [],
@@ -626,6 +1456,9 @@ def build_agent_graph(
                     "usage": usage,
                     "empty_response_attempts": attempt + 1,
                     "empty_response_retry": True,
+                    "reasoning_effort_retry": bool(
+                        fallback_to_low or state.get("reasoning_effort_retry")
+                    ),
                 }
             return {
                 "messages": messages,
@@ -633,7 +1466,7 @@ def build_agent_graph(
                 "error": None,
                 "pending_tool_calls": [],
                 "final_output": None,
-                "stop_reason": "empty_response",
+                "stop_reason": "reasoning_exhausted" if reasoning_only_length else "empty_response",
                 "usage": usage,
                 "empty_response_attempts": attempt + 1,
                 "empty_response_retry": False,
@@ -698,6 +1531,9 @@ def build_agent_graph(
                 "stop_reason": None,
                 "usage": usage,
                 "empty_response_retry": False,
+                "reasoning_effort_retry": False,
+                "length_continuations": 0,
+                "step_limit_finalizing": step_limit_finalizing,
             }
         return {
             "messages": messages,
@@ -708,6 +1544,9 @@ def build_agent_graph(
             "stop_reason": None,
             "usage": usage,
             "empty_response_retry": False,
+            "reasoning_effort_retry": False,
+            "length_continuations": 0,
+            "step_limit_finalizing": step_limit_finalizing,
         }
 
     async def tools_node(state: AgentState) -> dict[str, Any]:
@@ -727,6 +1566,8 @@ def build_agent_graph(
         plan = list(state.get("plan") or [])
         plan_changed = False
         tool_counts = dict(state.get("tool_call_counts") or {})
+        file_versions = dict(state.get("file_versions") or {})
+        pending_write_paths: set[str] = set()
         web_citations = list(state.get("web_citations") or [])
         web_urls = {str(citation.get("url") or "") for citation in web_citations}
         web_changed = False
@@ -768,6 +1609,53 @@ def build_agent_graph(
                 continue
             seen_call_ids.add(call_id)
             descriptor = descriptor_map.get(name)
+            arguments = dict(call.get("arguments") or {})
+            if descriptor is not None and arguments:
+                repaired, repaired_changed = repair_tool_arguments(
+                    arguments, descriptor.input_schema
+                )
+                if repaired_changed:
+                    call["arguments"] = repaired
+                    arguments = repaired
+                    await sink.emit(
+                        "tool_arguments_repaired",
+                        {"tool_name": name, "call_id": call_id},
+                    )
+            if not phase_allows_tool(str(state.get("phase") or PHASE_BUILD), name):
+                decisions[call_index] = {
+                    "approved": False,
+                    "comment": (
+                        f"plan phase is read-only; {name} is not available. "
+                        "Finish the plan and wait for the Build handoff."
+                    ),
+                    "phase_blocked": True,
+                }
+                continue
+            relative, file_reason = check_write(
+                workspace_path=state.get("workspace_path"),
+                tool_name=name,
+                arguments=arguments,
+                versions=file_versions,
+            )
+            if file_reason:
+                decisions[call_index] = {
+                    "approved": False,
+                    "comment": file_reason,
+                    "file_blocked": True,
+                }
+                continue
+            if relative is not None:
+                if relative in pending_write_paths:
+                    decisions[call_index] = {
+                        "approved": False,
+                        "comment": (
+                            f"multiple writes to {relative} in one batch; "
+                            "apply them sequentially"
+                        ),
+                        "file_blocked": True,
+                    }
+                    continue
+                pending_write_paths.add(relative)
             # One decision function for availability, binding, access and
             # approval. Agent config may add approvals; it can never weaken
             # the platform floor.
@@ -784,7 +1672,7 @@ def build_agent_graph(
                     "policy": policy,
                 }
                 continue
-            signature = _tool_signature(name, call.get("arguments") or {})
+            signature = _tool_signature(name, arguments)
             allowed_so_far = (
                 tool_counts.get(signature, 0) + pending_counts.get(signature, 0) + 1
             )
@@ -801,7 +1689,7 @@ def build_agent_graph(
                 pending_counts[signature] = pending_counts.get(signature, 0) + 1
                 decisions[call_index] = {"approved": True, "comment": "", "policy": policy}
                 continue
-            raw_arguments = dict(call.get("arguments") or {})
+            raw_arguments = dict(arguments)
             safe_arguments = mask_arguments(
                 raw_arguments, getattr(descriptor, "sensitive_fields", ())
             )
@@ -863,6 +1751,13 @@ def build_agent_graph(
             name = str(call.get("name") or "")
             arguments = dict(call.get("arguments") or {})
             descriptor = descriptor_map.get(name)
+            if descriptor is not None and arguments:
+                repaired, repaired_changed = repair_tool_arguments(
+                    arguments, descriptor.input_schema
+                )
+                if repaired_changed:
+                    call["arguments"] = repaired
+                    arguments = repaired
             decision = decisions.get(call_index) or {"approved": False, "comment": ""}
             if decision.get("invalid"):
                 outcomes_by_index[call_index] = {
@@ -872,6 +1767,28 @@ def build_agent_graph(
                     "code": "invalid_call",
                     "error": str(decision.get("comment") or "invalid tool call"),
                     "hint": "同一轮工具调用 id 重复或为空；请重新规划并只提交一次。",
+                }
+                continue
+            if decision.get("phase_blocked"):
+                outcomes_by_index[call_index] = {
+                    "kind": "denied",
+                    "call_id": call_id,
+                    "name": name,
+                    "code": "phase_blocked",
+                    "error": str(decision.get("comment") or "blocked by phase"),
+                    "hint": "Plan 阶段只读；完成计划后平台会进入 Build 阶段再执行写入。",
+                    "content_status": "phase_blocked",
+                }
+                continue
+            if decision.get("file_blocked"):
+                outcomes_by_index[call_index] = {
+                    "kind": "denied",
+                    "call_id": call_id,
+                    "name": name,
+                    "code": "file_write_blocked",
+                    "error": str(decision.get("comment") or "file write blocked"),
+                    "hint": "写入前先用 platform_read_file 读取当前文件；文件已变化时重新读取。",
+                    "content_status": "file_write_blocked",
                 }
                 continue
             policy = decision.get("policy")
@@ -1050,6 +1967,15 @@ def build_agent_graph(
                 ),
                 ensure_ascii=False,
             )
+            if outcome.get("code") == "file_write_blocked":
+                await sink.emit(
+                    "file_write_blocked",
+                    {
+                        "tool_call_id": outcome["call_id"],
+                        "tool_name": outcome["name"],
+                        "reason": outcome["error"],
+                    },
+                )
             tool_messages.append(
                 {
                     "role": "tool",
@@ -1100,6 +2026,29 @@ def build_agent_graph(
                 content_obj = tool_error_content(
                     status, error=result_error, output=output, tool=name
                 )
+            spilled = (
+                await spill_tool_output(
+                    workspace_path=state.get("workspace_path"),
+                    workspace_writable=bool(state.get("workspace_writable")),
+                    execution_id=execution_id,
+                    call_id=call_id,
+                    output=output,
+                )
+                if "platform_read_file" in bound_tools
+                else None
+            )
+            if spilled is not None:
+                content_obj["output"] = spilled
+                content_obj["spilled"] = True
+                await sink.emit(
+                    "tool_result_spilled",
+                    {
+                        "tool_call_id": call_id,
+                        "tool_name": name,
+                        "path": spilled["path"],
+                        "original_chars": spilled["original_chars"],
+                    },
+                )
             tool_counts[signature] = tool_counts.get(signature, 0) + 1
             tool_messages.append(
                 {
@@ -1123,6 +2072,16 @@ def build_agent_graph(
                     "output": _event_output_preview(output),
                 },
             )
+            if ok:
+                file_versions = record_success(
+                    workspace_path=state.get("workspace_path"),
+                    tool_name=name,
+                    arguments=arguments,
+                    versions=file_versions,
+                    truncated=bool(
+                        isinstance(output, dict) and output.get("truncated")
+                    ),
+                )
             if ok and name in _WEB_CITATION_TOOLS and isinstance(output, dict):
                 for candidate in _web_citations_from_tool(name, output):
                     if len(web_citations) >= _MAX_WEB_CITATIONS:
@@ -1188,11 +2147,63 @@ def build_agent_graph(
             ],
             "discovered_tool_names": discovered,
         }
+        used_chars = int(state.get("tool_result_chars", 0) or 0)
+        configured_budget = state.get("tool_result_budget_chars")
+        phase_budget = (
+            int(configured_budget)
+            if configured_budget is not None
+            else MAX_TOOL_RESULT_CHARS_PER_PHASE
+        )
+        for message in tool_messages:
+            original_chars = len(str(message.get("content") or ""))
+            bounded, truncated = truncate_tool_output_to_budget(
+                str(message.get("content") or ""),
+                max(0, phase_budget - used_chars),
+            )
+            message["content"] = bounded
+            used_chars += len(bounded)
+            if truncated:
+                await sink.emit(
+                    "tool_result_budget_exceeded",
+                    {
+                        "tool_call_id": message.get("tool_call_id"),
+                        "tool_name": message.get("name"),
+                        "original_chars": original_chars,
+                        "injected_chars": len(bounded),
+                        "phase_budget_chars": phase_budget,
+                    },
+                )
         if plan_changed:
             update["plan"] = plan
         if no_progress:
             update["stop_reason"] = "no_progress"
+        update["tool_result_chars"] = used_chars
+        update["file_versions"] = file_versions
         return update
+
+    async def advance_phase_node(state: AgentState) -> dict[str, Any]:
+        """Move from Plan to Build exactly once, preserving transcript state."""
+
+        if str(state.get("phase") or PHASE_BUILD) != PHASE_PLAN:
+            return {}
+        messages = list(state.get("messages", []))
+        messages.append({"role": "system", "content": BUILD_PHASE_PROMPT})
+        step = int(state.get("steps", 0))
+        await sink.emit(
+            "execution_phase_changed",
+            {
+                "from": PHASE_PLAN,
+                "to": PHASE_BUILD,
+                "reason": "plan_complete",
+                "step": step,
+            },
+        )
+        return {
+            "phase": PHASE_BUILD,
+            "phase_start_steps": step,
+            "tool_result_chars": 0,
+            "messages": messages,
+        }
 
     async def verify_node(state: AgentState) -> dict[str, Any]:
         snapshot = AgentSnapshot.model_validate(state["agent_snapshot"])
@@ -1268,12 +2279,22 @@ def build_agent_graph(
             return END
         if state.get("pending_tool_calls"):
             return "tools"
-        if state.get("stop_reason") in {"max_iterations", "token_budget", "empty_response"}:
+        if state.get("stop_reason") in {
+            "max_iterations",
+            "token_budget",
+            "empty_response",
+            "reasoning_exhausted",
+            "output_truncated",
+            "length",
+            "output_limit",
+        }:
             # A truncated/empty answer is not a completion claim: keep the
             # reason and do not spend a verification retry on it.
             return END
         if state.get("empty_response_retry"):
             return "agent"
+        if str(state.get("phase") or PHASE_BUILD) == PHASE_PLAN:
+            return "advance_phase"
         return "verify"
 
     def route_after_verify(state: AgentState) -> str:
@@ -1288,19 +2309,35 @@ def build_agent_graph(
             return END
         if state.get("stop_reason") == "no_progress":
             return END
+        if str(state.get("phase") or PHASE_BUILD) == PHASE_PLAN:
+            used = int(state.get("steps", 0)) - int(state.get("phase_start_steps", 0))
+            if used >= int(state.get("plan_max_steps") or 3):
+                return "advance_phase"
         return "agent"
 
     graph = StateGraph(AgentState)
     graph.add_node("agent", agent_node)
     graph.add_node("tools", tools_node)
+    graph.add_node("advance_phase", advance_phase_node)
     graph.add_node("verify", verify_node)
     graph.add_edge(START, "agent")
     graph.add_conditional_edges(
         "agent",
         route_after_agent,
-        {"agent": "agent", "tools": "tools", "verify": "verify", END: END},
+        {
+            "agent": "agent",
+            "tools": "tools",
+            "advance_phase": "advance_phase",
+            "verify": "verify",
+            END: END,
+        },
     )
-    graph.add_conditional_edges("tools", route_after_tools, {"agent": "agent", END: END})
+    graph.add_edge("advance_phase", "agent")
+    graph.add_conditional_edges(
+        "tools",
+        route_after_tools,
+        {"agent": "agent", "advance_phase": "advance_phase", END: END},
+    )
     graph.add_conditional_edges(
         "verify", route_after_verify, {"agent": "agent", END: END}
     )

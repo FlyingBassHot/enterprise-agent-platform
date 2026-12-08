@@ -115,7 +115,11 @@ def agent_config(
     tools: list[str] | None = None,
     skill_names: list[str] | None = None,
     temperature: float = 0.1,
+    thinking_level: str = "auto",
+    thinking_budget_tokens: int | None = None,
     mode: str = "agent",
+    strategy: str = "direct",
+    plan_max_steps: int = 3,
     approval_risk_levels: list[str] | None = None,
 ) -> dict:
     return {
@@ -124,6 +128,8 @@ def agent_config(
             "temperature": temperature,
             "max_tokens": 1024,
             "top_p": 0.9,
+            "thinking_level": thinking_level,
+            "thinking_budget_tokens": thinking_budget_tokens,
         },
         "prompt": {
             "prompt_id": prompt_id,
@@ -135,6 +141,8 @@ def agent_config(
         "skill_names": skill_names or [],
         "execution": {
             "mode": mode,
+            "strategy": strategy,
+            "plan_max_steps": plan_max_steps,
             "max_iterations": 6,
             "timeout_seconds": 300,
             "approval_risk_levels": approval_risk_levels or ["high", "critical"],
@@ -202,10 +210,14 @@ async def test_agent_publish_and_version_immutability(
     assert first_version["snapshot"]["system_prompt"] == "You are a finance analyst."
     assert first_version["snapshot"]["agent_id"] == agent_id
     assert first_version["snapshot"]["mode"] == "agent"
+    assert first_version["snapshot"]["strategy"] == "direct"
+    assert first_version["snapshot"]["plan_max_steps"] == 3
     assert first_version["snapshot"]["prompt_variables"] == {"department": "finance"}
     assert first_version["snapshot"]["max_iterations"] == 6
     assert first_version["snapshot"]["model"]["config_id"] == config_id
     assert first_version["snapshot"]["model"]["temperature"] == 0.1
+    assert first_version["snapshot"]["model"]["thinking_level"] == "auto"
+    assert first_version["snapshot"]["model"]["thinking_budget_tokens"] is None
     assert published_body["current_version_id"] == first_version["id"]
 
     snapshot = await AgentService(db).load_published(agent_id)
@@ -574,3 +586,36 @@ async def test_system_preview_handles_missing_or_unpublished_prompt(
     assert unpublished_body["prompt_available"] is False
     assert "no published version" in (unpublished_body["prompt_error"] or "")
     assert unpublished_body["compiled_preview"] == PLATFORM_KERNEL_PROMPT
+
+
+async def test_agent_can_publish_without_model_binding(
+    client: AsyncClient, admin: dict[str, str]
+) -> None:
+    prompt_bundle = await create_prompt(client, admin)
+    config = agent_config(
+        config_id="unused", prompt_id=prompt_bundle["prompt"]["id"]
+    )
+    config.pop("model")
+    created = await client.post(
+        AGENTS,
+        headers=admin,
+        json={
+            "name": unique_name("agent-no-model"),
+            "description": "model selected per conversation",
+            "config": config,
+        },
+    )
+    assert created.status_code == 201, created.text
+    agent_id = created.json()["id"]
+
+    validation = await client.post(f"{AGENTS}/{agent_id}/validate", headers=admin)
+    assert validation.status_code == 200, validation.text
+    assert validation.json()["valid"] is True, validation.json()
+    assert any("no model binding" in warning for warning in validation.json()["warnings"])
+
+    published = await client.post(f"{AGENTS}/{agent_id}/publish", headers=admin)
+    assert published.status_code == 200, published.text
+    versions = await client.get(f"{AGENTS}/{agent_id}/versions", headers=admin)
+    assert versions.status_code == 200
+    snapshot = versions.json()[0]["snapshot"]
+    assert snapshot["model"]["config_id"] is None

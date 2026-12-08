@@ -7,7 +7,7 @@ protocol; the execution module owns persistence.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,6 +18,7 @@ from app.core.context import ContextEngine, ContextItem, ContextRequest, count_t
 from app.core.context.registry import get_context_inspector
 from app.core.contracts import (
     AgentSnapshot,
+    ChatImage,
     ChatMessage,
     EnvironmentDescriptor,
     EnvironmentGateway,
@@ -36,6 +37,7 @@ from app.core.logging import get_logger
 from app.modules.memory.service import MemoryService
 from app.modules.runtime.checkpoint import get_checkpointer
 from app.modules.runtime.context import (
+    MAX_TOOL_RESULT_CHARS_PER_PHASE,
     MEMORY_CONTEXT_TOKENS,
     AgentState,
     ExecutionSink,
@@ -44,6 +46,14 @@ from app.modules.runtime.context import (
     build_system_prompt,
     model_profile_from_resolver,
     render_memory_block,
+)
+from app.modules.runtime.execution_phase import (
+    EXECUTION_STRATEGIES,
+    PHASE_BUILD,
+    PHASE_PLAN,
+    PLAN_PHASE_PROMPT,
+    STRATEGY_DIRECT,
+    STRATEGY_PLAN_BUILD,
 )
 from app.modules.runtime.graph import build_agent_graph
 from app.modules.tool.builtin import with_baseline_tools
@@ -65,6 +75,7 @@ def _interrupt_payload(value: Any) -> dict[str, Any]:
     if isinstance(value, dict):
         return value
     return {}
+
 
 
 def _memory_hit_id(hit: Any) -> str:
@@ -130,6 +141,9 @@ class RuntimeService:
         verifier_gateway: VerifierGateway | None = None,
         environment_gateway: EnvironmentGateway | None = None,
         memory_gateway: MemoryService | None = None,
+        artifact_image_loader: (
+            Callable[[str, UserContext], Awaitable[ChatImage | None]] | None
+        ) = None,
     ) -> None:
         self.model_gateway = model_gateway
         self.tool_gateway = tool_gateway
@@ -140,6 +154,7 @@ class RuntimeService:
         self.verifier_gateway = verifier_gateway
         self.environment_gateway = environment_gateway
         self.memory_gateway = memory_gateway
+        self.artifact_image_loader = artifact_image_loader
         self._checkpointer = checkpointer
 
     async def _resolve_checkpointer(self) -> Any:
@@ -162,6 +177,121 @@ class RuntimeService:
             )
         except Exception as exc:  # noqa: BLE001 - bound skills must fail closed
             raise RuntimeError(f"skill resolution failed: {exc}") from exc
+
+    @staticmethod
+    def _image_format(mime_type: str) -> str:
+        value = (mime_type or "").strip().lower()
+        if value.startswith("image/"):
+            value = value[len("image/"):]
+        if value == "jpg":
+            value = "jpeg"
+        return value
+
+    async def _load_vision_images(
+        self,
+        artifact_ids: Sequence[str],
+        *,
+        user: UserContext,
+        resolved: Any,
+        settings: Any,
+        execution_id: str,
+    ) -> list[ChatImage]:
+        """Load bounded images for native vision models through the tool ACL.
+
+        Only artifact metadata reaches the event stream; returned images stay
+        on the in-memory chat messages handed to the model adapter.
+        """
+        if not settings.vision_enabled:
+            await self.sink.emit(
+                "vision_input_skipped",
+                {"reason": "vision_disabled", "count": len(artifact_ids)},
+            )
+            return []
+        if resolved is None or not bool(getattr(resolved, "supports_vision", False)):
+            await self.sink.emit(
+                "vision_input_skipped",
+                {"reason": "model_not_vision_capable", "count": len(artifact_ids)},
+            )
+            return []
+        if self.artifact_image_loader is None:
+            await self.sink.emit(
+                "vision_input_skipped",
+                {"reason": "loader_unavailable", "count": len(artifact_ids)},
+            )
+            return []
+        formats = {
+            self._image_format(fmt)
+            for fmt in (getattr(resolved, "vision_formats", None) or [])
+        }
+        limit = max(0, int(settings.vision_max_images))
+        max_bytes = max(0, int(settings.vision_image_max_mb)) * 1024 * 1024
+        selected: list[ChatImage] = []
+        skipped: list[dict[str, Any]] = []
+        for artifact_id in list(artifact_ids)[:limit]:
+            try:
+                image = await self.artifact_image_loader(artifact_id, user)
+            except Exception:  # noqa: BLE001 - one bad artifact must not block the run
+                logger.warning(
+                    "failed to load image artifact",
+                    extra={"execution_id": execution_id, "artifact_id": artifact_id},
+                )
+                skipped.append({"artifact_id": artifact_id, "reason": "load_failed"})
+                continue
+            if image is None:
+                skipped.append({"artifact_id": artifact_id, "reason": "unavailable"})
+                continue
+            image_format = self._image_format(image.mime_type)
+            if not image.mime_type.lower().startswith("image/") or (
+                formats and image_format not in formats
+            ):
+                skipped.append(
+                    {"artifact_id": artifact_id, "reason": "unsupported_format"}
+                )
+                continue
+            if max_bytes and image.size > max_bytes:
+                skipped.append({"artifact_id": artifact_id, "reason": "too_large"})
+                continue
+            if image.artifact_id is None:
+                image = image.model_copy(update={"artifact_id": artifact_id})
+            selected.append(image)
+        trigger_bytes = max(0, int(settings.vision_total_trigger_mb)) * 1024 * 1024
+        target_bytes = max(0, int(settings.vision_total_target_mb)) * 1024 * 1024
+        if trigger_bytes and selected:
+            total_bytes = sum(image.size for image in selected)
+            if total_bytes > trigger_bytes:
+                original_count = len(selected)
+                while selected and total_bytes > target_bytes:
+                    removed = selected.pop(0)
+                    total_bytes -= removed.size
+                await self.sink.emit(
+                    "vision_input_trimmed",
+                    {
+                        "removed": original_count - len(selected),
+                        "kept": len(selected),
+                        "bytes": total_bytes,
+                    },
+                )
+        if selected:
+            await self.sink.emit(
+                "vision_input",
+                {
+                    "count": len(selected),
+                    "artifacts": [
+                        {
+                            "artifact_id": image.artifact_id,
+                            "mime_type": image.mime_type,
+                            "size": image.size,
+                        }
+                        for image in selected
+                    ],
+                },
+            )
+        if skipped:
+            await self.sink.emit(
+                "vision_input_skipped",
+                {"count": len(skipped), "artifacts": skipped},
+            )
+        return selected
 
     def _graph(self, snapshot: AgentSnapshot, user: UserContext, checkpointer: Any, skills: list[SkillContext]):
         return build_agent_graph(
@@ -216,9 +346,11 @@ class RuntimeService:
         workspace_path: str | None = None,
         workspace_writable: bool = False,
         workspace_id: str | None = None,
+        artifact_ids: Sequence[str] = (),
     ) -> RuntimeResult:
         snapshot = with_baseline_tools(snapshot)
         settings = get_settings()
+        images: list[ChatImage] = []
         resolved_model: Any | None = None
         try:
             resolved_model = await self.model_gateway.resolve(snapshot.model.config_id)
@@ -227,7 +359,27 @@ class RuntimeService:
                 "failed to resolve model for context budget",
                 extra={"execution_id": execution_id},
             )
+        if artifact_ids:
+            images = await self._load_vision_images(
+                artifact_ids,
+                user=user,
+                resolved=resolved_model,
+                settings=settings,
+                execution_id=execution_id,
+            )
         profile = model_profile_from_resolver(resolved_model, snapshot, settings)
+        hard_input_tokens = max(
+            0,
+            profile.context_window
+            - profile.max_output_tokens
+            - profile.safety_margin,
+        )
+        # Keep tool output well below the input budget. The two-chars-per-token
+        # factor is deliberately conservative for mixed Chinese/code output.
+        tool_result_budget_chars = max(
+            4_000,
+            min(MAX_TOOL_RESULT_CHARS_PER_PHASE, hard_input_tokens * 2),
+        )
 
         memory_hits: list[Any] = []
         memory_context = ""
@@ -441,7 +593,30 @@ class RuntimeService:
             knowledge_chunks=filtered_chunks,
             knowledge_context_chars=settings.knowledge_context_chars,
             environment=environment,
+            images=images,
         )
+        strategy = (
+            snapshot.strategy
+            if snapshot.strategy in EXECUTION_STRATEGIES
+            else STRATEGY_DIRECT
+        )
+        phase = PHASE_PLAN if strategy == STRATEGY_PLAN_BUILD else PHASE_BUILD
+        execution_token_budget = (
+            None if snapshot.token_budget_auto else snapshot.token_budget
+        )
+        if phase == PHASE_PLAN:
+            # Keep the phase contract next to the system prompt, but do not
+            # mutate the agent-owned prompt text itself.
+            messages.insert(1, {"role": "system", "content": PLAN_PHASE_PROMPT})
+            await self.sink.emit(
+                "execution_phase_changed",
+                {
+                    "from": "start",
+                    "to": PHASE_PLAN,
+                    "reason": "strategy",
+                    "step": 0,
+                },
+            )
         await self.sink.emit(
             "context_budget_report",
             {
@@ -471,6 +646,10 @@ class RuntimeService:
             "max_iterations": int(
                 snapshot.max_iterations or settings.execution_max_iterations
             ),
+            "strategy": strategy,
+            "phase": phase,
+            "phase_start_steps": 0,
+            "plan_max_steps": int(snapshot.plan_max_steps or 3),
             "plan": plan,
             "stop_reason": None,
             "verification_status": None,
@@ -480,9 +659,18 @@ class RuntimeService:
             "workspace_path": workspace_path,
             "workspace_writable": bool(workspace_path) and workspace_writable,
             "tool_call_counts": {},
+            "tool_result_chars": 0,
+            "tool_result_budget_chars": tool_result_budget_chars,
+            "file_versions": {},
             "empty_response_attempts": 0,
             "empty_response_retry": False,
-            "token_budget": snapshot.token_budget,
+            "reasoning_effort_retry": False,
+            "model_retry_attempts": 0,
+            "model_timeout_retry_attempts": 0,
+            "context_compact_retry": False,
+            "length_continuations": 0,
+            "step_limit_finalizing": False,
+            "token_budget": execution_token_budget,
             "usage": {},
             "knowledge_citations": [
                 {
@@ -555,6 +743,10 @@ class RuntimeService:
             "workspace_writable": bool(workspace_path) and workspace_writable,
             "empty_response_attempts": 0,
             "empty_response_retry": False,
+            "reasoning_effort_retry": False,
+            "model_retry_attempts": 0,
+            "context_compact_retry": False,
+            "length_continuations": 0,
             "stop_reason": None,
         }
         if (extra_iterations or extra_tokens) and decision is None and interrupt_id is None:
@@ -676,6 +868,8 @@ class RuntimeService:
         config: dict[str, Any],
         snapshot: AgentSnapshot | None,
     ) -> int:
+        if snapshot is not None and snapshot.token_budget_auto:
+            return 0
         fallback = int(
             (snapshot.token_budget if snapshot else 0)
             or get_settings().execution_token_budget
@@ -704,6 +898,8 @@ class RuntimeService:
             "knowledge_citations": state.get("knowledge_citations") or [],
             "web_citations": state.get("web_citations") or [],
             "plan": state.get("plan") or [],
+            "strategy": state.get("strategy") or "direct",
+            "phase": state.get("phase") or "build",
             "verification": {
                 "status": verification_status or "skipped",
                 "attempts": state.get("verification_attempts", 0),
@@ -717,6 +913,10 @@ class RuntimeService:
                 "verification_failed",
                 "no_progress",
                 "token_budget",
+                "output_truncated",
+                "length",
+                "output_limit",
+                "reasoning_exhausted",
             }
         if state.get("token_budget"):
             output_payload["token_budget"] = int(state["token_budget"])
@@ -788,6 +988,50 @@ class RuntimeService:
                 output_payload=output_payload,
                 usage=usage,
                 error="模型未返回有效回答；本轮未完成，可继续发送下一条消息。",
+            )
+        if stop_reason == "output_truncated":
+            return RuntimeResult(
+                status="incomplete",
+                output_text=str(final_output) if final_output else None,
+                output_payload=output_payload,
+                usage=usage,
+                error=(
+                    "工具参数被 max_tokens 截断，平台未执行该调用；"
+                    "请重试或改用分块写入工作区后生成文件。"
+                ),
+            )
+        if stop_reason == "output_limit":
+            return RuntimeResult(
+                status="incomplete",
+                output_text=str(final_output) if final_output else None,
+                output_payload=output_payload,
+                usage=usage,
+                error=(
+                    "模型连续达到输出上限，已用完两次续接；"
+                    "请拆分任务或降低 reasoning effort 后重试。"
+                ),
+            )
+        if stop_reason == "reasoning_exhausted":
+            return RuntimeResult(
+                status="incomplete",
+                output_text=str(final_output) if final_output else None,
+                output_payload=output_payload,
+                usage=usage,
+                error=(
+                    "模型把全部输出预算用于内部推理，没有产生正文或工具调用；"
+                    "请降低 reasoning effort、换用非推理模型，或拆分任务后重试。"
+                ),
+            )
+        if stop_reason == "length":
+            return RuntimeResult(
+                status="incomplete",
+                output_text=str(final_output) if final_output else None,
+                output_payload=output_payload,
+                usage=usage,
+                error=(
+                    "模型输出达到 max_tokens 上限，回答或工具调用可能不完整；"
+                    "本轮标记为未完成，可缩小任务或提高输出预算后重试。"
+                ),
             )
         if final_output is None:
             return RuntimeResult(

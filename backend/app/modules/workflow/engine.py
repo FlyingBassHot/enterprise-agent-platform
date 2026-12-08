@@ -44,6 +44,7 @@ from app.modules.runtime.context import (
     to_chat_messages,
     truncate_tool_output,
 )
+from app.modules.runtime.file_guard import GuardedToolGateway
 from app.modules.workflow.schemas import WorkflowNode, WorkflowSnapshot
 
 if TYPE_CHECKING:
@@ -106,6 +107,7 @@ class WorkflowState(TypedDict, total=False):
     node_outputs: dict[str, Any]
     node_payloads: dict[str, dict[str, Any]]
     last_step_output: Any
+    file_versions: dict[str, str]
 
 
 @dataclass(slots=True)
@@ -679,7 +681,7 @@ class _WorkflowExecutor:
             0,
             profile.context_window
             - profile.max_output_tokens
-            - profile.safety_margin,
+            - max(profile.reserve_tokens, profile.safety_margin),
         )
 
         for _ in range(max_iterations):
@@ -714,7 +716,7 @@ class _WorkflowExecutor:
                     messages=call_messages,
                     tools=tools,
                     temperature=snapshot.model.temperature,
-                    max_tokens=snapshot.model.max_tokens,
+                    max_tokens=None,
                     timeout_seconds=timeout_seconds,
                 ),
             )
@@ -1773,6 +1775,14 @@ class _WorkflowExecutor:
 
         async def run(state: WorkflowState) -> dict[str, Any]:
             started = time.perf_counter()
+            guard = (
+                self.tool_gateway
+                if isinstance(self.tool_gateway, GuardedToolGateway)
+                else None
+            )
+            if guard is not None:
+                # The checkpoint is the source of truth across a resume.
+                guard.set_versions(state.get("file_versions") or {})
             await self.sink.emit(
                 "workflow_node_started",
                 {
@@ -1852,6 +1862,8 @@ class _WorkflowExecutor:
                 "last_step_output": output,
                 "error": None,
             }
+            if guard is not None:
+                update["file_versions"] = guard.export_versions()
             if outcome.usage is not None:
                 update["usage"] = outcome.usage
             if outcome.last_condition is not None:

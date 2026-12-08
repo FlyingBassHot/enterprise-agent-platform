@@ -28,15 +28,49 @@ class ToolCall(BaseModel):
         return json.dumps(self.arguments, ensure_ascii=False, default=str)
 
 
+class ChatImage(BaseModel):
+    """One image attached to a chat message for native vision models.
+
+    ``url`` is normally a bounded ``data:`` URI built by the runtime from an
+    artifact the executing user is allowed to read. It is intentially kept on
+    an object that is never persisted in graph state or event payloads.
+    """
+
+    url: str
+    mime_type: str = ""
+    artifact_id: str | None = None
+    filename: str = ""
+    size: int = 0
+    # True means ``url`` is Fernet ciphertext while the message sits in a
+    # LangGraph checkpoint. Runtime decrypts it only for the provider call.
+    encrypted: bool = False
+
+
 class ChatMessage(BaseModel):
     role: Literal["system", "user", "assistant", "tool"]
     content: str = ""
+    # Native image parts. Empty for every existing string-only message, so
+    # providers keep emitting the historic string content unchanged.
+    images: list[ChatImage] = Field(default_factory=list)
     tool_calls: list[ToolCall] = Field(default_factory=list)
     tool_call_id: str | None = None
     name: str | None = None
 
+    def _content_blocks(self) -> list[dict[str, Any]]:
+        blocks: list[dict[str, Any]] = []
+        if self.content:
+            blocks.append({"type": "text", "text": self.content})
+        for image in self.images:
+            if image.encrypted:
+                raise ValueError("encrypted image must be decrypted before provider use")
+            blocks.append({"type": "image_url", "image_url": {"url": image.url}})
+        return blocks
+
     def to_provider(self) -> dict[str, Any]:
-        data: dict[str, Any] = {"role": self.role, "content": self.content or ""}
+        if self.images:
+            data: dict[str, Any] = {"role": self.role, "content": self._content_blocks()}
+        else:
+            data = {"role": self.role, "content": self.content or ""}
         if self.tool_calls:
             data["tool_calls"] = [
                 {
@@ -49,7 +83,8 @@ class ChatMessage(BaseModel):
                 }
                 for call in self.tool_calls
             ]
-            data["content"] = self.content or None
+            if not self.images:
+                data["content"] = self.content or None
         if self.tool_call_id:
             data["tool_call_id"] = self.tool_call_id
         if self.name:
@@ -83,6 +118,9 @@ class ChatResult(BaseModel):
     message: ChatMessage
     finish_reason: str = "stop"
     usage: Usage = Field(default_factory=Usage)
+    # Provider reasoning captured from non-streaming responses. Kept out of
+    # ``message.content`` so it can never be mistaken for an assistant answer.
+    reasoning: str = ""
 
 
 class ModelStreamEvent(BaseModel):
@@ -93,7 +131,7 @@ class ModelStreamEvent(BaseModel):
     kind=done       -> finish_reason + usage
     """
 
-    kind: Literal["delta", "tool_call", "done"]
+    kind: Literal["delta", "thinking", "tool_call", "done"]
     content: str = ""
     tool_call: ToolCall | None = None
     finish_reason: str = "stop"
@@ -110,8 +148,19 @@ class ModelConfigResolver(BaseModel):
     base_url: str | None = None
     supports_tools: bool = True
     supports_streaming: bool = True
+    supports_vision: bool = False
+    vision_formats: list[str] = Field(
+        default_factory=lambda: ["png", "jpeg", "webp", "gif"]
+    )
+    supports_reasoning: bool = False
+    reasoning_efforts: list[str] = Field(default_factory=list)
+    reasoning_field: str = "reasoning_content"
+    thinking_format: str = "none"
+    thinking_budget_field: str = ""
     temperature: float = 0.2
-    max_tokens: int = 2048
+    max_tokens: int = 8192
+    context_window: int | None = None
+    reserve_tokens: int | None = None
     top_p: float = 1.0
     extra: dict[str, Any] = Field(default_factory=dict)
 
@@ -125,6 +174,8 @@ class ModelGateway(Protocol):
         tools: Sequence[ToolSpec] = (),
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+        thinking_budget_tokens: int | None = None,
         execution_id: str | None = None,
     ) -> ChatResult: ...
 
@@ -136,6 +187,8 @@ class ModelGateway(Protocol):
         tools: Sequence[ToolSpec] = (),
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+        thinking_budget_tokens: int | None = None,
         execution_id: str | None = None,
     ) -> AsyncIterator[ModelStreamEvent]: ...
 
@@ -173,8 +226,12 @@ class UserContext(BaseModel):
 class AgentModelSettings(BaseModel):
     config_id: str | None = None
     temperature: float = 0.2
-    max_tokens: int = 2048
+    # Kept out of the Agent snapshot; the model config owns max_tokens.
     top_p: float = 1.0
+    # auto keeps provider/default behavior (and phase defaults only for
+    # plan_build); explicit levels apply to Build/Verify.
+    thinking_level: str = "auto"
+    thinking_budget_tokens: int | None = None
 
 
 class AgentSnapshot(BaseModel):
@@ -186,6 +243,10 @@ class AgentSnapshot(BaseModel):
     version: int
     owner_id: str
     mode: str = "agent"
+    # direct preserves the pre-phase loop; plan_build uses a read-only Plan
+    # phase before the normal Build loop and verifier.
+    strategy: str = "direct"
+    plan_max_steps: int = 3
     model: AgentModelSettings = Field(default_factory=AgentModelSettings)
     system_prompt: str = "You are a helpful enterprise assistant."
     task_prompt: str = ""
@@ -208,6 +269,10 @@ class AgentSnapshot(BaseModel):
     verification_require_citations: bool = False
     verification_max_retries: int = 1
     token_budget: int | None = None
+    # OpenCode-style default: no fixed execution-wide token cap. Existing
+    # snapshots without this field are treated as automatic, so legacy
+    # platform defaults do not silently stop long but healthy runs.
+    token_budget_auto: bool = True
     workflow_id: str | None = None
     workflow_version_id: str | None = None
     required_permissions: list[str] = Field(default_factory=list)

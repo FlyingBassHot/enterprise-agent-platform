@@ -172,14 +172,27 @@ async def write_file_tool(arguments: dict[str, Any], ctx: ToolContext) -> dict[s
     data = content.encode("utf-8")
     if len(data) > MAX_WRITE_BYTES:
         raise ToolError(f"内容超过写入上限 {MAX_WRITE_BYTES} 字节")
+    append = bool(arguments.get("append", False))
     existed = target.exists()
+    if append and existed:
+        existing_size = target.stat().st_size
+        if existing_size + len(data) > MAX_WRITE_BYTES:
+            raise ToolError(f"追加后文件超过写入上限 {MAX_WRITE_BYTES} 字节")
     target.parent.mkdir(parents=True, exist_ok=True)
-    await asyncio.to_thread(target.write_bytes, data)
+    if append:
+        def _append_bytes() -> None:
+            with target.open("ab") as handle:
+                handle.write(data)
+
+        await asyncio.to_thread(_append_bytes)
+    else:
+        await asyncio.to_thread(target.write_bytes, data)
     await asyncio.to_thread(_adopt_ownership, target, root)
     return {
         "path": relative.as_posix(),
-        "size": len(data),
+        "size": target.stat().st_size,
         "created": not existed,
+        "appended": append,
     }
 
 

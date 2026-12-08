@@ -101,3 +101,132 @@ async def test_developer_cannot_change_model_providers(
         },
     )
     assert forbidden.status_code == 403
+
+
+async def test_model_capabilities_round_trip_and_budget_validation(
+    client: AsyncClient, admin: dict[str, str]
+) -> None:
+    provider = await client.post(
+        "/api/v1/model-providers",
+        headers=admin,
+        json={"name": "capability-provider", "provider_type": "mock"},
+    )
+    assert provider.status_code == 201, provider.text
+    provider_id = provider.json()["id"]
+
+    config = await client.post(
+        "/api/v1/model-configs",
+        headers=admin,
+        json={
+            "name": "capability-model",
+            "provider_id": provider_id,
+            "model_name": "mock-agent",
+            "params": {"temperature": 0.2, "max_tokens": 4096, "top_p": 1},
+            "capabilities": {
+                "context_window": 65536,
+                "max_output_tokens": 4096,
+                "reserve_tokens": 8192,
+                "supports_reasoning": True,
+                "reasoning_efforts": ["low", "high"],
+                "reasoning_field": "reasoning_content",
+                "thinking_format": "reasoning_content",
+            },
+        },
+    )
+    assert config.status_code == 201, config.text
+    capabilities = config.json()["capabilities"]
+    assert capabilities["context_window"] == 65536
+    assert capabilities["reserve_tokens"] == 8192
+    assert capabilities["supports_reasoning"] is True
+    assert capabilities["reasoning_efforts"] == ["low", "high"]
+
+    invalid = await client.post(
+        "/api/v1/model-configs",
+        headers=admin,
+        json={
+            "name": "invalid-budget-model",
+            "provider_id": provider_id,
+            "model_name": "mock-agent",
+            "params": {"max_tokens": 4096},
+            "capabilities": {"context_window": 4096},
+        },
+    )
+    assert invalid.status_code == 422, invalid.text
+
+    invalid_reserve = await client.post(
+        "/api/v1/model-configs",
+        headers=admin,
+        json={
+            "name": "invalid-reserve-model",
+            "provider_id": provider_id,
+            "model_name": "mock-agent",
+            "params": {"max_tokens": 8192},
+            "capabilities": {"context_window": 32768, "reserve_tokens": 30000},
+        },
+    )
+    assert invalid_reserve.status_code == 422, invalid_reserve.text
+
+
+async def test_auto_output_limit_uses_context_fallback(
+    client: AsyncClient, admin: dict[str, str], db
+) -> None:
+    from app.modules.model.service import ModelService
+
+    provider = await client.post(
+        "/api/v1/model-providers",
+        headers=admin,
+        json={"name": "auto-output-provider", "provider_type": "mock"},
+    )
+    assert provider.status_code == 201, provider.text
+    provider_id = provider.json()["id"]
+
+    config = await client.post(
+        "/api/v1/model-configs",
+        headers=admin,
+        json={
+            "name": "auto-output-model",
+            "provider_id": provider_id,
+            "model_name": "mock-agent",
+            "params": {"max_tokens": 16384},
+            "capabilities": {"context_window": 65536},
+        },
+    )
+    assert config.status_code == 201, config.text
+    resolved = await ModelService(db).resolve(config.json()["id"])
+    assert resolved.max_tokens == 32000
+
+    capped = await client.post(
+        "/api/v1/model-configs",
+        headers=admin,
+        json={
+            "name": "capped-output-model",
+            "provider_id": provider_id,
+            "model_name": "mock-agent",
+            "params": {"max_tokens": 16384},
+            "capabilities": {
+                "context_window": 65536,
+                "max_output_tokens": 4096,
+            },
+        },
+    )
+    assert capped.status_code == 201, capped.text
+    resolved_capped = await ModelService(db).resolve(capped.json()["id"])
+    assert resolved_capped.max_tokens == 4096
+
+    fixed = await client.post(
+        "/api/v1/model-configs",
+        headers=admin,
+        json={
+            "name": "fixed-output-model",
+            "provider_id": provider_id,
+            "model_name": "mock-agent",
+            "params": {"max_tokens": 16384},
+            "capabilities": {
+                "context_window": 65536,
+                "auto_output_limit": False,
+            },
+        },
+    )
+    assert fixed.status_code == 201, fixed.text
+    resolved_fixed = await ModelService(db).resolve(fixed.json()["id"])
+    assert resolved_fixed.max_tokens == 16384

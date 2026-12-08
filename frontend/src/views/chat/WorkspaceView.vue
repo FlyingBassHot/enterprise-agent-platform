@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowLeft, Link, Promotion, Refresh, Upload } from '@element-plus/icons-vue'
@@ -7,7 +7,14 @@ import MessageBubble from '@/components/MessageBubble.vue'
 import ArtifactCard from '@/components/artifacts/ArtifactCard.vue'
 import ArtifactViewer from '@/components/artifacts/ArtifactViewer.vue'
 import AgentThinkingPanel from '@/components/AgentThinkingPanel.vue'
-import type { ThinkingStep } from '@/components/thinking'
+import {
+  appendReasoning,
+  createReasoningState,
+  finishReasoningSegment,
+  resetReasoningState,
+  stopReasoning,
+  type ThinkingStep,
+} from '@/components/thinking'
 import ApprovalDialog from '@/components/ApprovalDialog.vue'
 import KnowledgeCitations from '@/components/KnowledgeCitations.vue'
 import WebCitations from '@/components/WebCitations.vue'
@@ -20,6 +27,7 @@ import {
   approvalsApi,
   artifactsApi,
   executionsApi,
+  modelsApi,
   workspaceApi,
 } from '@/api/platform'
 import { useExecutionStream, type ExecutionEventDto } from '@/composables/useExecutionStream'
@@ -27,6 +35,7 @@ import { useAuthStore } from '@/stores/auth'
 import type {
   ApprovalInfo,
   ArtifactInfo,
+  AvailableModel,
   ConversationInfo,
   ExecutionDetail,
   ExecutionInfo,
@@ -78,6 +87,8 @@ const agentId = computed(() => String(route.params.agentId || ''))
 const agents = ref<WorkspaceAgentInfo[]>([])
 const agentsLoading = ref(false)
 const agentsError = ref('')
+const availableModels = ref<AvailableModel[]>([])
+const selectedModelId = ref('')
 
 const conversations = ref<ConversationInfo[]>([])
 const conversationsLoading = ref(false)
@@ -119,6 +130,8 @@ const executionDetail = ref<ExecutionDetail | null>(null)
 const liveStatus = ref('')
 const thinkingSteps = ref<ThinkingStep[]>([])
 const thinkingHint = ref('')
+const reasoning = reactive(createReasoningState())
+const answering = ref(false)
 const liveUsage = ref<Record<string, number>>({})
 const liveApprovals = ref<LiveApproval[]>([])
 const knowledgeCitations = ref<KnowledgeCitation[]>([])
@@ -204,8 +217,19 @@ const status = computed(
 
 const isActive = computed(() => Boolean(execution.value) && ACTIVE_STATUSES.includes(status.value))
 const hasThinking = computed(
-  () => thinkingSteps.value.length > 0 || isActive.value || Object.keys(liveUsage.value).length > 0,
+  () =>
+    thinkingSteps.value.length > 0 ||
+    reasoning.text.length > 0 ||
+    isActive.value ||
+    Object.keys(liveUsage.value).length > 0,
 )
+
+/** Attach the thinking panel directly above the run's answer, DeepSeek-style. */
+const thinkingAnchorId = computed(() => {
+  if (!hasThinking.value) return ''
+  const last = messages.value[messages.value.length - 1]
+  return last && last.role === 'assistant' ? last.id : ''
+})
 
 const canDecide = computed(() => {
   if (!auth.has('approvals:write')) return false
@@ -302,6 +326,15 @@ function usageFrom(value: unknown): Record<string, number> {
 
 function mergeUsage(target: Record<string, number>, value: unknown): void {
   for (const [key, parsed] of Object.entries(usageFrom(value))) target[key] = parsed
+}
+
+async function loadAvailableModels() {
+  try {
+    availableModels.value = await modelsApi.available()
+  } catch {
+    // The selector is optional; an Agent-specific model remains the default.
+    availableModels.value = []
+  }
 }
 
 async function loadAgents() {
@@ -561,6 +594,8 @@ function resetLiveState() {
   appliedSeq = 0
   thinkingSteps.value = []
   thinkingHint.value = ''
+  resetReasoningState(reasoning)
+  answering.value = false
   liveUsage.value = {}
   liveApprovals.value = []
   knowledgeCitations.value = []
@@ -1032,6 +1067,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_started':
       liveStatus.value = 'running'
       thinkingHint.value = '正在理解你的问题…'
+      reasoning.stopped = false
       if (!thinkingSteps.value.some((item) => item.id === 'thinking')) {
         thinkingSteps.value.push({
           id: 'thinking',
@@ -1041,9 +1077,24 @@ function handleStreamEvent(event: ExecutionEventDto) {
         })
       }
       break
+    case 'model_thinking_delta': {
+      const content = String(payload.content ?? '')
+      if (!content) break
+      appendReasoning(reasoning, content)
+      break
+    }
+    case 'model_thinking_completed': {
+      const duration = Number(payload.duration_ms)
+      finishReasoningSegment(
+        reasoning,
+        Number.isFinite(duration) ? duration : undefined,
+      )
+      break
+    }
     case 'message_delta': {
       const delta = String(payload.delta ?? payload.content ?? '')
       if (!delta) break
+      answering.value = true
       thinkingHint.value = '正在生成回答…'
       const thinking = thinkingSteps.value.find((item) => item.id === 'thinking')
       if (thinking) thinking.title = '正在生成回答…'
@@ -1064,7 +1115,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
       const maxTokens = payload.max_tokens ? `（max_tokens=${payload.max_tokens}）` : ''
       outputWarning.value = hint
         ? `${hint}${maxTokens}`
-        : `模型输出达到上限${maxTokens}，工具参数或正文可能被截断。请提高 Agent 的 max_tokens 或缩小内容后重试。`
+        : `模型输出达到上限${maxTokens}，工具参数或正文可能被截断。请在模型管理中提高 max_tokens 或缩小内容后重试。`
       break
     }
     case 'model_empty_response':
@@ -1132,6 +1183,8 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_completed': {
       stopDraftStreaming()
       thinkingHint.value = ''
+      finishReasoningSegment(reasoning)
+      reasoning.stopped = false
       markThinkingSteps('success')
       mergeUsage(liveUsage.value, payload.usage)
       const output = String(payload.output ?? '')
@@ -1156,11 +1209,38 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_incomplete': {
       stopDraftStreaming()
       thinkingHint.value = ''
+      stopReasoning(reasoning)
       markThinkingSteps('failed')
       mergeUsage(liveUsage.value, payload.usage)
       const stopReason = String(payload.stop_reason || '')
-      if (stopReason === 'empty_response' && !chatError.value) {
-        chatError.value = '模型未返回有效回答；本轮未完成，可直接发送下一条消息继续。'
+      const payloadError = String(payload.error || '')
+      const output = String(payload.output || '')
+      if (output && !messages.value.some((item) => item.role === 'assistant')) {
+        messages.value.push({
+          id: `local-assistant-${Date.now()}`,
+          role: 'assistant',
+          content: output,
+          created_at: new Date().toISOString(),
+        })
+      }
+      if (!chatError.value) {
+        if (payloadError) chatError.value = payloadError
+        else if (stopReason === 'empty_response')
+          chatError.value = '模型未返回有效回答；本轮未完成，可直接发送下一条消息继续。'
+        else if (stopReason === 'reasoning_exhausted')
+          chatError.value =
+            '模型把输出预算用于内部推理，没有产生正文或工具调用；请降低 reasoning effort 或换用非推理模型。'
+        else if (stopReason === 'output_limit')
+          chatError.value =
+            '模型连续达到输出上限，已用完两次续接；请拆分任务或降低 reasoning effort 后重试。'
+        else if (stopReason === 'output_truncated')
+          chatError.value =
+            '模型输出或工具参数被截断，平台已停止本轮；请拆分任务或改用分块写入工作区后重试。'
+        else if (stopReason === 'phase_token_budget')
+          chatError.value = '当前阶段 token 预算已用完；请提高预算或拆分任务后重试。'
+        else if (stopReason)
+          chatError.value = `本轮未完成（${stopReason}），可继续发送下一条消息。`
+        else chatError.value = '本轮未完成，可继续发送下一条消息。'
       }
       if (execution.value) {
         execution.value = {
@@ -1176,6 +1256,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_failed': {
       stopDraftStreaming()
       thinkingHint.value = ''
+      stopReasoning(reasoning)
       markThinkingSteps('failed')
       chatError.value = String(payload.error || '执行失败')
       liveStatus.value = 'failed'
@@ -1185,6 +1266,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_cancelled':
       stopDraftStreaming()
       thinkingHint.value = ''
+      stopReasoning(reasoning)
       markThinkingSteps('failed')
       liveStatus.value = 'cancelled'
       void finalizeExecution('cancelled')
@@ -1233,6 +1315,7 @@ async function send() {
       root_id: requestRootId || null,
       input: text,
       conversation_id: requestConversationId || null,
+      model_config_id: selectedModelId.value || null,
       artifact_ids: artifactIds,
     })
     if (requestAgentId !== agentId.value) return
@@ -1508,11 +1591,42 @@ const totalContentLength = computed(() =>
   messages.value.reduce((total, item) => total + item.content.length, 0),
 )
 
-watch([() => messages.value.length, totalContentLength], async () => {
+const chatAtBottom = ref(true)
+const NEAR_BOTTOM = 80
+
+function syncChatPosition(): void {
+  const element = chatScroll.value
+  if (!element) return
+  chatAtBottom.value =
+    element.scrollHeight - element.scrollTop - element.clientHeight <= NEAR_BOTTOM
+}
+
+async function scrollChatToBottom(): Promise<void> {
   await nextTick()
   const element = chatScroll.value
-  if (element) element.scrollTop = element.scrollHeight
+  if (!element) return
+  element.scrollTop = element.scrollHeight
+  chatAtBottom.value = true
+}
+
+watch(
+  () => messages.value.length,
+  () => {
+    chatAtBottom.value = true
+    void scrollChatToBottom()
+  },
+)
+
+watch(totalContentLength, () => {
+  if (chatAtBottom.value) void scrollChatToBottom()
 })
+
+watch(
+  () => reasoning.text.length,
+  () => {
+    if (chatAtBottom.value) void scrollChatToBottom()
+  },
+)
 
 watch(
   () => route.params.agentId,
@@ -1529,6 +1643,7 @@ watch(
     previewFile.value = null
     closeArtifact()
     conversationArtifacts.value = []
+    selectedModelId.value = ''
     await loadAgents()
     if (selectedAgent.value) {
       await loadConversations()
@@ -1549,6 +1664,7 @@ watch(
 )
 
 onMounted(async () => {
+  void loadAvailableModels()
   await loadAgents()
   if (selectedAgent.value) {
     await loadConversations()
@@ -1686,7 +1802,12 @@ onMounted(async () => {
           {{ outputWarning }}
         </el-alert>
 
-        <div ref="chatScroll" v-loading="messagesLoading" class="chat-scroll">
+        <div
+          ref="chatScroll"
+          v-loading="messagesLoading"
+          class="chat-scroll"
+          @scroll.passive="syncChatPosition"
+        >
           <div v-if="agentUnavailable" class="empty-agents">
             <el-empty
               :description="
@@ -1713,9 +1834,18 @@ onMounted(async () => {
               </div>
             </div>
 
+            <template v-for="message in messages" :key="message.id">
+              <AgentThinkingPanel
+                v-if="thinkingAnchorId === message.id"
+                :steps="thinkingSteps"
+                :running="isActive"
+                :hint="thinkingHint"
+                :usage="liveUsage"
+                :reasoning="reasoning"
+                :answering="answering"
+              />
+
             <MessageBubble
-              v-for="message in messages"
-              :key="message.id"
               :role="message.role"
               :content="message.content"
               :created-at="message.created_at"
@@ -1754,6 +1884,17 @@ onMounted(async () => {
                 </el-button>
               </template>
             </MessageBubble>
+            </template>
+
+            <AgentThinkingPanel
+              v-if="hasThinking && !thinkingAnchorId"
+              :steps="thinkingSteps"
+              :running="isActive"
+              :hint="thinkingHint"
+              :usage="liveUsage"
+              :reasoning="reasoning"
+              :answering="answering"
+            />
 
             <KnowledgeCitations
               v-if="knowledgeCitations.length"
@@ -1767,14 +1908,6 @@ onMounted(async () => {
               :citations="webCitations"
               title="网页引用"
               compact
-            />
-
-            <AgentThinkingPanel
-              v-if="hasThinking"
-              :steps="thinkingSteps"
-              :running="isActive"
-              :hint="thinkingHint"
-              :usage="liveUsage"
             />
 
             <div v-if="dialogApproval && !approvalDialogVisible" class="approval-prompt">
@@ -1818,6 +1951,25 @@ onMounted(async () => {
           />
           <div class="composer-actions">
             <div class="composer-left">
+              <el-select
+                v-if="availableModels.length"
+                v-model="selectedModelId"
+                class="model-select"
+                size="small"
+                clearable
+                placeholder="Agent 默认模型"
+                :disabled="isActive || sending"
+              >
+                <el-option
+                  v-for="model in availableModels"
+                  :key="model.id"
+                  :label="model.display_name || model.name"
+                  :value="model.id"
+                >
+                  <span>{{ model.display_name || model.name }}</span>
+                  <span class="model-option-meta">{{ model.provider_type }} · {{ model.model_name }}</span>
+                </el-option>
+              </el-select>
               <input
                 ref="fileInput"
                 type="file"
@@ -2266,8 +2418,19 @@ onMounted(async () => {
 .composer-left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
+}
+
+.model-select {
+  width: 168px;
+}
+
+.model-option-meta {
+  float: right;
+  margin-left: 18px;
+  color: var(--app-muted);
+  font-size: 11px;
 }
 
 .hidden-input {

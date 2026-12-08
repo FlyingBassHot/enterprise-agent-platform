@@ -103,14 +103,15 @@ function describeError(value: unknown): string {
 }
 
 function modelLabel(agent: AgentInfo): string {
-  const configId = agent.draft_config.model.config_id
+  const configId = agent.draft_config.model?.config_id
+  if (!configId) return '对话时选择'
   const config = modelMap.value.get(configId)
   return config ? config.name : shortId(configId, 10)
 }
 
 function modelHint(agent: AgentInfo): string {
   const model = agent.draft_config.model
-  return `T ${model.temperature} · ${model.max_tokens} tokens`
+  return model ? `T ${model.temperature}` : '按对话模型'
 }
 
 async function load() {

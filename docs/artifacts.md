@@ -13,7 +13,7 @@ Agent Runtime
   └─ 基线工具 create_artifact
         └─ ArtifactManager
               ├─ 按格式校验 JSON content（generators/base.py）
-              ├─ 平台生成器：md / html / docx / pdf / xlsx
+              ├─ 平台生成器：md / html / docx / pdf / xlsx / csv / json，文档支持内置图表 / csv / json
               ├─ LocalFileStorage（临时文件 → 原子 promote → ready）
               └─ 元数据 + artifact_created / artifact_completed / artifact_failed
 前端
@@ -48,6 +48,8 @@ Agent Runtime
 | html | `{html}` |
 | docx / pdf | `{title, subtitle?, author?, sections:[{heading?, body?, bullets?, table?:{headers, rows}, image?:{data(base64), mime?, caption?, width_inches?}}], footer?}` |
 | xlsx | `{title?, sheets:[{name, columns?:[{header,width?}], rows:[[cell]], freeze_header?}]}` |
+| csv | `{headers:[string], rows:[[string|number|boolean|null]]}` |
+| json | `{value: any JSON value}` |
 
 XLSX 单元格为字符串/数字/布尔值，或 `{value, type: text|number|boolean|formula, bold?, italic?, fill?, number_format?}`。
 公式必须以 `=` 开头，并拒绝外部工作簿引用以及 `WEBSERVICE`、`HYPERLINK`、`DDE`、`EXEC` 等危险函数；
@@ -97,7 +99,7 @@ model_output_truncated {finish_reason, max_tokens, completion_tokens, tool_names
 ```
 
 `model_output_truncated` 在模型输出达到 `max_tokens`、或工具参数不是完整 JSON（通常由截断导致）时发出。
-前端显示可关闭的“模型输出被截断”警告；工具错误也会提示提高 Agent 的 `max_tokens` 或缩小文件内容，
+前端显示可关闭的“模型输出被截断”警告；工具错误也会提示提高模型管理中的 `max_tokens` 或缩小文件内容，
 而不是只报 `'filename' is a required property`。
 
 文件卡片只由这些后端事件或历史会话的 artifact 列表创建，不从模型回复文本里正则识别文件名。

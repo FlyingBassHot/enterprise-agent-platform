@@ -60,7 +60,6 @@ def agent_config(
         "model": {
             "config_id": model_config_id,
             "temperature": 0.2,
-            "max_tokens": 2048,
             "top_p": 1.0,
         },
         "prompt": {

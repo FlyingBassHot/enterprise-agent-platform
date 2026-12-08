@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from app.core.config import get_settings
 from app.core.contracts import (
     AgentLoader,
     AgentSnapshot,
+    ChatImage,
     ChatMessage,
     KnowledgeGateway,
     ModelGateway,
@@ -40,6 +42,7 @@ from app.modules.execution.artifact_manager import (
     STATUS_GENERATING,
     STATUS_PENDING,
 )
+from app.modules.execution.artifacts import read_artifact_for_tool
 from app.modules.execution.environments import ArtifactWorkspace
 from app.modules.execution.events import ExecutionEventBroker, ExecutionEventSink, get_broker
 from app.modules.execution.models import (
@@ -53,6 +56,7 @@ from app.modules.execution.repository import ExecutionRepository
 from app.modules.execution.scheduler import configure_scheduler, get_scheduler
 from app.modules.execution.schemas import (
     ApprovalOut,
+    CompactionEntryOut,
     ConversationCreate,
     ConversationOut,
     ExecutionCreate,
@@ -554,6 +558,35 @@ class ExecutionService:
 
     # ------------------------------------------------------------------ artifacts
 
+    async def _load_chat_image(
+        self, artifact_id: str, user: UserContext
+    ) -> ChatImage | None:
+        """Build one bounded vision input through the tool ACL.
+
+        Returns ``None`` for anything the model cannot safely receive; the
+        runtime records only the skip reason. Image bytes never leave this
+        method except inside the returned in-memory data URI.
+        """
+        try:
+            info, data = await read_artifact_for_tool(artifact_id, user)
+        except Exception:  # noqa: BLE001 - one artifact must not block the run
+            logger.warning("failed to read image artifact %s", artifact_id)
+            return None
+        content_type = (info.content_type or "").strip().lower()
+        if not content_type.startswith("image/"):
+            return None
+        max_bytes = max(0, int(get_settings().vision_image_max_mb)) * 1024 * 1024
+        if not data or (max_bytes and len(data) > max_bytes):
+            return None
+        encoded = base64.b64encode(data).decode("ascii")
+        return ChatImage(
+            url=f"data:{content_type};base64,{encoded}",
+            mime_type=content_type,
+            artifact_id=info.id,
+            filename=info.filename,
+            size=len(data),
+        )
+
     async def _load_attachments(
         self, actor: UserContext, artifact_ids: Sequence[str]
     ) -> list[dict[str, str]]:
@@ -785,11 +818,17 @@ class ExecutionService:
             token_usage={},
         )
         await self.repo.create_execution(execution)
-        await self.repo.add_message(
+        user_message = await self.repo.add_message(
             conversation_id=conversation.id,
             role="user",
             content=user_text,
             execution_id=execution_id,
+        )
+        await self.repo.bind_user_attachments(
+            artifact_ids=payload.artifact_ids,
+            conversation_id=conversation.id,
+            execution_id=execution_id,
+            message_id=user_message.id,
         )
         await self.db.commit()
 
@@ -866,6 +905,15 @@ class ExecutionService:
         await self._require_execution_read(actor, execution)
         rows = await self.repo.list_events(execution_id, after_seq=after_seq, limit=limit)
         return [ExecutionEventOut.model_validate(row) for row in rows]
+
+    async def list_compactions(
+        self, actor: UserContext, execution_id: str
+    ) -> list[CompactionEntryOut]:
+        self._require(actor, "executions:read")
+        execution = await self._load_execution(execution_id)
+        await self._require_execution_read(actor, execution)
+        rows = await self.repo.list_compactions(execution_id)
+        return [CompactionEntryOut.model_validate(row) for row in rows]
 
     # --------------------------------------------------------------- cancel/resume
 
@@ -1424,7 +1472,11 @@ class ExecutionService:
                 if workflow_snapshot is not None:
                     conversation_name = workflow_snapshot.workflow_name
                     from app.modules.workflow.executor import WorkflowRuntime
+                    from app.modules.workspace.service import WorkspaceService
 
+                    workspace = await WorkspaceService(
+                        self.db
+                    ).resolve_execution_workspace(actor, execution_id)
                     runtime = WorkflowRuntime(
                         model_gateway=model_gateway,
                         tool_gateway=tool_gateway,
@@ -1433,6 +1485,7 @@ class ExecutionService:
                         agent_loader=loader,
                         sink=sink,
                         checkpointer=self._checkpointer,
+                        workspace_path=workspace.path,
                     )
                     if mode == "start":
                         result = await runtime.run(
@@ -1476,6 +1529,7 @@ class ExecutionService:
                             self._environment_gateway or ArtifactWorkspace(self.db)
                         ),
                         memory_gateway=MemoryService(self.session_factory),
+                        artifact_image_loader=self._load_chat_image,
                     )
                     if mode == "start":
                         result = await runtime.run(
@@ -1488,6 +1542,10 @@ class ExecutionService:
                             workspace_path=workspace.path,
                             workspace_writable=workspace.writable,
                             workspace_id=workspace.workspace_id,
+                            artifact_ids=(execution.input_payload or {}).get(
+                                "artifact_ids"
+                            )
+                            or [],
                         )
                     else:
                         result = await runtime.resume(
@@ -1950,6 +2008,7 @@ class ExecutionService:
                     "output": result.output_text,
                     "usage": result.usage,
                     "stop_reason": (result.output_payload or {}).get("stop_reason"),
+                    "error": result.error,
                     "agent_id": execution.agent_id,
                     "agent_version": execution.agent_version,
                 },

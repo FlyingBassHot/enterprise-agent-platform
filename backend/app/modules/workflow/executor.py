@@ -24,6 +24,7 @@ from app.core.contracts import (
 from app.core.logging import get_logger
 from app.modules.runtime.checkpoint import get_checkpointer
 from app.modules.runtime.context import ExecutionSink
+from app.modules.runtime.file_guard import GuardedToolGateway
 from app.modules.runtime.service import RuntimeResult
 from app.modules.workflow.engine import WorkflowState, build_workflow_graph, json_safe
 from app.modules.workflow.schemas import WorkflowSnapshot, validate_definition
@@ -46,9 +47,17 @@ class WorkflowRuntime:
         agent_loader: AgentLoader | None = None,
         sink: ExecutionSink,
         checkpointer: Any = None,
+        workspace_path: str | None = None,
     ) -> None:
         self.model_gateway = model_gateway
-        self.tool_gateway = tool_gateway
+        if isinstance(tool_gateway, GuardedToolGateway):
+            self.tool_gateway = tool_gateway
+        else:
+            self.tool_gateway = GuardedToolGateway(
+                tool_gateway,
+                workspace_path=workspace_path,
+                emit=sink.emit,
+            )
         self.knowledge_gateway = knowledge_gateway
         self.skill_gateway = skill_gateway
         self.agent_loader = agent_loader
@@ -87,6 +96,7 @@ class WorkflowRuntime:
             "node_outputs": {},
             "node_payloads": {},
             "last_step_output": None,
+            "file_versions": {},
         }
         try:
             checkpointer = await self._resolve_checkpointer()

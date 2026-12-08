@@ -12,6 +12,10 @@ const renderers = {
   docx: defineAsyncComponent(() => import('@/components/renderers/DocxArtifactRenderer.vue')),
   pdf: defineAsyncComponent(() => import('@/components/renderers/PdfArtifactRenderer.vue')),
   xlsx: defineAsyncComponent(() => import('@/components/renderers/XlsxArtifactRenderer.vue')),
+  csv: defineAsyncComponent(() => import('@/components/renderers/TextArtifactRenderer.vue')),
+  json: defineAsyncComponent(() => import('@/components/renderers/TextArtifactRenderer.vue')),
+  txt: defineAsyncComponent(() => import('@/components/renderers/TextArtifactRenderer.vue')),
+  log: defineAsyncComponent(() => import('@/components/renderers/TextArtifactRenderer.vue')),
 }
 import { artifactsApi } from '@/api/platform'
 import type { ArtifactInfo } from '@/types/api'

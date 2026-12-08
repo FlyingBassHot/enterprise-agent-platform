@@ -386,12 +386,15 @@ _CREATE_ARTIFACT_CONTENT: dict[str, Any] = {
         "Format-specific content. md: {text}. html: {html}. "
         "docx/pdf: {title, subtitle?, author?, sections:[{heading?, body?, "
         "bullets?, table?:{headers, rows}, image?:{data(base64), mime?, "
-        "caption?, width_inches?}}], footer?}. "
+        "caption?, width_inches?}, chart?:{kind:bar|line, title?, labels, "
+        "values, width_inches?, height_inches?, caption?}}], footer?}. "
         "xlsx: {title?, sheets:[{name, columns?:[{header, width?}], "
         "rows:[[cell]], freeze_header?}]}. "
         "xlsx cells are string/number/boolean or {value, type: text|number|"
         "boolean|formula, bold?, italic?, fill?, number_format?}; formulas are "
-        "validated and must start with =."
+        "validated and must start with =. "
+        "csv: {headers:[string], rows:[[string|number|boolean|null]]}. "
+        "json: {value: any JSON value}."
     ),
     "properties": {
         "text": {"type": "string"},
@@ -401,6 +404,10 @@ _CREATE_ARTIFACT_CONTENT: dict[str, Any] = {
         "author": {"type": "string"},
         "sections": {"type": "array"},
         "sheets": {"type": "array"},
+        "chart": {"type": "object"},
+        "headers": {"type": "array"},
+        "rows": {"type": "array"},
+        "value": {},
         "footer": {"type": "string"},
     },
     "additionalProperties": True,
@@ -411,11 +418,13 @@ def _create_artifact_descriptor() -> ToolDescriptor:
     return ToolDescriptor(
         name="create_artifact",
         description=(
-            "生成并持久化一个真实文件（md/html/docx/pdf/xlsx），供用户在右侧工作台预览"
+            "生成并持久化一个真实文件（md/html/docx/pdf/xlsx/csv/json），供用户在右侧工作台预览"
             "和下载。需要独立成果文件时必须调用本工具；普通回复不要生成 .md 文件。"
             "filename 使用中文或英文文件名并带正确扩展名；content 必须是该格式的结构化"
-            " JSON（不是 Markdown 代码围栏，也不要传 Python/Shell 代码）。工具返回成功后"
-            "才能向用户声明文件已生成。"
+            " JSON（不是 Markdown 代码围栏，也不要传 Python/Shell 代码）。"
+            "对于较大的 md/html/csv/json，先用 platform_write_file 分块写入工作区，"
+            "再用 source_path 引用文件，避免工具参数被 max_tokens 截断。"
+            "工具返回成功后才能向用户声明文件已生成。"
         ),
         input_schema={
             "type": "object",
@@ -428,12 +437,22 @@ def _create_artifact_descriptor() -> ToolDescriptor:
                 },
                 "format": {
                     "type": "string",
-                    "enum": ["md", "html", "docx", "pdf", "xlsx"],
+                    "enum": ["md", "html", "docx", "pdf", "xlsx", "csv", "json"],
                     "description": "目标文件格式；扩展名必须与格式一致",
                 },
                 "content": _CREATE_ARTIFACT_CONTENT,
+                "source_path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "description": (
+                        "当前工作区内的相对路径；md/html/csv/json 可从该文件读取正文，"
+                        "docx/pdf/xlsx 仍必须使用 content"
+                    ),
+                },
             },
-            "required": ["filename", "format", "content"],
+            "required": ["filename", "format"],
+            "anyOf": [{"required": ["content"]}, {"required": ["source_path"]}],
             "additionalProperties": False,
         },
         output_schema=_CREATE_ARTIFACT_OUTPUT,
@@ -727,15 +746,17 @@ def build_descriptors() -> list[ToolDescriptor]:
         ToolDescriptor(
             name="platform_write_file",
             description=(
-                "在当前工作区内创建或覆盖一个 UTF-8 文本文件。路径必须是相对路径；"
-                "只能新增或修改当前工作区，其他工作区或非工作区路径会被拒绝。"
-                "写入操作默认按 Agent 的高风险审批策略处理。"
+                "在当前工作区内创建、覆盖或追写一个 UTF-8 文本文件。路径必须是相对路径；"
+                "大文件应拆成多个小块，首块 append=false，后续块 append=true，避免单次"
+                "工具参数超过模型输出上限。写入后可用 create_artifact 的 source_path "
+                "引用该文件生成可下载成果。"
             ),
             input_schema={
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "minLength": 1, "maxLength": 1024},
                     "content": {"type": "string", "maxLength": 1048576},
+                    "append": {"type": "boolean", "default": False},
                 },
                 "required": ["path", "content"],
                 "additionalProperties": False,

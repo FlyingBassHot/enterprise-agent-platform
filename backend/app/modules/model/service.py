@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from collections.abc import AsyncIterator, Sequence
 
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.contracts import (
@@ -14,19 +15,25 @@ from app.core.contracts import (
     ToolSpec,
 )
 from app.core.exceptions import ConflictError, ModelError, NotFoundError, ValidationError
+from app.core.output_limit import OUTPUT_TOKEN_FALLBACK
 from app.core.security import decrypt_secret, encrypt_secret
 from app.infrastructure.model_gateway.base import BaseModelProvider
 from app.infrastructure.model_gateway.mock import MockModelProvider
 from app.infrastructure.model_gateway.openai_compatible import OpenAICompatibleProvider
+from app.modules.model.catalog import CATALOG, CatalogEntry, find_catalog_entry
 from app.modules.model.models import ModelConfig, ModelProvider
 from app.modules.model.repository import ModelRepository
 from app.modules.model.schemas import (
+    AvailableModelOut,
+    CatalogEntryOut,
     ModelCapabilities,
+    ModelCatalogLookupOut,
     ModelConfigCreate,
     ModelConfigOut,
     ModelConfigUpdate,
     ModelHealthOut,
     ModelParams,
+    ModelProbeOut,
     ProviderCreate,
     ProviderOut,
     ProviderUpdate,
@@ -36,6 +43,85 @@ PROVIDERS: dict[str, type[BaseModelProvider]] = {
     "mock": MockModelProvider,
     "openai_compatible": OpenAICompatibleProvider,
 }
+
+
+def _validate_model_budget(params: dict, capabilities: dict) -> None:
+    """Reject an output reservation that leaves no room for input."""
+
+    context_window = int(capabilities.get("context_window") or 32768)
+    max_tokens = int(params.get("max_tokens") or 8192)
+    reserve_tokens = int(capabilities.get("reserve_tokens") or 0)
+    if max_tokens >= context_window:
+        raise ValidationError(
+            "max_tokens must be smaller than context_window "
+            f"({max_tokens} >= {context_window})"
+        )
+    if max_tokens + reserve_tokens >= context_window:
+        raise ValidationError(
+            "max_tokens + reserve_tokens must be smaller than context_window "
+            f"({max_tokens} + {reserve_tokens} >= {context_window})"
+        )
+
+
+def _catalog_out(entry: CatalogEntry) -> CatalogEntryOut:
+    return CatalogEntryOut(
+        id=entry.id,
+        label=entry.label,
+        source="catalog",
+        context_window=entry.context_window,
+        max_tokens=entry.max_tokens,
+        reserve_tokens=entry.reserve_tokens,
+        supports_tools=entry.supports_tools,
+        supports_streaming=entry.supports_streaming,
+        supports_json=entry.supports_json,
+        supports_reasoning=entry.supports_reasoning,
+        supports_vision=entry.supports_vision,
+        reasoning_field=entry.reasoning_field,
+        thinking_format=entry.thinking_format,
+    )
+
+
+def _explicit_fields(model: BaseModel) -> set[str]:
+    """Fields the caller actually sent, including explicit default values."""
+
+    return set(model.model_fields_set)
+
+
+def _merge_entry(
+    params: dict,
+    capabilities: dict,
+    entry: CatalogEntry,
+    explicit_capabilities: set[str],
+    explicit_params: set[str],
+    probe_context: int | None = None,
+) -> None:
+    for key, value in entry.capabilities().items():
+        if key not in explicit_capabilities:
+            capabilities[key] = value
+    if "max_tokens" not in explicit_params:
+        params["max_tokens"] = entry.max_tokens
+    if probe_context and "context_window" not in explicit_capabilities:
+        capabilities["context_window"] = probe_context
+    _fit_auto_budget(params, capabilities, explicit_capabilities, explicit_params)
+
+
+def _fit_auto_budget(
+    params: dict,
+    capabilities: dict,
+    explicit_capabilities: set[str],
+    explicit_params: set[str],
+) -> None:
+    """Keep auto-filled values valid when a probe reports a small window."""
+
+    context_window = int(capabilities.get("context_window") or 32768)
+    reserve = int(capabilities.get("reserve_tokens") or 0)
+    if "reserve_tokens" not in explicit_capabilities and reserve >= context_window:
+        capabilities["reserve_tokens"] = max(0, context_window // 4)
+        reserve = int(capabilities["reserve_tokens"])
+    max_tokens = int(params.get("max_tokens") or 8192)
+    ceiling = max(1, context_window - reserve - 1)
+    if "max_tokens" not in explicit_params and max_tokens > ceiling:
+        params["max_tokens"] = ceiling
 
 
 def _mask_extra(value):
@@ -74,7 +160,7 @@ class ModelService(ModelGateway):
                     provider_name="builtin-mock",
                     model="mock-agent",
                     temperature=0.2,
-                    max_tokens=2048,
+                    max_tokens=8192,
                 )
             provider = await self.repo.get_provider(config.provider_id)
             if provider is None:
@@ -86,6 +172,32 @@ class ModelService(ModelGateway):
         params = config.params or {}
         extra = {**(provider.extra or {}), **(config.extra or {})}
         capabilities = config.capabilities or {}
+        context_window_value = capabilities.get("context_window")
+        if context_window_value is None:
+            context_window_value = extra.get("context_window")
+        context_window = int(context_window_value if context_window_value is not None else 32768)
+        capability_output = capabilities.get("max_output_tokens")
+        auto_output_limit = bool(capabilities.get("auto_output_limit", True))
+        if auto_output_limit:
+            # OpenCode-style: the context-fitting policy owns the request
+            # budget; the legacy max_tokens value is only used when automatic
+            # fitting is explicitly disabled.
+            requested_output = (
+                int(capability_output)
+                if capability_output
+                else OUTPUT_TOKEN_FALLBACK
+            )
+            max_tokens = min(
+                requested_output,
+                max(1, context_window - 1024),
+            )
+        else:
+            max_tokens = int(params.get("max_tokens", 8192))
+            if capability_output:
+                max_tokens = min(max_tokens, int(capability_output))
+        reserve_value = capabilities.get("reserve_tokens")
+        if reserve_value is None:
+            reserve_value = extra.get("reserve_tokens", 16384)
         return ModelConfigResolver(
             config_id=config.id,
             provider_type=provider.provider_type,
@@ -93,10 +205,26 @@ class ModelService(ModelGateway):
             model=config.model_name,
             base_url=provider.base_url,
             temperature=float(params.get("temperature", 0.2)),
-            max_tokens=int(params.get("max_tokens", 2048)),
+            max_tokens=max_tokens,
+            context_window=context_window,
+            reserve_tokens=int(reserve_value),
             top_p=float(params.get("top_p", 1.0)),
             supports_tools=bool(capabilities.get("supports_tools", True)),
             supports_streaming=bool(capabilities.get("supports_streaming", True)),
+            supports_vision=bool(capabilities.get("supports_vision", False)),
+            vision_formats=list(
+                capabilities.get("vision_formats")
+                or ("png", "jpeg", "webp", "gif")
+            ),
+            supports_reasoning=bool(capabilities.get("supports_reasoning", False)),
+            reasoning_efforts=list(capabilities.get("reasoning_efforts") or []),
+            reasoning_field=str(
+                capabilities.get("reasoning_field") or "reasoning_content"
+            ),
+            thinking_format=str(capabilities.get("thinking_format") or "none"),
+            thinking_budget_field=str(
+                capabilities.get("thinking_budget_field") or ""
+            ),
             extra=extra,
         )
 
@@ -124,11 +252,18 @@ class ModelService(ModelGateway):
         tools: Sequence[ToolSpec] = (),
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+        thinking_budget_tokens: int | None = None,
         execution_id: str | None = None,
     ) -> ChatResult:
         provider = await self._provider_instance(model_config_id)
         return await provider.chat(
-            messages, tools, temperature=temperature, max_tokens=max_tokens
+            messages,
+            tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+            thinking_budget_tokens=thinking_budget_tokens,
         )
 
     async def stream_chat(
@@ -139,11 +274,18 @@ class ModelService(ModelGateway):
         tools: Sequence[ToolSpec] = (),
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+        thinking_budget_tokens: int | None = None,
         execution_id: str | None = None,
     ) -> AsyncIterator[ModelStreamEvent]:
         provider = await self._provider_instance(model_config_id)
         async for event in provider.stream_chat(
-            messages, tools, temperature=temperature, max_tokens=max_tokens
+            messages,
+            tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+            thinking_budget_tokens=thinking_budget_tokens,
         ):
             yield event
 
@@ -243,6 +385,7 @@ class ModelService(ModelGateway):
 
     async def _config_out(self, config: ModelConfig) -> ModelConfigOut:
         provider = await self.repo.get_provider(config.provider_id)
+        entry = find_catalog_entry(config.model_name)
         return ModelConfigOut(
             id=config.id,
             name=config.name,
@@ -257,11 +400,44 @@ class ModelService(ModelGateway):
             is_default=config.is_default,
             description=config.description,
             extra=_mask_extra(config.extra or {}),
+            catalog=_catalog_out(entry) if entry else None,
             created_at=config.created_at,
         )
 
     async def list_configs(self) -> list[ModelConfigOut]:
         return [await self._config_out(item) for item in await self.repo.list_configs()]
+
+    async def list_available_configs(self) -> list[AvailableModelOut]:
+        """Models a normal user may pick for an execution.
+
+        Disabled configs/providers and models without tool calling are omitted:
+        the execution endpoint rejects those overrides, so listing them would
+        only produce an unusable option. Provider credentials never leave the
+        service layer.
+        """
+
+        providers = {item.id: item for item in await self.repo.list_providers()}
+        result: list[AvailableModelOut] = []
+        for config in await self.repo.list_configs():
+            provider = providers.get(config.provider_id)
+            if not config.enabled or provider is None or not provider.enabled:
+                continue
+            capabilities = config.capabilities or {}
+            if not bool(capabilities.get("supports_tools", True)):
+                continue
+            result.append(
+                AvailableModelOut(
+                    id=config.id,
+                    name=config.name,
+                    display_name=config.display_name or config.name,
+                    provider_type=provider.provider_type,
+                    model_name=config.model_name,
+                    is_default=config.is_default,
+                    description=config.description,
+                )
+            )
+        result.sort(key=lambda item: (not item.is_default, item.display_name.lower()))
+        return result
 
     async def get_config(self, config_id: str) -> ModelConfigOut:
         config = await self.repo.get_config(config_id)
@@ -269,12 +445,84 @@ class ModelService(ModelGateway):
             raise NotFoundError("Model config not found")
         return await self._config_out(config)
 
+    async def list_catalog(self) -> list[CatalogEntryOut]:
+        return [_catalog_out(entry) for entry in CATALOG]
+
+    async def lookup_catalog(
+        self, model_name: str, provider_id: str | None = None
+    ) -> ModelCatalogLookupOut:
+        entry = find_catalog_entry(model_name)
+        probe: ModelProbeOut | None = None
+        if provider_id:
+            provider = await self.repo.get_provider(provider_id)
+            if provider is None:
+                raise NotFoundError("Model provider not found")
+            probe = await self._probe_provider(provider, model_name)
+        return ModelCatalogLookupOut(
+            model_name=model_name,
+            entry=_catalog_out(entry) if entry else None,
+            probe=probe,
+        )
+
+    async def _probe_provider(
+        self, provider: ModelProvider, model_name: str
+    ) -> ModelProbeOut | None:
+        """Best-effort vLLM metadata; failures never block a config write."""
+
+        if provider.provider_type != "openai_compatible" or not provider.base_url:
+            return None
+        try:
+            resolved = ModelConfigResolver(
+                provider_type=provider.provider_type,
+                provider_name=provider.name,
+                model=model_name,
+                base_url=provider.base_url,
+                extra=provider.extra or {},
+            )
+            probe = await OpenAICompatibleProvider(
+                resolved, decrypt_secret(provider.api_key_encrypted or "")
+            ).probe_metadata()
+            return ModelProbeOut(
+                ok=bool(probe.get("ok")),
+                message=str(probe.get("message") or ""),
+                context_window=probe.get("context_window"),
+                latency_ms=int(probe.get("latency_ms") or 0),
+            )
+        except Exception as exc:  # noqa: BLE001 - probe is strictly best-effort
+            return ModelProbeOut(ok=False, message=str(exc)[:200])
+
     async def create_config(self, payload: ModelConfigCreate) -> ModelConfigOut:
         if await self.repo.get_config_by_name(payload.name):
             raise ConflictError("Model config name already exists")
         provider = await self.repo.get_provider(payload.provider_id)
         if provider is None:
             raise ValidationError("Provider does not exist")
+
+        params = payload.params.model_dump()
+        capabilities = payload.capabilities.model_dump()
+        explicit_params = _explicit_fields(payload.params)
+        explicit_capabilities = _explicit_fields(payload.capabilities)
+        entry = find_catalog_entry(payload.model_name)
+        probe = (
+            await self._probe_provider(provider, payload.model_name)
+            if payload.apply_catalog
+            else None
+        )
+        if payload.apply_catalog and entry:
+            _merge_entry(
+                params,
+                capabilities,
+                entry,
+                explicit_capabilities,
+                explicit_params,
+                probe.context_window if probe else None,
+            )
+        elif probe and probe.context_window and "context_window" not in explicit_capabilities:
+            capabilities["context_window"] = probe.context_window
+            _fit_auto_budget(
+                params, capabilities, explicit_capabilities, explicit_params
+            )
+        _validate_model_budget(params, capabilities)
         if payload.is_default:
             await self.repo.clear_defaults()
         config = ModelConfig(
@@ -282,8 +530,8 @@ class ModelService(ModelGateway):
             display_name=payload.display_name or payload.name,
             provider_id=payload.provider_id,
             model_name=payload.model_name,
-            params=payload.params.model_dump(),
-            capabilities=payload.capabilities.model_dump(),
+            params=params,
+            capabilities=capabilities,
             extra=payload.extra,
             enabled=payload.enabled,
             is_default=payload.is_default,
@@ -304,12 +552,72 @@ class ModelService(ModelGateway):
             config.provider_id = payload.provider_id
         if payload.display_name is not None:
             config.display_name = payload.display_name
+        model_changed = (
+            payload.model_name is not None
+            and payload.model_name != config.model_name
+        )
         if payload.model_name is not None:
             config.model_name = payload.model_name
-        if payload.params is not None:
-            config.params = payload.params.model_dump()
-        if payload.capabilities is not None:
-            config.capabilities = payload.capabilities.model_dump()
+        next_params = (
+            payload.params.model_dump() if payload.params is not None else dict(config.params)
+        )
+        next_capabilities = (
+            payload.capabilities.model_dump()
+            if payload.capabilities is not None
+            else dict(config.capabilities)
+        )
+        if model_changed and payload.apply_catalog is not False:
+            explicit_params = (
+                _explicit_fields(payload.params)
+                if payload.params is not None
+                else set()
+            )
+            explicit_capabilities = (
+                _explicit_fields(payload.capabilities)
+                if payload.capabilities is not None
+                else set()
+            )
+            cap_defaults = ModelCapabilities().model_dump()
+            for key, value in next_capabilities.items():
+                if key in cap_defaults and value != cap_defaults[key]:
+                    explicit_capabilities.add(key)
+            param_defaults = ModelParams().model_dump()
+            for key, value in next_params.items():
+                if key in param_defaults and value != param_defaults[key]:
+                    explicit_params.add(key)
+            entry = find_catalog_entry(config.model_name)
+            provider = await self.repo.get_provider(config.provider_id)
+            probe = (
+                await self._probe_provider(provider, config.model_name)
+                if provider is not None
+                else None
+            )
+            if entry:
+                _merge_entry(
+                    next_params,
+                    next_capabilities,
+                    entry,
+                    explicit_capabilities,
+                    explicit_params,
+                    probe.context_window if probe else None,
+                )
+            elif (
+                probe
+                and probe.context_window
+                and "context_window" not in explicit_capabilities
+            ):
+                next_capabilities["context_window"] = probe.context_window
+                _fit_auto_budget(
+                    next_params,
+                    next_capabilities,
+                    explicit_capabilities,
+                    explicit_params,
+                )
+        _validate_model_budget(next_params, next_capabilities)
+        if payload.params is not None or model_changed:
+            config.params = next_params
+        if payload.capabilities is not None or model_changed:
+            config.capabilities = next_capabilities
         if payload.extra is not None:
             config.extra = payload.extra
         if payload.enabled is not None:

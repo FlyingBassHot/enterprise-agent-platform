@@ -9,8 +9,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 class AgentModelBinding(BaseModel):
     config_id: str
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=2048, ge=1, le=131072)
+    # max_tokens is a model parameter (model_configs.params.max_tokens), not
+    # part of the immutable Agent identity.  Runtime resolves it per call.
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
+    thinking_level: Literal["auto", "off", "low", "medium", "high", "max"] = "auto"
+    thinking_budget_tokens: int | None = Field(default=None, ge=256, le=131072)
 
 
 class PromptBinding(BaseModel):
@@ -29,6 +32,8 @@ class VerificationSettings(BaseModel):
 class ExecutionSettings(BaseModel):
     mode: Literal["agent", "workflow", "hybrid"] = "agent"
     workflow_id: str | None = None
+    strategy: Literal["direct", "plan_build"] = "direct"
+    plan_max_steps: int = Field(default=3, ge=1, le=20)
     max_iterations: int = Field(default=12, ge=1, le=200)
     timeout_seconds: int = Field(default=600, ge=1, le=86400)
     approval_risk_levels: list[Literal["low", "medium", "high", "critical"]] = Field(
@@ -51,7 +56,9 @@ class RetrievalSettings(BaseModel):
 
 
 class AgentConfig(BaseModel):
-    model: AgentModelBinding
+    # Legacy agents may pin a model. New agents leave this unset and the
+    # user selects a model per conversation.
+    model: AgentModelBinding | None = None
     prompt: PromptBinding
     tools: list[str] = Field(default_factory=list)
     knowledge_base_ids: list[str] = Field(default_factory=list)

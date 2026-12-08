@@ -2,7 +2,6 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import {
-  ChatDotRound,
   Close,
   Collection,
   Expand,
@@ -10,7 +9,6 @@ import {
   FolderOpened,
   Plus,
   Search,
-  Setting,
   User,
 } from '@element-plus/icons-vue'
 import type { SessionWorkspace, UserProfile, WorkspaceSessionGroup } from '@own/types'
@@ -53,7 +51,7 @@ const emit = defineEmits<{
   'select-session': [id: string]
   'delete-session': [id: string]
   'open-files': []
-  'open-settings': [command: 'account' | 'agents']
+  'open-account': []
   refresh: []
   'close-mobile': []
 }>()
@@ -87,12 +85,6 @@ const userHandle = computed(() => {
 function handleBrandToggle() {
   if (props.mobileOpen) emit('close-mobile')
   else emit('toggle')
-}
-
-function handleSettings(command: string | number | Record<string, unknown>) {
-  if (command === 'account' || command === 'agents') {
-    emit('open-settings', command)
-  }
 }
 
 function handleSelectSession(id: string) {
@@ -296,28 +288,16 @@ onBeforeUnmount(() => {
           <span v-if="!rail" class="foot-text">工作区文件</span>
         </button>
 
-        <el-dropdown trigger="click" placement="top-start" @command="handleSettings">
-          <button
-            type="button"
-            class="foot-button"
-            title="设置"
-            aria-label="设置"
-            aria-haspopup="menu"
-          >
-            <el-icon aria-hidden="true"><Setting /></el-icon>
-            <span v-if="!rail" class="foot-text">设置</span>
-          </button>
-          <template #dropdown>
-            <el-dropdown-menu>
-              <el-dropdown-item command="account">
-                <el-icon><User /></el-icon>账户
-              </el-dropdown-item>
-              <el-dropdown-item command="agents">
-                <el-icon><ChatDotRound /></el-icon>Agent 实例
-              </el-dropdown-item>
-            </el-dropdown-menu>
-          </template>
-        </el-dropdown>
+        <button
+          type="button"
+          class="foot-button"
+          title="账户设置"
+          aria-label="账户设置"
+          @click="emit('open-account')"
+        >
+          <el-icon aria-hidden="true"><User /></el-icon>
+          <span v-if="!rail" class="foot-text">账户设置</span>
+        </button>
 
         <div class="user-row" :title="userLabel">
           <el-avatar
@@ -680,11 +660,6 @@ onBeforeUnmount(() => {
   background: var(--sidebar);
 }
 
-.sidebar-foot :deep(.el-dropdown) {
-  display: block;
-  width: 100%;
-}
-
 .foot-button {
   display: flex;
   align-items: center;
@@ -775,10 +750,6 @@ onBeforeUnmount(() => {
   width: 40px;
   min-height: 36px;
   padding: 0;
-}
-
-.sidebar-foot.is-rail :deep(.el-dropdown) {
-  width: auto;
 }
 
 .sidebar-foot.is-rail .user-row {

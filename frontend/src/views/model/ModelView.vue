@@ -7,7 +7,11 @@ import PageGuide from '@/components/PageGuide.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { modelsApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
-import type { ModelConfig, ModelProvider } from '@/types/api'
+import type {
+  ModelCatalogLookup,
+  ModelConfig,
+  ModelProvider,
+} from '@/types/api'
 import { formatDate } from '@/utils/format'
 
 const auth = useAuthStore()
@@ -37,17 +41,40 @@ const providerForm = ref({
 const configVisible = ref(false)
 const editingConfig = ref<ModelConfig | null>(null)
 const savingConfig = ref(false)
+const catalogLookup = ref<ModelCatalogLookup | null>(null)
+const catalogLoading = ref(false)
+const advancedOverride = ref(false)
+
+const catalogLocked = computed(
+  () => !advancedOverride.value && Boolean(catalogLookup.value?.entry),
+)
+const catalogContext = computed(() => catalogLookup.value?.entry?.context_window || 0)
 const configForm = ref({
   name: '',
   display_name: '',
   provider_id: '',
   model_name: '',
   temperature: 0.2,
-  max_tokens: 2048,
+  max_tokens: 8192,
   top_p: 1,
   supports_tools: true,
   supports_streaming: true,
+  supports_vision: false,
+  vision_formats: ['png', 'jpeg', 'webp', 'gif'] as string[],
   supports_json: true,
+  context_window: 32768,
+  max_output_tokens: null as number | null,
+  auto_output_limit: true,
+  reserve_tokens: 16384,
+  supports_reasoning: false,
+  reasoning_efforts: [] as string[],
+  reasoning_field: 'reasoning_content',
+  thinking_format: 'none' as
+    | 'none'
+    | 'reasoning_content'
+    | 'think_tags'
+    | 'anthropic_thinking',
+  thinking_budget_field: '',
   enabled: true,
   is_default: false,
   description: '',
@@ -69,7 +96,10 @@ function providerTypeLabel(type: string): string {
 }
 
 function paramsLabel(config: ModelConfig): string {
-  return `T ${config.params.temperature} · ${config.params.max_tokens} tokens · P ${config.params.top_p}`
+  const context = config.capabilities?.context_window
+  return `T ${config.params.temperature} · ${config.params.max_tokens} tokens${
+    context ? ` · ctx ${context}` : ''
+  } · P ${config.params.top_p}`
 }
 
 async function load() {
@@ -190,7 +220,18 @@ function openConfigDialog(config?: ModelConfig) {
       top_p: config.params.top_p,
       supports_tools: config.capabilities.supports_tools,
       supports_streaming: config.capabilities.supports_streaming,
+      supports_vision: config.capabilities.supports_vision ?? false,
+      vision_formats: [...(config.capabilities.vision_formats || ['png', 'jpeg', 'webp', 'gif'])],
       supports_json: config.capabilities.supports_json,
+      context_window: config.capabilities.context_window ?? 32768,
+      max_output_tokens: config.capabilities.max_output_tokens ?? null,
+      auto_output_limit: config.capabilities.auto_output_limit !== false,
+      reserve_tokens: config.capabilities.reserve_tokens ?? 16384,
+      supports_reasoning: config.capabilities.supports_reasoning ?? false,
+      reasoning_efforts: [...(config.capabilities.reasoning_efforts || [])],
+      reasoning_field: config.capabilities.reasoning_field || 'reasoning_content',
+      thinking_format: config.capabilities.thinking_format || 'none',
+      thinking_budget_field: config.capabilities.thinking_budget_field || '',
       enabled: config.enabled,
       is_default: config.is_default,
       description: config.description,
@@ -204,18 +245,122 @@ function openConfigDialog(config?: ModelConfig) {
       provider_id: preferred?.id || '',
       model_name: '',
       temperature: 0.2,
-      max_tokens: 2048,
+      max_tokens: 8192,
       top_p: 1,
       supports_tools: true,
       supports_streaming: true,
+      supports_vision: false,
+      vision_formats: ['png', 'jpeg', 'webp', 'gif'],
       supports_json: true,
+      context_window: 32768,
+      max_output_tokens: null,
+      auto_output_limit: true,
+      reserve_tokens: 16384,
+      supports_reasoning: false,
+      reasoning_efforts: [],
+      reasoning_field: 'reasoning_content',
+      thinking_format: 'none',
+      thinking_budget_field: '',
       enabled: true,
       is_default: false,
       description: '',
       extraText: '{}',
     }
   }
+  catalogLookup.value = config?.catalog
+    ? { model_name: config.model_name, entry: config.catalog, probe: null }
+    : null
+  advancedOverride.value = Boolean(config)
   configVisible.value = true
+}
+
+function applyCatalogValues(lookup: ModelCatalogLookup): void {
+  const entry = lookup.entry
+  if (!entry) return
+  const context = lookup.probe?.context_window || entry.context_window
+  const reserve = Math.min(entry.reserve_tokens, Math.max(0, context - 1024))
+  configForm.value.context_window = context
+  configForm.value.reserve_tokens = reserve
+  configForm.value.max_tokens = Math.min(
+    entry.max_tokens,
+    Math.max(1, context - reserve - 1),
+  )
+  configForm.value.supports_tools = entry.supports_tools
+  configForm.value.supports_streaming = entry.supports_streaming
+  configForm.value.supports_json = entry.supports_json
+  configForm.value.supports_reasoning = entry.supports_reasoning
+  configForm.value.supports_vision = entry.supports_vision
+  configForm.value.reasoning_field = entry.reasoning_field
+  configForm.value.thinking_format = entry.thinking_format
+}
+
+async function detectCatalog(): Promise<void> {
+  const modelName = configForm.value.model_name.trim()
+  if (!modelName) {
+    catalogLookup.value = null
+    return
+  }
+  catalogLoading.value = true
+  try {
+    const result = await modelsApi.lookupCatalog(
+      modelName,
+      configForm.value.provider_id || undefined,
+    )
+    catalogLookup.value = result
+    if (!advancedOverride.value) applyCatalogValues(result)
+  } catch {
+    catalogLookup.value = null
+  } finally {
+    catalogLoading.value = false
+  }
+}
+
+function onAdvancedOverrideChange(value: boolean): void {
+  if (!value) void detectCatalog()
+}
+
+function applyModelPreset(
+  kind: 'deepseek_api' | 'qwen_api' | 'qwen_vl_api' | 'qwen_local' | 'qwen_vl_local',
+) {
+  configForm.value.supports_tools = true
+  configForm.value.supports_streaming = true
+  configForm.value.supports_json = true
+  configForm.value.supports_reasoning = true
+  configForm.value.reasoning_field = 'reasoning_content'
+  configForm.value.thinking_format = 'reasoning_content'
+  configForm.value.reasoning_efforts = ['low', 'medium', 'high']
+  if (kind === 'qwen_vl_api' || kind === 'qwen_vl_local') {
+    configForm.value.supports_vision = true
+    configForm.value.vision_formats = ['png', 'jpeg', 'webp', 'gif']
+  }
+  const extra = parseExtra(configForm.value.extraText)
+  if (!extra) return
+  // chat_template_kwargs is a vLLM/local-serving field, not a hosted API
+  // parameter. Only add it for the explicitly local presets.
+  if (kind === 'qwen_local' || kind === 'qwen_vl_local') {
+    const body = (
+      typeof extra.request_body === 'object' && extra.request_body !== null
+        ? { ...(extra.request_body as Record<string, unknown>) }
+        : {}
+    )
+    const template = (
+      typeof body.chat_template_kwargs === 'object' &&
+      body.chat_template_kwargs !== null
+        ? { ...(body.chat_template_kwargs as Record<string, unknown>) }
+        : {}
+    )
+    body.chat_template_kwargs = { ...template, enable_thinking: true }
+    extra.request_body = body
+  }
+  configForm.value.extraText = JSON.stringify(extra, null, 2)
+  const labels: Record<typeof kind, string> = {
+    deepseek_api: 'DeepSeek API',
+    qwen_api: 'Qwen API',
+    qwen_vl_api: 'Qwen-VL API',
+    qwen_local: 'Qwen3 本地（vLLM）',
+    qwen_vl_local: 'Qwen-VL 本地（vLLM）',
+  }
+  ElMessage.success(`已应用 ${labels[kind]} 预设`)
 }
 
 function parseExtra(text: string): Record<string, unknown> | null {
@@ -246,6 +391,22 @@ async function saveConfig() {
     ElMessage.warning('请填写模型名称')
     return
   }
+  if (!advancedOverride.value) {
+    // A click can reach Save before the input blur handler finishes; make sure
+    // the detected catalog values are applied before validating the budget.
+    await detectCatalog()
+  }
+  if (configForm.value.max_tokens >= configForm.value.context_window) {
+    ElMessage.warning('Max Tokens 必须小于上下文窗口')
+    return
+  }
+  if (
+    configForm.value.max_output_tokens !== null &&
+    configForm.value.max_output_tokens >= configForm.value.context_window
+  ) {
+    ElMessage.warning('最大输出 Token 必须小于上下文窗口')
+    return
+  }
   const extra = parseExtra(configForm.value.extraText)
   if (!extra) return
   const payload: Record<string, unknown> = {
@@ -260,12 +421,24 @@ async function saveConfig() {
     capabilities: {
       supports_tools: configForm.value.supports_tools,
       supports_streaming: configForm.value.supports_streaming,
+      supports_vision: configForm.value.supports_vision,
+      vision_formats: configForm.value.vision_formats,
       supports_json: configForm.value.supports_json,
+      context_window: configForm.value.context_window,
+      max_output_tokens: configForm.value.max_output_tokens,
+      auto_output_limit: configForm.value.auto_output_limit,
+      reserve_tokens: configForm.value.reserve_tokens,
+      supports_reasoning: configForm.value.supports_reasoning,
+      reasoning_efforts: configForm.value.reasoning_efforts,
+      reasoning_field: configForm.value.reasoning_field,
+      thinking_format: configForm.value.thinking_format,
+      thinking_budget_field: configForm.value.thinking_budget_field,
     },
     enabled: configForm.value.enabled,
     is_default: configForm.value.is_default,
     description: configForm.value.description,
     extra,
+    apply_catalog: !advancedOverride.value,
   }
   savingConfig.value = true
   try {
@@ -442,9 +615,22 @@ onMounted(load)
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="模型" min-width="150">
+            <el-table-column label="模型" min-width="190">
               <template #default="{ row }">
-                <span class="mono">{{ row.model_name }}</span>
+                <div class="name-cell">
+                  <span class="mono">{{ row.model_name }}</span>
+                  <span>
+                    <el-tag
+                      v-if="row.catalog"
+                      size="small"
+                      type="info"
+                      effect="plain"
+                    >
+                      目录 · {{ row.catalog.label }}
+                    </el-tag>
+                    <el-tag v-else size="small" effect="plain">自定义</el-tag>
+                  </span>
+                </div>
               </template>
             </el-table-column>
             <el-table-column label="参数" min-width="190">
@@ -461,8 +647,14 @@ onMounted(load)
                   <el-tag v-if="row.capabilities.supports_streaming" size="small" effect="plain">
                     流式
                   </el-tag>
+                  <el-tag v-if="row.capabilities.supports_vision" size="small" effect="plain">
+                    视觉
+                  </el-tag>
                   <el-tag v-if="row.capabilities.supports_json" size="small" effect="plain">
                     JSON
+                  </el-tag>
+                  <el-tag v-if="row.capabilities.supports_reasoning" size="small" effect="plain">
+                    推理
                   </el-tag>
                 </div>
               </template>
@@ -563,9 +755,31 @@ onMounted(load)
             <el-input v-model="configForm.display_name" placeholder="用于界面展示" />
           </el-form-item>
         </div>
+        <el-form-item label="模型预设">
+          <div class="preset-row">
+            <span class="muted">API</span>
+            <el-button size="small" @click="applyModelPreset('deepseek_api')">DeepSeek</el-button>
+            <el-button size="small" @click="applyModelPreset('qwen_api')">Qwen</el-button>
+            <el-button size="small" @click="applyModelPreset('qwen_vl_api')">Qwen-VL</el-button>
+          </div>
+          <div class="preset-row">
+            <span class="muted">本地</span>
+            <el-button size="small" @click="applyModelPreset('qwen_local')">Qwen3 vLLM</el-button>
+            <el-button size="small" @click="applyModelPreset('qwen_vl_local')">Qwen-VL vLLM</el-button>
+          </div>
+          <div class="inline-hint muted">
+            第一版优先使用 API；本地 vLLM 预设会额外写入 `chat_template_kwargs`。
+            在模型名中填写已知 Qwen/DeepSeek 型号会自动匹配目录。
+          </div>
+        </el-form-item>
         <div class="grid-2">
           <el-form-item label="供应商" required>
-            <el-select v-model="configForm.provider_id" class="full" placeholder="选择供应商">
+            <el-select
+              v-model="configForm.provider_id"
+              class="full"
+              placeholder="选择供应商"
+              @change="detectCatalog"
+            >
               <el-option
                 v-for="provider in providers"
                 :key="provider.id"
@@ -576,8 +790,57 @@ onMounted(load)
             <div v-if="!providers.length" class="inline-hint muted">暂无供应商，请先创建供应商。</div>
           </el-form-item>
           <el-form-item label="模型名称" required>
-            <el-input v-model="configForm.model_name" placeholder="如 gpt-4o-mini" />
+            <el-input
+              v-model="configForm.model_name"
+              placeholder="如 gpt-4o-mini / Qwen/Qwen3.5-397B-A17B"
+              @blur="detectCatalog"
+            />
           </el-form-item>
+        </div>
+        <div class="catalog-line">
+          <el-tag
+            v-if="catalogLookup?.entry"
+            size="small"
+            type="success"
+            effect="plain"
+          >
+            目录 · {{ catalogLookup.entry.label }}
+          </el-tag>
+          <el-tag v-else-if="catalogLookup" size="small" effect="plain">
+            自定义模型
+          </el-tag>
+          <span v-if="catalogContext" class="muted mono">
+            目录 ctx {{ catalogContext.toLocaleString('zh-CN') }}
+          </span>
+          <span
+            v-if="catalogLookup?.probe?.context_window"
+            class="muted"
+            :title="catalogLookup.probe.message"
+          >
+            vLLM 探测 {{ catalogLookup.probe.context_window.toLocaleString('zh-CN') }}
+          </span>
+          <span v-else-if="catalogLookup?.probe && !catalogLookup.probe.ok" class="muted">
+            探测不可用，已回退目录/默认值
+          </span>
+          <el-button
+            link
+            type="primary"
+            :loading="catalogLoading"
+            @click="detectCatalog"
+          >
+            自动识别
+          </el-button>
+          <el-switch
+            v-model="advancedOverride"
+            active-text="高级覆盖"
+            @change="onAdvancedOverrideChange"
+          />
+        </div>
+        <div v-if="catalogLookup?.entry" class="inline-hint muted">
+          {{ advancedOverride ? '高级覆盖已开启：手动值优先，保存时不再自动套用目录。' : '已自动填充目录值；需要自定义上下文参数时请开启高级覆盖。' }}
+        </div>
+        <div v-else-if="catalogLookup" class="inline-hint muted">
+          未命中内置目录，将使用当前值或保守默认值；本地 vLLM 仍会尝试读取 /v1/models。
         </div>
         <div class="grid-3">
           <el-form-item label="Temperature">
@@ -590,14 +853,16 @@ onMounted(load)
               class="full"
             />
           </el-form-item>
-          <el-form-item label="Max Tokens">
+          <el-form-item label="Max Tokens（兼容）">
             <el-input-number
               v-model="configForm.max_tokens"
               :min="1"
               :max="131072"
               :step="256"
+              :disabled="catalogLocked || configForm.auto_output_limit"
               class="full"
             />
+            <div class="inline-hint muted">自动拟合开启时不作为单次请求上限。</div>
           </el-form-item>
           <el-form-item label="Top P">
             <el-input-number
@@ -610,11 +875,90 @@ onMounted(load)
             />
           </el-form-item>
         </div>
+        <div class="grid-3">
+          <el-form-item label="上下文窗口">
+            <el-input-number
+              v-model="configForm.context_window"
+              :min="1024"
+              :max="10000000"
+              :step="1024"
+              :disabled="catalogLocked"
+              class="full"
+            />
+          </el-form-item>
+          <el-form-item label="预留 Token">
+            <el-input-number
+              v-model="configForm.reserve_tokens"
+              :min="0"
+              :max="1000000"
+              :step="1024"
+              :disabled="catalogLocked"
+              class="full"
+            />
+          </el-form-item>
+          <el-form-item label="最大输出 Token">
+            <el-input-number
+              v-model="configForm.max_output_tokens"
+              :min="1"
+              :max="131072"
+              :step="256"
+              :disabled="catalogLocked"
+              class="full"
+              placeholder="未知时回退 32000"
+            />
+          </el-form-item>
+        </div>
+        <el-form-item label="输出预算">
+          <el-switch
+            v-model="configForm.auto_output_limit"
+            active-text="按上下文自动拟合"
+            inactive-text="使用 Max Tokens"
+          />
+          <div class="inline-hint muted">
+            开启后每次请求按提示词占用从上下文窗口中计算输出上限；未声明最大输出时回退 32000。
+          </div>
+        </el-form-item>
         <el-form-item label="能力">
           <el-checkbox v-model="configForm.supports_tools">支持工具调用</el-checkbox>
           <el-checkbox v-model="configForm.supports_streaming">支持流式输出</el-checkbox>
+          <el-checkbox v-model="configForm.supports_vision">支持图片输入（视觉）</el-checkbox>
           <el-checkbox v-model="configForm.supports_json">支持 JSON 输出</el-checkbox>
+          <el-checkbox v-model="configForm.supports_reasoning">支持推理内容</el-checkbox>
         </el-form-item>
+        <div v-if="configForm.supports_reasoning" class="grid-3">
+          <el-form-item label="推理档位">
+            <el-select
+              v-model="configForm.reasoning_efforts"
+              multiple
+              collapse-tags
+              class="full"
+              placeholder="默认不限制"
+            >
+              <el-option label="default" value="default" />
+              <el-option label="low" value="low" />
+              <el-option label="medium" value="medium" />
+              <el-option label="high" value="high" />
+              <el-option label="max" value="max" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="推理字段">
+            <el-input v-model="configForm.reasoning_field" placeholder="reasoning_content" />
+          </el-form-item>
+          <el-form-item label="推理格式">
+            <el-select v-model="configForm.thinking_format" class="full">
+              <el-option label="不启用" value="none" />
+              <el-option label="reasoning_content" value="reasoning_content" />
+              <el-option label="think 标签" value="think_tags" />
+              <el-option label="Anthropic thinking block" value="anthropic_thinking" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="Thinking Budget 字段">
+            <el-input
+              v-model="configForm.thinking_budget_field"
+              placeholder="例如 thinking_budget；留空不发送"
+            />
+          </el-form-item>
+        </div>
         <el-form-item label="描述">
           <el-input v-model="configForm.description" type="textarea" :rows="2" />
         </el-form-item>
@@ -646,6 +990,28 @@ onMounted(load)
   border: 1px solid var(--app-border);
   border-radius: 14px;
   padding: 10px 20px 18px;
+}
+
+.catalog-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: -4px 0 10px;
+  font-size: 12px;
+}
+
+.preset-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.preset-row .muted {
+  min-width: 28px;
+  font-size: 12px;
 }
 
 .name-cell {

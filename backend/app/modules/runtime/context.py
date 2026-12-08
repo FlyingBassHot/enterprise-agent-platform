@@ -21,12 +21,14 @@ from app.core.context import (
 )
 from app.core.contracts import (
     AgentSnapshot,
+    ChatImage,
     ChatMessage,
     EnvironmentDescriptor,
     RetrievalChunk,
     SkillContext,
     UserContext,
 )
+from app.core.security import decrypt_secret, encrypt_secret
 from app.modules.runtime.identity import (
     build_environment_snapshot,
     render_environment_line,
@@ -36,6 +38,9 @@ from app.modules.runtime.platform_prompt import PLATFORM_KERNEL_PROMPT
 PLAN_REMINDER_FLAG = "_plan_reminder"
 
 MAX_TOOL_RESULT_CHARS = 20_000
+# Per-phase aggregate budget for tool results. One call is already bounded;
+# this prevents many calls from collectively flooding the context window.
+MAX_TOOL_RESULT_CHARS_PER_PHASE = 60_000
 
 # Long-term memory shares one 600-token soft limit across every scope. The
 # rendered block (title included) must stay within it; the context engine's
@@ -84,6 +89,11 @@ class AgentState(TypedDict, total=False):
     max_iterations: int
     # Last-resort token cap for this execution; resume may raise it.
     token_budget: int | None
+    # Execution strategy and durable phase (plan -> build -> verify).
+    strategy: str
+    phase: Annotated[str, _last_update]
+    phase_start_steps: Annotated[int, _last_update]
+    plan_max_steps: int
     # Model-maintained plan, re-injected on every model call.
     plan: list[dict[str, str]]
     # Why the loop stopped early; "max_iterations" / "verification_failed"
@@ -94,9 +104,25 @@ class AgentState(TypedDict, total=False):
     verification_attempts: int
     # Per-signature execution counts; the third identical call is refused.
     tool_call_counts: dict[str, int]
+    # Aggregate tool-result characters injected during the current phase.
+    tool_result_chars: int
+    tool_result_budget_chars: int
+    # Relative workspace path -> sha256 observed after a read/write.
+    file_versions: dict[str, str]
     # Empty model responses get one corrective retry, never a verification loop.
     empty_response_attempts: Annotated[int, _last_update]
     empty_response_retry: Annotated[bool, _last_update]
+    # One-shot downgrade from high/medium reasoning to low after a length stop.
+    reasoning_effort_retry: Annotated[bool, _last_update]
+    # Bounded retries for transient provider failures before any output.
+    model_retry_attempts: Annotated[int, _last_update]
+    model_timeout_retry_attempts: Annotated[int, _last_update]
+    # One deterministic compact-and-retry after a provider context overflow.
+    context_compact_retry: Annotated[bool, _last_update]
+    # Number of bounded continuations after finish_reason=length.
+    length_continuations: Annotated[int, _last_update]
+    # One text-only model call after max_iterations, with tools disabled.
+    step_limit_finalizing: Annotated[bool, _last_update]
 
 
 @dataclass(slots=True)
@@ -113,6 +139,18 @@ class LLMCallRecord:
 
 
 @dataclass(slots=True)
+class CompactionRecord:
+    """One persisted context compaction, separate from the visible transcript."""
+
+    summary: str
+    first_kept_entry_id: str | None
+    boundary_index: int
+    tokens_before: int
+    tokens_after: int
+    usage: dict[str, int]
+
+
+@dataclass(slots=True)
 class ApprovalHandle:
     id: str
     created: bool
@@ -124,6 +162,8 @@ class ExecutionSink(Protocol):
     async def emit(self, event_type: str, payload: dict[str, Any] | None = None) -> int: ...
 
     async def record_llm_call(self, record: LLMCallRecord) -> None: ...
+
+    async def record_compaction(self, record: CompactionRecord) -> None: ...
 
     async def request_approval(
         self,
@@ -191,11 +231,15 @@ PLATFORM_OUTPUT_RULES = """## 平台输出规范（平台内置，优先级高�
 - 数学公式使用 LaTeX（行内 $...$，块级 $$...$$），流程图/时序图使用 ```mermaid 代码块。
 - 需要独立成果文件（报告、表格、网页等）时调用平台内置 `create_artifact` 工具，
   由平台真实生成并持久化；普通回答不要为聊天文本额外创建 .md 文件。
+- 大段 md/html/csv/json 内容不要一次性塞进工具参数：先用 `platform_write_file`
+  分块写入当前工作区（首块 append=false，后续块 append=true），再用
+  `create_artifact` 的 `source_path` 引用文件。小文件才直接使用 `content`。
 - 不得虚构文件 ID、路径或下载地址；只有 `create_artifact` 返回成功后，
   才能向用户声明文件已生成，并只引用工具返回的 filename / preview_url / download_url。
 - 不要生成或执行 Python、Shell 等任意代码来创建文件；文件内容以结构化 JSON 交给工具。
 - 如果当前模型不支持工具调用，需要生成文件时只输出一个 ```artifact 代码块，
-  内容为 JSON：{"filename": "...", "format": "md|html|docx|pdf|xlsx", "content": {...}}。
+  内容为 JSON：{"filename": "...", "format": "md|html|docx|pdf|xlsx|csv|json", "content": {...}}
+  或 {"filename": "...", "format": "md|html|csv|json", "source_path": "..."}。
   平台会校验后再生成；该 JSON 不会直接当作指令执行。
 """
 
@@ -275,6 +319,27 @@ def build_system_prompt(
     return "\n\n".join(part for part in parts if part)
 
 
+def encrypt_image_for_checkpoint(image: ChatImage) -> ChatImage:
+    """Keep image bytes out of plaintext checkpoint storage."""
+
+    if image.encrypted or not image.url:
+        return image
+    return image.model_copy(
+        update={"url": encrypt_secret(image.url), "encrypted": True}
+    )
+
+
+def decrypt_image_for_provider(image: ChatImage) -> ChatImage | None:
+    if not image.encrypted:
+        return image
+    try:
+        return image.model_copy(
+            update={"url": decrypt_secret(image.url), "encrypted": False}
+        )
+    except Exception:  # noqa: BLE001 - a rotated/corrupt key must fail closed
+        return None
+
+
 def build_initial_messages(
     snapshot: AgentSnapshot,
     *,
@@ -285,6 +350,7 @@ def build_initial_messages(
     knowledge_chunks: Sequence[RetrievalChunk] = (),
     knowledge_context_chars: int = 6000,
     environment: EnvironmentDescriptor | None = None,
+    images: Sequence[ChatImage] = (),
 ) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = [
         {
@@ -301,7 +367,13 @@ def build_initial_messages(
     ]
     for message in history:
         messages.append(message.model_dump(exclude_none=True))
-    messages.append({"role": "user", "content": user_text})
+    user_message: dict[str, Any] = {"role": "user", "content": user_text}
+    if images:
+        # Keep only encrypted image payloads in the checkpointed message.
+        user_message["images"] = [
+            encrypt_image_for_checkpoint(image).model_dump() for image in images
+        ]
+    messages.append(user_message)
     return messages
 
 
@@ -455,25 +527,42 @@ def model_profile_from_resolver(
     """Build the budget profile for this run, degrading to safe defaults."""
 
     extra = getattr(resolved, "extra", None) or {}
-    context_window = _safe_int(
-        extra.get("context_window")
-        if isinstance(extra, dict)
-        else None,
-        _safe_int(getattr(settings, "context_window_tokens", 0), 32768),
-    ) or 32768
-    max_output = (
-        _safe_int(snapshot.model.max_tokens, 0)
-        or _safe_int(getattr(resolved, "max_tokens", 0), 0)
+    legacy_extra = extra if isinstance(extra, dict) else {}
+    context_window = (
+        _safe_int(getattr(resolved, "context_window", 0), 0)
+        or _safe_int(legacy_extra.get("context_window"), 0)
+        or _safe_int(getattr(settings, "context_window_tokens", 0), 0)
+        or 32768
+    )
+    requested_output = (
+        _safe_int(getattr(resolved, "max_tokens", 0), 0)
+        or _safe_int(legacy_extra.get("max_output_tokens"), 0)
         or 8192
+    )
+    safety_margin = _safe_int(
+        getattr(settings, "context_safety_margin_tokens", 2048), 2048
+    )
+    # OpenCode-style budgeting ignores a separate configured input reserve:
+    # output is fitted to the prompt and only a small safety/headroom margin is
+    # held back. Legacy ``reserve_tokens`` values are intentionally not
+    # subtracted here; compaction decides what history to keep.
+    min_input = max(256, min(2048, context_window // 8))
+    max_output = max(
+        1,
+        min(
+            requested_output,
+            context_window - safety_margin - min_input,
+        ),
     )
     return ModelProfile(
         model=str(getattr(resolved, "model", "") or "unknown"),
         context_window=context_window,
         max_output_tokens=max_output,
-        safety_margin=_safe_int(
-            getattr(settings, "context_safety_margin_tokens", 2048), 2048
-        ),
-        input_target=_safe_int(getattr(settings, "context_input_target", 16000), 16000),
+        reserve_tokens=safety_margin,
+        safety_margin=safety_margin,
+        # OpenCode-style: use the full window left after output/safety; source
+        # limits scale with this target instead of a fixed 16k input target.
+        input_target=max(0, context_window - max_output - safety_margin),
     )
 
 
@@ -575,10 +664,16 @@ def to_chat_messages(messages: Sequence[dict[str, Any]]) -> list[ChatMessage]:
         role = raw.get("role") or "user"
         if role not in ("system", "user", "assistant", "tool"):
             role = "user"
+        images = [
+            decrypted
+            for image in (ChatImage.model_validate(item) for item in raw.get("images") or [])
+            if (decrypted := decrypt_image_for_provider(image)) is not None
+        ]
         result.append(
             ChatMessage(
                 role=role,  # type: ignore[arg-type]
                 content=raw.get("content") or "",
+                images=images,
                 tool_calls=list(raw.get("tool_calls") or []),
                 tool_call_id=raw.get("tool_call_id"),
                 name=raw.get("name"),
@@ -763,6 +858,39 @@ def compact_messages(
     return result, saved
 
 
+def enforce_hard_input_limit(
+    messages: Sequence[dict[str, Any]], *, budget_tokens: int
+) -> tuple[list[dict[str, Any]] | None, int]:
+    """Drop whole old turns until the mandatory prompt fits ``budget_tokens``.
+
+    Leading system messages and the latest user message are always retained.
+    Returns ``(None, 0)`` when even that minimum cannot fit; the caller must
+    fail with ``context_overflow`` instead of sending an oversized prompt.
+    """
+
+    source = [dict(message) for message in messages]
+    if budget_tokens <= 0:
+        return None, 0
+    leading = 0
+    while leading < len(source) and source[leading].get("role") == "system":
+        leading += 1
+    latest_user = next(
+        (index for index in range(len(source) - 1, -1, -1) if source[index].get("role") == "user"),
+        -1,
+    )
+    if latest_user < leading:
+        return None, 0
+    if count_messages_tokens(source) <= budget_tokens:
+        return source, 0
+    for cut in range(leading, latest_user + 1):
+        if source[cut].get("role") not in {"user", "assistant", "custom"}:
+            continue
+        candidate = [*source[:leading], *source[cut:]]
+        if count_messages_tokens(candidate) <= budget_tokens:
+            return candidate, len(source) - len(candidate)
+    return None, 0
+
+
 def enforce_token_budget(
     messages: Sequence[dict[str, Any]],
     *,
@@ -879,6 +1007,26 @@ def truncate_tool_output(output: Any) -> str:
     return text
 
 
+def truncate_tool_output_to_budget(text: str, remaining: int) -> tuple[str, bool]:
+    """Bound one tool result by the remaining phase budget.
+
+    Keeps the head and tail so structured errors at either end remain visible;
+    the injected string never exceeds ``remaining`` characters.
+    """
+
+    if remaining <= 0:
+        return "", True
+    if len(text) <= remaining:
+        return text, False
+    marker = "\n…[phase tool-result budget reached; result truncated]\n"
+    if remaining <= len(marker) + 200:
+        return marker[:remaining], True
+    keep = remaining - len(marker)
+    head = max(0, keep * 2 // 3)
+    tail = max(0, keep - head)
+    return text[:head] + marker + (text[-tail:] if tail else ""), True
+
+
 def accumulate_usage(
     usage: dict[str, int], prompt_tokens: int, completion_tokens: int, total_tokens: int
 ) -> dict[str, int]:
@@ -904,17 +1052,23 @@ __all__ = [
     "ExecutionSink",
     "LLMCallRecord",
     "EventRecord",
+    "MAX_TOOL_RESULT_CHARS",
+    "MAX_TOOL_RESULT_CHARS_PER_PHASE",
     "MEMORY_BLOCK_TITLE",
     "MEMORY_CONTEXT_TOKENS",
     "accumulate_usage",
     "build_context_items",
     "build_initial_messages",
     "build_system_prompt",
+    "enforce_hard_input_limit",
+    "decrypt_image_for_provider",
+    "encrypt_image_for_checkpoint",
     "enforce_token_budget",
     "model_profile_from_resolver",
     "render_memory_block",
     "render_template",
     "render_user_text",
     "to_chat_messages",
+    "truncate_tool_output_to_budget",
     "truncate_tool_output",
 ]

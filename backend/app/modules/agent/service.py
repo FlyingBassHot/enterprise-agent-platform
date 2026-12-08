@@ -140,6 +140,8 @@ class AgentService:
                 config.execution.workflow_id, actor  # type: ignore[arg-type]
             )
         now = datetime.now(UTC)
+        platform_token_budget = get_settings().execution_token_budget
+        agent_token_budget = config.execution.token_budget
         version_number = await self.repo.next_version_number(agent.id)
         version_id = new_id()
         snapshot = AgentSnapshot(
@@ -149,12 +151,19 @@ class AgentService:
             version=version_number,
             owner_id=agent.owner_id,
             mode=config.execution.mode,
-            model={
-                "config_id": config.model.config_id,
-                "temperature": config.model.temperature,
-                "max_tokens": config.model.max_tokens,
-                "top_p": config.model.top_p,
-            },
+            strategy=config.execution.strategy,
+            plan_max_steps=config.execution.plan_max_steps,
+            model=(
+                {
+                    "config_id": config.model.config_id,
+                    "temperature": config.model.temperature,
+                    "top_p": config.model.top_p,
+                    "thinking_level": config.model.thinking_level,
+                    "thinking_budget_tokens": config.model.thinking_budget_tokens,
+                }
+                if config.model is not None
+                else {}
+            ),
             system_prompt=resolved.system_prompt,
             task_prompt=resolved.task_prompt,
             tool_instructions=resolved.tool_instructions,
@@ -180,8 +189,12 @@ class AgentService:
             verification_require_citations=config.execution.verification.require_citations,
             verification_max_retries=config.execution.verification.max_retries,
             token_budget=effective_token_budget(
-                get_settings().execution_token_budget,
-                config.execution.token_budget,
+                platform_token_budget,
+                agent_token_budget,
+            ),
+            token_budget_auto=not (
+                int(platform_token_budget or 0) > 0
+                or int(agent_token_budget or 0) > 0
             ),
             workflow_id=(
                 workflow_snapshot.workflow_id if workflow_snapshot else None
@@ -519,20 +532,27 @@ class AgentService:
         tool_names = list(dict.fromkeys([*config.tools, *required_tools]))
         descriptors: Sequence[ToolDescriptor] = []
 
-        model_service = self._model_service()
-        try:
-            await model_service.resolve(config.model.config_id)
-        except AppError as exc:
-            errors.append(f"Model configuration: {exc.message}")
+        if config.model is not None:
+            model_service = self._model_service()
+            try:
+                await model_service.resolve(config.model.config_id)
+            except AppError as exc:
+                errors.append(f"Model configuration: {exc.message}")
+            else:
+                if tool_names:
+                    try:
+                        supports_tools = await model_service.supports_tools(
+                            config.model.config_id
+                        )
+                    except AppError as exc:
+                        errors.append(f"Model tool support: {exc.message}")
+                    else:
+                        if not supports_tools:
+                            errors.append("Selected model does not support tool calls")
         else:
-            if tool_names:
-                try:
-                    supports_tools = await model_service.supports_tools(config.model.config_id)
-                except AppError as exc:
-                    errors.append(f"Model tool support: {exc.message}")
-                else:
-                    if not supports_tools:
-                        errors.append("Selected model does not support tool calls")
+            warnings.append(
+                "Agent has no model binding; users must select a model per conversation"
+            )
 
         prompt_service = self._prompt_service()
         try:

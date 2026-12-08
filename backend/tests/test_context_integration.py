@@ -125,7 +125,7 @@ async def test_initial_budget_filters_knowledge_but_keeps_memory(
     # after the mandatory prompt inside a 1400-token input target.
     chunks = [make_chunk("chunk-1", "K" * 4000)]
     sink = FakeSink()
-    model = SmallWindowModel([{"content": "ok"}], context_window=5496)
+    model = SmallWindowModel([{"content": "ok"}], context_window=6200)
     runtime = RuntimeService(
         model_gateway=model,
         tool_gateway=FakeTools(),
@@ -143,7 +143,7 @@ async def test_initial_budget_filters_knowledge_but_keeps_memory(
         user_text="go",
     )
 
-    assert result.status == "completed"
+    assert result.status == "completed", result.error
     reports = [
         event["payload"]
         for event in sink.events

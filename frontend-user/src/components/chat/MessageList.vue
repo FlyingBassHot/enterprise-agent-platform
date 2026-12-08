@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDown, ChatDotRound } from '@element-plus/icons-vue'
 import MessageItem from './MessageItem.vue'
 import AgentThinkingPanel from '@shared/components/AgentThinkingPanel.vue'
-import type { ThinkingStep } from '@shared/components/thinking'
+import type { ReasoningState, ThinkingStep } from '@shared/components/thinking'
 import type { ArtifactInfo, ChatMessage, ToolCallView } from '@own/types'
 
 const props = defineProps<{
@@ -13,6 +13,8 @@ const props = defineProps<{
   toolCalls: ToolCallView[]
   thinkingSteps: ThinkingStep[]
   thinkingHint: string
+  reasoning: ReasoningState
+  answering: boolean
   usage: Record<string, number>
   error?: string
 }>()
@@ -21,6 +23,21 @@ const emit = defineEmits<{
   'open-artifact': [artifact: ArtifactInfo]
   copy: [text: string]
 }>()
+
+const hasThinking = computed(
+  () =>
+    props.thinkingSteps.length > 0 ||
+    props.toolCalls.length > 0 ||
+    props.reasoning.text.length > 0 ||
+    props.streaming,
+)
+
+/** Attach the thinking panel directly above the run's answer, DeepSeek-style. */
+const thinkingAnchorId = computed(() => {
+  if (!hasThinking.value) return ''
+  const last = props.messages[props.messages.length - 1]
+  return last && last.role === 'assistant' ? last.id : ''
+})
 
 /** Distance from the bottom (px) still treated as "following". */
 const NEAR_BOTTOM = 80
@@ -76,6 +93,9 @@ watch(
     props.thinkingSteps.length,
     props.streaming,
     props.thinkingHint,
+    props.reasoning.text.length,
+    props.reasoning.running,
+    props.answering,
     props.streaming ? props.toolCalls[props.toolCalls.length - 1]?.status : '',
   ],
   follow,
@@ -138,20 +158,31 @@ onBeforeUnmount(() => {
             <span>还没有消息，开始新的对话吧。</span>
           </div>
 
-          <MessageItem
-            v-for="message in messages"
-            :key="message.id"
-            :message="message"
-            @copy="emit('copy', $event)"
-            @open-artifact="emit('open-artifact', $event)"
-          />
+          <template v-for="message in messages" :key="message.id">
+            <AgentThinkingPanel
+              v-if="thinkingAnchorId === message.id"
+              :steps="thinkingSteps"
+              :running="streaming"
+              :hint="thinkingHint"
+              :usage="usage"
+              :reasoning="reasoning"
+              :answering="answering"
+            />
+            <MessageItem
+              :message="message"
+              @copy="emit('copy', $event)"
+              @open-artifact="emit('open-artifact', $event)"
+            />
+          </template>
 
           <AgentThinkingPanel
-            v-if="thinkingSteps.length || toolCalls.length || streaming"
+            v-if="hasThinking && !thinkingAnchorId"
             :steps="thinkingSteps"
             :running="streaming"
             :hint="thinkingHint"
             :usage="usage"
+            :reasoning="reasoning"
+            :answering="answering"
           />
 
           <el-alert

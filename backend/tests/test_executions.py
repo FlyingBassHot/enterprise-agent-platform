@@ -9,8 +9,9 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.contracts import ChatMessage, ChatResult, Usage
-from app.infrastructure.database.session import get_db
+from app.infrastructure.database.session import get_db, get_session_factory
 from app.main import app
+from app.modules.execution.models import CompactionEntry
 from app.modules.execution.router import get_execution_service
 from app.modules.execution.service import (
     _MEMORY_TASKS,
@@ -285,6 +286,43 @@ async def test_execution_completes_and_streams_events(
     assert "event: execution_completed" in resumed_body
 
 
+async def test_execution_compactions_are_persisted_and_scoped(
+    client: AsyncClient, admin: dict[str, str], install_runtime
+) -> None:
+    install_runtime()
+    execution = await _create_execution(client, admin, input="compact me")
+    await _wait_for_status(client, admin, execution["id"], {"completed"})
+    async with get_session_factory()() as session:
+        session.add(
+            CompactionEntry(
+                execution_id=execution["id"],
+                summary="## Goal\ncontinue",
+                first_kept_entry_id="index:3",
+                boundary_index=3,
+                tokens_before=1200,
+                tokens_after=300,
+                usage={"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
+            )
+        )
+        await session.commit()
+
+    response = await client.get(
+        f"{API}/executions/{execution['id']}/compactions", headers=admin
+    )
+    assert response.status_code == 200, response.text
+    entries = response.json()
+    assert len(entries) == 1
+    assert entries[0]["summary"].startswith("## Goal")
+    assert entries[0]["boundary_index"] == 3
+    assert entries[0]["tokens_after"] < entries[0]["tokens_before"]
+
+    viewer = await _create_viewer(client, admin)
+    denied = await client.get(
+        f"{API}/executions/{execution['id']}/compactions", headers=viewer
+    )
+    assert denied.status_code == 403
+
+
 async def test_tool_call_events_and_final_answer(
     client: AsyncClient, admin: dict[str, str], install_runtime
 ) -> None:
@@ -487,6 +525,7 @@ async def test_budget_exhaustion_is_resumable(
                 "content": "partial answer",
                 "tool_calls": [{"name": "echo", "arguments": {"value": 1}}],
             },
+            {"tool_calls": [{"name": "echo", "arguments": {"value": 2}}]},
             {"content": "final answer"},
         ]
     )
@@ -495,13 +534,18 @@ async def test_budget_exhaustion_is_resumable(
 
     execution = await _create_execution(client, admin, input="do the job")
     body = await _wait_for_status(client, admin, execution["id"], {"incomplete"})
-    assert body["output_text"] == "partial answer"
-    assert body["output_payload"]["partial"] is True
-    assert body["error"] is None
+    assert body["output_text"] is None
+    assert body["output_payload"]["stop_reason"] == "empty_response"
+    assert body["output_payload"]["partial"] is False
+    assert body["error"] is not None
 
     events = await client.get(f"{API}/executions/{execution['id']}/events", headers=admin)
     assert events.status_code == 200, events.text
-    assert any(item["type"] == "execution_incomplete" for item in events.json())
+    incomplete_events = [
+        item for item in events.json() if item["type"] == "execution_incomplete"
+    ]
+    assert incomplete_events
+    assert "error" in incomplete_events[0]["payload"]
 
     resumed = await client.post(
         f"{API}/executions/{execution['id']}/resume",
@@ -833,3 +877,78 @@ async def test_custom_conversation_title_is_not_overwritten(
     assert fetched.status_code == 200, fetched.text
     assert fetched.json()["title"] == "自定义标题"
     assert model.title_calls == []
+
+
+async def test_uploaded_artifact_binds_to_user_message(
+    client: AsyncClient, admin: dict[str, str], install_runtime
+) -> None:
+    install_runtime()
+    upload = await client.post(
+        f"{API}/artifacts",
+        headers=admin,
+        files={"file": ("clipboard.png", b"not-a-real-png", "image/png")},
+    )
+    assert upload.status_code == 201, upload.text
+    artifact = upload.json()
+
+    execution = await _create_execution(
+        client, admin, input="what is in this image?", artifact_ids=[artifact["id"]]
+    )
+    await _wait_for_status(client, admin, execution["id"], {"completed"})
+    messages = (
+        await client.get(
+            f"{API}/conversations/{execution['conversation_id']}/messages", headers=admin
+        )
+    ).json()
+    user_message = next(message for message in messages if message["role"] == "user")
+
+    listed = await client.get(
+        f"{API}/conversations/{execution['conversation_id']}/artifacts", headers=admin
+    )
+    assert listed.status_code == 200, listed.text
+    [bound] = listed.json()
+    assert bound["id"] == artifact["id"]
+    assert bound["message_id"] == user_message["id"]
+    assert bound["execution_id"] == execution["id"]
+
+
+async def test_artifact_version_creates_new_row_and_rejects_non_editable(
+    client: AsyncClient, admin: dict[str, str], install_runtime
+) -> None:
+    install_runtime()
+    upload = await client.post(
+        f"{API}/artifacts",
+        headers=admin,
+        files={"file": ("report.md", b"# draft", "text/markdown")},
+    )
+    assert upload.status_code == 201, upload.text
+    original = upload.json()
+
+    created = await client.post(
+        f"{API}/artifacts/{original['id']}/versions",
+        headers=admin,
+        json={"content": "# final\n"},
+    )
+    assert created.status_code == 201, created.text
+    version = created.json()
+    assert version["id"] != original["id"]
+    assert version["version"] == original["version"] + 1
+    assert version["filename"] == original["filename"]
+    assert version["size"] == len(b"# final\n")
+
+    original_body = await client.get(f"{API}/artifacts/{original['id']}", headers=admin)
+    assert original_body.content == b"# draft"
+    version_body = await client.get(f"{API}/artifacts/{version['id']}", headers=admin)
+    assert version_body.content == b"# final\n"
+
+    binary = await client.post(
+        f"{API}/artifacts",
+        headers=admin,
+        files={"file": ("data.xlsx", b"binary", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    rejected = await client.post(
+        f"{API}/artifacts/{binary.json()['id']}/versions",
+        headers=admin,
+        json={"content": "nope"},
+    )
+    assert rejected.status_code == 422, rejected.text

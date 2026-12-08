@@ -4,7 +4,14 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useExecutionStream, type ExecutionEventDto } from '@shared/composables/useExecutionStream'
 import { formatBytes } from '@shared/utils/format'
-import type { ThinkingStep } from '@shared/components/thinking'
+import {
+  appendReasoning,
+  createReasoningState,
+  finishReasoningSegment,
+  resetReasoningState,
+  stopReasoning,
+  type ThinkingStep,
+} from '@shared/components/thinking'
 import AgentHeader from '@own/components/layout/AgentHeader.vue'
 import AgentSelector from '@own/components/layout/AgentSelector.vue'
 import AppSidebar from '@own/components/layout/AppSidebar.vue'
@@ -16,13 +23,14 @@ import FileExplorer from '@own/components/files/FileExplorer.vue'
 import FilePreviewDialog from '@own/components/FilePreviewDialog.vue'
 import QuotaBar from '@own/components/QuotaBar.vue'
 import { describeError } from '@own/api/client'
-import { artifactsApi, executionsApi, filesApi, storageApi, userAgentsApi } from '@own/api/user'
+import { artifactsApi, executionsApi, filesApi, modelsApi, storageApi, userAgentsApi } from '@own/api/user'
 import { useAgentsStore } from '@own/stores/agents'
 import { useAuthStore } from '@own/stores/auth'
 import type {
   AgentSuggestion,
   AgentView,
   ArtifactInfo,
+  AvailableModel,
   ChatMessage,
   ConversationInfo,
   ExecutionInfo,
@@ -70,6 +78,8 @@ const selectedAgent = computed<AgentView | null>(() => agentsStore.byId(agentId.
 
 const conversations = ref<ConversationInfo[]>([])
 const conversationsLoading = ref(false)
+const availableModels = ref<AvailableModel[]>([])
+const selectedModelId = ref('')
 const conversationsError = ref('')
 
 interface WorkspaceFolder {
@@ -192,6 +202,8 @@ const liveStatus = ref('')
 const liveToolCalls = ref<ToolCallView[]>([])
 const thinkingSteps = ref<ThinkingStep[]>([])
 const thinkingHint = ref('')
+const reasoning = reactive(createReasoningState())
+const answering = ref(false)
 const liveUsage = ref<Record<string, number>>({})
 const streamSeq = ref(0)
 const assistantDraftId = ref('')
@@ -264,7 +276,7 @@ const canSend = computed(
     !isActive.value &&
     !sending.value &&
     !uploading.value &&
-    draft.value.trim().length > 0,
+    (draft.value.trim().length > 0 || attachments.value.length > 0),
 )
 
 const composerDisabled = computed(() => !selectedAgent.value || sending.value)
@@ -468,6 +480,8 @@ function resetLiveState() {
   liveToolCalls.value = []
   thinkingSteps.value = []
   thinkingHint.value = ''
+  resetReasoningState(reasoning)
+  answering.value = false
   liveUsage.value = {}
   assistantDraftId.value = ''
   liveStatus.value = ''
@@ -490,6 +504,19 @@ function clearChat() {
   activeArtifact.value = null
   rightVisible.value = false
   resetLiveState()
+}
+
+async function loadAvailableModels() {
+  try {
+    const models = await modelsApi.available()
+    availableModels.value = models
+    if (!selectedModelId.value) {
+      selectedModelId.value =
+        models.find((item) => item.is_default)?.id || models[0]?.id || ''
+    }
+  } catch {
+    availableModels.value = []
+  }
 }
 
 async function loadConversations(autoSelect = false) {
@@ -779,11 +806,6 @@ async function openAgents() {
   await agentsStore.load(true)
 }
 
-function handleSettings(command: 'account' | 'agents') {
-  if (command === 'account') void openAccount()
-  if (command === 'agents') void openAgents()
-}
-
 function chooseAgentById(id: string) {
   const agent = agentsStore.byId(id)
   if (!agent) return
@@ -917,6 +939,12 @@ function openArtifact(artifact: ArtifactInfo) {
   activeArtifact.value = artifact
   fileTab.value = 'artifacts'
   rightVisible.value = true
+}
+
+function onArtifactUpdated(artifact: ArtifactInfo) {
+  upsertArtifact(artifact)
+  attachArtifactToMessage(artifact)
+  activeArtifact.value = artifact
 }
 
 function textField(value: unknown, fallback: string): string {
@@ -1129,6 +1157,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_started':
       liveStatus.value = 'running'
       thinkingHint.value = '正在理解你的问题…'
+      reasoning.stopped = false
       if (!thinkingSteps.value.some((item) => item.id === 'thinking')) {
         thinkingSteps.value.push({
           id: 'thinking',
@@ -1140,9 +1169,24 @@ function handleStreamEvent(event: ExecutionEventDto) {
       clearQueuePolling()
       queuePosition.value = null
       break
+    case 'model_thinking_delta': {
+      const content = String(payload.content ?? '')
+      if (!content) break
+      appendReasoning(reasoning, content)
+      break
+    }
+    case 'model_thinking_completed': {
+      const duration = Number(payload.duration_ms)
+      finishReasoningSegment(
+        reasoning,
+        Number.isFinite(duration) ? duration : undefined,
+      )
+      break
+    }
     case 'message_delta': {
       const delta = String(payload.delta ?? payload.content ?? '')
       if (!delta) break
+      answering.value = true
       thinkingHint.value = '正在生成回答…'
       const thinking = thinkingSteps.value.find((item) => item.id === 'thinking')
       if (thinking) thinking.title = '正在生成回答…'
@@ -1195,6 +1239,8 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_completed': {
       stopDraftStreaming()
       thinkingHint.value = ''
+      finishReasoningSegment(reasoning)
+      reasoning.stopped = false
       markThinkingSteps('success')
       mergeUsage(liveUsage.value, payload.usage)
       const output = String(payload.output ?? '')
@@ -1209,16 +1255,51 @@ function handleStreamEvent(event: ExecutionEventDto) {
       void finalizeRun('completed')
       break
     }
-    case 'execution_incomplete':
+    case 'execution_incomplete': {
       stopDraftStreaming()
       thinkingHint.value = ''
+      stopReasoning(reasoning)
       markThinkingSteps('failed')
       mergeUsage(liveUsage.value, payload.usage)
+      const stopReason = String(payload.stop_reason || '')
+      const payloadError = String(payload.error || '')
+      const output = String(payload.output || '')
+      if (output && !messages.value.some((item) => item.role === 'assistant' && item.content)) {
+        messages.value.push({
+          id: `local-assistant-${Date.now()}`,
+          role: 'assistant',
+          content: output,
+          created_at: new Date().toISOString(),
+        })
+      }
+      if (!chatError.value) {
+        if (payloadError) chatError.value = payloadError
+        else if (stopReason === 'empty_response')
+          chatError.value = '模型未返回有效回答；本轮未完成，可直接发送下一条消息继续。'
+        else if (stopReason === 'reasoning_exhausted')
+          chatError.value =
+            '模型把输出预算用于内部推理，没有产生正文或工具调用；请降低 reasoning effort 或换用非推理模型。'
+        else if (stopReason === 'output_limit')
+          chatError.value =
+            '模型连续达到输出上限，已用完两次续接；请拆分任务或降低 reasoning effort 后重试。'
+        else if (stopReason === 'output_truncated')
+          chatError.value =
+            '模型输出或工具参数被截断，平台已停止本轮；请拆分任务或改用分块写入工作区后重试。'
+        else if (stopReason === 'token_budget')
+          chatError.value = '本轮 token 预算已用完；请提高预算或拆分任务后重试。'
+        else if (stopReason === 'phase_token_budget')
+          chatError.value = '当前阶段 token 预算已用完；请提高预算或拆分任务后重试。'
+        else if (stopReason)
+          chatError.value = `本轮未完成（${stopReason}），可继续发送下一条消息。`
+        else chatError.value = '本轮未完成，可继续发送下一条消息。'
+      }
       void finalizeRun('incomplete')
       break
+    }
     case 'execution_failed':
       stopDraftStreaming()
       thinkingHint.value = ''
+      stopReasoning(reasoning)
       markThinkingSteps('failed')
       chatError.value = String(payload.error || '执行失败')
       void finalizeRun('failed')
@@ -1226,6 +1307,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'execution_cancelled':
       stopDraftStreaming()
       thinkingHint.value = ''
+      stopReasoning(reasoning)
       markThinkingSteps('failed')
       void finalizeRun('cancelled')
       break
@@ -1288,6 +1370,7 @@ async function send() {
         role: 'user',
         content: text,
         created_at: new Date().toISOString(),
+        artifacts: uploaded.length ? [...uploaded] : undefined,
       })
       draft.value = ''
       attachments.value = []
@@ -1301,6 +1384,7 @@ async function send() {
       agent_id: requestAgentId,
       conversation_id: conversationId,
       input: text,
+      model_config_id: selectedModelId.value || null,
       artifact_ids: artifactIds,
     })
     if (requestAgentId !== agentId.value) return
@@ -1489,6 +1573,8 @@ watch(
   async (next, previous) => {
     if (next === previous) return
     if (next) persistAgent(next)
+    selectedModelId.value = ''
+    void loadAvailableModels()
     clearChat()
     resetRuntimes()
     autoSelectPending = true
@@ -1509,6 +1595,7 @@ onMounted(async () => {
   mediaQuery.addEventListener('change', handleViewportChange)
   window.addEventListener('keydown', handleGlobalKeydown)
   void loadWorkspaceFolders()
+  void loadAvailableModels()
   await ensureDefaultAgent()
   if (agentId.value) {
     await loadConversations(autoSelectPending)
@@ -1548,7 +1635,7 @@ onBeforeUnmount(() => {
       @select-session="handleSelectSession"
       @delete-session="handleDeleteSession"
       @open-files="openSidebarFiles"
-      @open-settings="handleSettings"
+      @open-account="openAccount"
       @refresh="refreshConversations"
       @close-mobile="mobileOpen = false"
     />
@@ -1573,39 +1660,14 @@ onBeforeUnmount(() => {
           :status-label="headerStatusLabel"
           :status-class="statusClass(status)"
           :connected="streamConnected"
-          :can-stop="canStop"
           :artifact-count="panelArtifacts.length"
           :right-open="rightVisible"
           :conversation-title="selectedConversation?.title || ''"
           :loading="agentsStore.loading"
           @open-agents="openAgents"
           @toggle-files="togglePreview"
-          @stop="cancelGeneration"
-          @open-settings="handleSettings"
         />
 
-        <button
-          class="memory-entry"
-          type="button"
-          title="长期记忆"
-          aria-label="长期记忆"
-          @click="router.push({ name: 'memory' })"
-        >
-          <svg
-            viewBox="0 0 24 24"
-            width="18"
-            height="18"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5z" />
-            <path d="M4 18.5A2.5 2.5 0 0 1 6.5 16H20" />
-          </svg>
-        </button>
       </div>
 
       <div ref="contentRow" class="content-row" :class="{ resizing }">
@@ -1629,6 +1691,9 @@ onBeforeUnmount(() => {
               <Composer
                 v-model="draft"
                 :attachments="attachments"
+                :models="availableModels"
+                :model-id="selectedModelId"
+                :model-disabled="isActive || sending"
                 :sending="sending"
                 :uploading="uploading"
                 :can-send="canSend"
@@ -1639,6 +1704,7 @@ onBeforeUnmount(() => {
                 @stop="cancelGeneration"
                 @attach="onAttach"
                 @remove-attachment="removeAttachment"
+                @update:model-id="selectedModelId = $event"
               />
             </div>
           </div>
@@ -1652,6 +1718,8 @@ onBeforeUnmount(() => {
               :tool-calls="liveToolCalls"
               :thinking-steps="thinkingSteps"
               :thinking-hint="thinkingHint"
+              :reasoning="reasoning"
+              :answering="answering"
               :usage="liveUsage"
               :error="chatAlert"
               @open-artifact="openArtifact"
@@ -1661,6 +1729,9 @@ onBeforeUnmount(() => {
               <Composer
                 v-model="draft"
                 :attachments="attachments"
+                :models="availableModels"
+                :model-id="selectedModelId"
+                :model-disabled="isActive || sending"
                 :sending="sending"
                 :uploading="uploading"
                 :can-send="canSend"
@@ -1671,6 +1742,7 @@ onBeforeUnmount(() => {
                 @stop="cancelGeneration"
                 @attach="onAttach"
                 @remove-attachment="removeAttachment"
+                @update:model-id="selectedModelId = $event"
               />
             </div>
           </template>
@@ -1751,6 +1823,7 @@ onBeforeUnmount(() => {
               :open="true"
               @close="closeArtifact"
               @select="selectArtifact"
+              @updated="onArtifactUpdated"
             />
 
             <div v-show="fileTab === 'files'" class="preview-body">
@@ -1887,31 +1960,6 @@ onBeforeUnmount(() => {
 .mobile-menu:hover {
   background: var(--surface);
   color: var(--text);
-}
-
-.memory-entry {
-  display: grid;
-  flex: 0 0 48px;
-  place-items: center;
-  width: 48px;
-  height: 56px;
-  padding: 0;
-  border: 0;
-  border-left: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--muted);
-  cursor: pointer;
-}
-
-.memory-entry:hover {
-  background: var(--surface);
-  color: var(--text);
-}
-
-.memory-entry:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
 }
 
 .content-row {

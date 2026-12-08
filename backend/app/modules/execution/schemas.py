@@ -143,6 +143,18 @@ class ExecutionEventOut(_ORMModel):
     created_at: datetime
 
 
+class CompactionEntryOut(_ORMModel):
+    id: str
+    execution_id: str
+    summary: str
+    first_kept_entry_id: str | None = None
+    boundary_index: int
+    tokens_before: int
+    tokens_after: int
+    usage: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+
 class LLMCallOut(_ORMModel):
     id: str
     execution_id: str
@@ -225,6 +237,10 @@ class ExecutionQueueOut(BaseModel):
 # ---------------------------------------------------------------------------
 # Artifacts
 # ---------------------------------------------------------------------------
+
+
+class ArtifactVersionCreate(BaseModel):
+    content: str = Field(min_length=1, max_length=4_000_000)
 
 
 class ArtifactOut(_ORMModel):
