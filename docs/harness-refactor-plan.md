@@ -263,14 +263,26 @@ flowchart TD
 ```text
 Phase A  Plan/Build/Verify        ← 已完成
    ↓
-Phase B  Thinking Budget
+Phase B  Thinking Budget          ← 已完成
    ↓
-Phase C  Tool Result Budget
+Phase C  Tool Result Budget       ← 已完成
    ↓
-Phase D  Read-before-write
+Phase D  Read-before-write        ← Agent 循环完成；workflow 待接
    ↓
-Phase E  Provider 方言矩阵
+Phase E  Provider 方言矩阵         ← Qwen/DeepSeek 为主，Anthropic 次要
 ```
+
+当前进度（2026-12-08）：
+
+| 阶段 | 状态 |
+|---|---|
+| Phase A Plan/Build/Verify | 完成 |
+| Phase B Thinking / 阶段预算 | 完成；模型目录已接管默认 context |
+| Phase C Tool Result Budget / 落盘 | 完成 |
+| Phase D Read-before-write | Agent 完成；Workflow 待复用 |
+| Phase E Provider 方言 | Qwen/DeepSeek 完成；Anthropic 次要方言完成；更多 fixture 待补 |
+| 额外能力 | 原生视觉、checkpoint 图片加密、Qwen/DeepSeek 模型目录 |
+| 下一阶段 | Workflow 文件守卫 → 部署加固（PostgreSQL/Redis/S3/多租户） |
 
 每个 Phase 的合并门槛：
 
@@ -373,7 +385,7 @@ Phase E  Provider 方言矩阵
 - `thinking_budget_field` 增加安全校验与模型管理 UI
 - 工具结果零预算/超预算标记不再越界
 
-仍待补：think-tag 流式增量显示、Anthropic 完整 tool_use block、workflow 文件守卫复用。
+仍待补：workflow 文件守卫复用、更多真实 provider fixture；think-tag 流式增量与 Anthropic tool_use 已完成。
 
 ---
 
