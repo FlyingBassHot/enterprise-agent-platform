@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
+import uuid
+from pathlib import Path
 
 import pytest
 from asgi_lifespan import LifespanManager
@@ -39,6 +42,49 @@ def install_test_scheduler() -> None:
             per_user_limit=TEST_SCHEDULER_LIMIT,
         )
     )
+
+
+_TEMPLATE_DB: Path | None = None
+
+
+async def _reset_database_engine() -> None:
+    from app.infrastructure.database import session as database_session
+
+    if database_session._engine is not None:
+        await database_session._engine.dispose()
+    database_session._engine = None
+    database_session._session_factory = None
+
+
+@pytest.fixture(autouse=True)
+async def _fresh_database():
+    """Give every test its own SQLite file so a leaked writer cannot block
+    the next test (the suite shares one event loop and process)."""
+
+    global _TEMPLATE_DB
+    from app.core.config import get_settings
+    from app.infrastructure.database import session as database_session
+
+    settings = get_settings()
+    original_url = settings.database_url
+    test_dir = Path(_TEST_DIR)
+    if _TEMPLATE_DB is None:
+        _TEMPLATE_DB = test_dir / "schema-template.db"
+        settings.database_url = f"sqlite+aiosqlite:///{_TEMPLATE_DB}"
+        await _reset_database_engine()
+        await database_session.init_db()
+        await _reset_database_engine()
+    path = test_dir / f"test-{uuid.uuid4().hex}.db"
+    shutil.copyfile(_TEMPLATE_DB, path)
+    settings.database_url = f"sqlite+aiosqlite:///{path}"
+    await _reset_database_engine()
+    try:
+        yield
+    finally:
+        await _reset_database_engine()
+        settings.database_url = original_url
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{path}{suffix}").unlink(missing_ok=True)
 
 
 @pytest.fixture(autouse=True)

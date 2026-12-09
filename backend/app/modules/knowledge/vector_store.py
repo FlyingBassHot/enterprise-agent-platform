@@ -6,6 +6,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+# Register index_generations / retrieval_metrics with Base.metadata. The
+# canonical model registry is maintained by the foundation team; importing the
+# retrieval package here guarantees auto-create and Alembic see the tables
+# whenever the knowledge service loads at startup.
+import app.modules.retrieval  # noqa: E402,F401
 from app.core.contracts import RetrievalChunk
 
 _TOKEN = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]+", re.IGNORECASE)
@@ -101,6 +106,64 @@ class HeuristicReranker:
             chunk.model_copy(update={"score": round(score, 6)})
             for score, chunk in rescored[:limit]
         ]
+
+
+def rrf_fuse(
+    vector_hits: Sequence[RetrievalChunk],
+    keyword_hits: Sequence[RetrievalChunk],
+    *,
+    k: int = 60,
+    vector_weight: float = 1.0,
+    keyword_weight: float = 1.0,
+    limit: int | None = None,
+) -> list[RetrievalChunk]:
+    """Reciprocal-rank fusion of two independently ordered hit lists.
+
+    ``k`` is the RRF constant (60 is the common default). Scores are fused per
+    ``chunk_id``; content and metadata come from the vector hit when present,
+    otherwise from the keyword hit. Both source ranks are retained in metadata
+    for diagnostics. Ties are resolved by chunk id so output is deterministic.
+    """
+
+    constant = max(1, int(k))
+    fused: dict[str, RetrievalChunk] = {}
+    scores: dict[str, float] = {}
+    vector_rank: dict[str, int] = {}
+    keyword_rank: dict[str, int] = {}
+
+    for rank, hit in enumerate(vector_hits, start=1):
+        previous = fused.get(hit.chunk_id)
+        if previous is None or hit.score > previous.score:
+            fused[hit.chunk_id] = hit
+        vector_rank[hit.chunk_id] = rank
+        scores[hit.chunk_id] = scores.get(hit.chunk_id, 0.0) + vector_weight / (
+            constant + rank
+        )
+
+    for rank, hit in enumerate(keyword_hits, start=1):
+        fused.setdefault(hit.chunk_id, hit)
+        keyword_rank[hit.chunk_id] = rank
+        scores[hit.chunk_id] = scores.get(hit.chunk_id, 0.0) + keyword_weight / (
+            constant + rank
+        )
+
+    ordered = sorted(fused.values(), key=lambda hit: (-scores[hit.chunk_id], hit.chunk_id))
+    if limit is not None:
+        ordered = ordered[: max(1, int(limit))]
+    results: list[RetrievalChunk] = []
+    for hit in ordered:
+        metadata = {
+            **hit.metadata,
+            "fusion": "rrf",
+            "vector_rank": vector_rank.get(hit.chunk_id),
+            "keyword_rank": keyword_rank.get(hit.chunk_id),
+        }
+        results.append(
+            hit.model_copy(
+                update={"score": round(scores[hit.chunk_id], 8), "metadata": metadata}
+            )
+        )
+    return results
 
 
 class LocalVectorStore:

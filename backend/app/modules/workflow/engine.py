@@ -45,6 +45,7 @@ from app.modules.runtime.context import (
     truncate_tool_output,
 )
 from app.modules.runtime.file_guard import GuardedToolGateway
+from app.modules.runtime.retrieval import resolve_knowledge_scope
 from app.modules.workflow.schemas import WorkflowNode, WorkflowSnapshot
 
 if TYPE_CHECKING:
@@ -327,6 +328,9 @@ class _WorkflowExecutor:
         sink: ExecutionSink,
         user: UserContext,
         execution_id: str,
+        knowledge_scope_resolver: (
+            Callable[[UserContext], Awaitable[Sequence[str]]] | None
+        ) = None,
     ) -> None:
         self.snapshot = snapshot
         self.definition = snapshot.definition
@@ -338,6 +342,7 @@ class _WorkflowExecutor:
         self.sink = sink
         self.user = user
         self.execution_id = execution_id
+        self.knowledge_scope_resolver = knowledge_scope_resolver
 
     # -- helpers ---------------------------------------------------------
 
@@ -625,34 +630,63 @@ class _WorkflowExecutor:
                     },
                 )
         chunks = []
-        if (
-            snapshot.retrieval_enabled
-            and snapshot.knowledge_base_ids
-            and self.knowledge_gateway is not None
-        ):
-            chunks = await self.knowledge_gateway.search(
-                knowledge_base_ids=snapshot.knowledge_base_ids,
-                query=input_text,
-                user=self.user,
-                top_k=snapshot.retrieval_top_k,
+        if snapshot.retrieval_enabled and self.knowledge_gateway is not None:
+            base_ids, scope_error = await resolve_knowledge_scope(
+                self.knowledge_scope_resolver,
+                self.user,
+                snapshot.knowledge_base_ids,
             )
-            if chunks:
+            if scope_error is not None:
                 await self.sink.emit(
-                    "knowledge_retrieved",
+                    "knowledge_retrieval_failed",
                     {
                         "node_id": node.id,
-                        "count": len(chunks),
-                        "citations": [
-                            {
-                                "chunk_id": chunk.chunk_id,
-                                "document_id": chunk.document_id,
-                                "document_title": chunk.document_title,
-                                "score": chunk.score,
-                            }
-                            for chunk in chunks
-                        ],
+                        "phase": "workflow_agent",
+                        "reason": scope_error,
+                        "degraded": True,
                     },
                 )
+            elif base_ids and input_text.strip():
+                try:
+                    chunks = list(
+                        await self.knowledge_gateway.search(
+                            knowledge_base_ids=base_ids,
+                            query=input_text,
+                            user=self.user,
+                            top_k=snapshot.retrieval_top_k,
+                        )
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - retrieval degrades the node
+                    await self.sink.emit(
+                        "knowledge_retrieval_failed",
+                        {
+                            "node_id": node.id,
+                            "phase": "workflow_agent",
+                            "reason": "search_failed",
+                            "error": str(exc)[:300],
+                            "degraded": True,
+                        },
+                    )
+                else:
+                    if chunks:
+                        await self.sink.emit(
+                            "knowledge_retrieved",
+                            {
+                                "node_id": node.id,
+                                "count": len(chunks),
+                                "citations": [
+                                    {
+                                        "chunk_id": chunk.chunk_id,
+                                        "document_id": chunk.document_id,
+                                        "document_title": chunk.document_title,
+                                        "score": chunk.score,
+                                    }
+                                    for chunk in chunks
+                                ],
+                            },
+                        )
         system_prompt = build_system_prompt(
             snapshot,
             variables=variables,
@@ -1054,16 +1088,42 @@ class _WorkflowExecutor:
             metadata_filter = render_value(metadata_filter, variables)
         else:
             metadata_filter = None
-        chunks = await self._with_retry(
-            node,
-            lambda: self.knowledge_gateway.search(  # type: ignore[union-attr]
-                knowledge_base_ids=list(bases),
-                query=query,
-                user=self.user,
-                top_k=top_k,
-                metadata_filter=metadata_filter,
-            ),
-        )
+        if self.knowledge_scope_resolver is not None:
+            # Production: ignore legacy snapshot ids entirely and use the
+            # authenticated user's personal library.
+            base_ids, scope_error = await resolve_knowledge_scope(
+                self.knowledge_scope_resolver, self.user, ()
+            )
+        else:
+            # Legacy/custom gateway doubles without a resolver keep the
+            # explicit ids they were configured with.
+            base_ids, scope_error = list(bases), None
+        chunks = []
+        degraded_reason: str | None = None
+        degraded_error: str | None = None
+        if scope_error is not None:
+            degraded_reason = scope_error
+        elif not base_ids:
+            degraded_reason = "no_authorized_base"
+        elif query.strip():
+            try:
+                chunks = list(
+                    await self._with_retry(
+                        node,
+                        lambda: self.knowledge_gateway.search(  # type: ignore[union-attr]
+                            knowledge_base_ids=list(base_ids),
+                            query=query,
+                            user=self.user,
+                            top_k=top_k,
+                            metadata_filter=metadata_filter,
+                        ),
+                    )
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - degrade instead of failing
+                degraded_reason = "search_failed"
+                degraded_error = str(exc)[:300]
         citations = [
             {
                 "label": f"K{index}",
@@ -1083,11 +1143,29 @@ class _WorkflowExecutor:
                 f"(chunk={chunk.chunk_id}, score={chunk.score:.3f})\n"
                 f"{chunk.content.strip()[:1200]}"
             )
-        context = "\n\n".join(parts) if chunks else ""
-        await self.sink.emit(
-            "knowledge_retrieved",
-            {"query": query, "count": len(citations), "citations": citations, "node_id": node.id},
-        )
+        if degraded_reason is not None:
+            context = f"知识检索不可用（{degraded_reason}）；不要编造检索结果。"
+            await self.sink.emit(
+                "knowledge_retrieval_failed",
+                {
+                    "node_id": node.id,
+                    "phase": "workflow_knowledge",
+                    "reason": degraded_reason,
+                    "error": degraded_error,
+                    "degraded": True,
+                },
+            )
+        else:
+            context = "\n\n".join(parts) if chunks else ""
+            await self.sink.emit(
+                "knowledge_retrieved",
+                {
+                    "query": query,
+                    "count": len(citations),
+                    "citations": citations,
+                    "node_id": node.id,
+                },
+            )
         key = _output_key(config, "knowledge")
         return _Outcome(
             output=context,
@@ -1887,6 +1965,9 @@ def build_workflow_graph(
     skill_gateway: SkillGateway | None = None,
     agent_loader: AgentLoader | None = None,
     checkpointer: Any = None,
+    knowledge_scope_resolver: (
+        Callable[[UserContext], Awaitable[Sequence[str]]] | None
+    ) = None,
 ) -> CompiledStateGraph:
     """Compile the frozen definition into a LangGraph state graph."""
 
@@ -1901,6 +1982,7 @@ def build_workflow_graph(
         sink=sink,
         user=user,
         execution_id=execution_id,
+        knowledge_scope_resolver=knowledge_scope_resolver,
     )
     graph: StateGraph = StateGraph(WorkflowState)
     nodes = {node.id: node for node in definition.nodes}

@@ -16,12 +16,12 @@ from app.infrastructure.database.session import get_db
 from app.main import app
 from app.modules.execution.router import get_execution_service
 from app.modules.execution.service import (
-    _MEMORY_TASKS,
     _TASKS,
     _TITLE_TASKS,
     ExecutionService,
 )
 from app.modules.runtime.checkpoint import close_checkpointer
+from tests.rag_test_helpers import wait_for_durable_jobs
 from tests.test_agents import create_model_config
 from tests.test_executions import published_agent_id
 from tests.test_runtime import FakeLoader, FakeModel, make_snapshot
@@ -70,11 +70,9 @@ async def _cleanup_runtime_state():
         task.cancel()
     if title_tasks:
         await asyncio.gather(*title_tasks, return_exceptions=True)
-    memory_tasks = [task for task in _MEMORY_TASKS if not task.done()]
-    for task in memory_tasks:
-        task.cancel()
-    if memory_tasks:
-        await asyncio.gather(*memory_tasks, return_exceptions=True)
+    # Completion extraction is a durable job row now; wait on the real job
+    # state instead of an in-process task set.
+    await wait_for_durable_jobs("memory_extract")
     app.dependency_overrides.pop(get_execution_service, None)
     await close_checkpointer()
 

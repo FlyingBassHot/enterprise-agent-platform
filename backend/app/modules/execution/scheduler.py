@@ -165,7 +165,11 @@ class ExecutionScheduler:
         if active is None:
             return False
         self._release(active)
-        if active.task is not None and not active.task.done():
+        if (
+            active.task is not None
+            and not active.task.done()
+            and not active.task.cancelling()
+        ):
             active.task.cancel()
         self._dispatch()
         return True

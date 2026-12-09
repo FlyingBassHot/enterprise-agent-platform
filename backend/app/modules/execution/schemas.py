@@ -243,6 +243,10 @@ class ArtifactVersionCreate(BaseModel):
     content: str = Field(min_length=1, max_length=4_000_000)
 
 
+class ArtifactIngestRequest(BaseModel):
+    knowledge_base_id: str | None = None
+
+
 class ArtifactOut(_ORMModel):
     id: str
     filename: str
@@ -261,6 +265,10 @@ class ArtifactOut(_ORMModel):
     mime_type: str = ""
     preview_url: str = ""
     download_url: str = ""
+    ingestion_status: str = ""
+    knowledge_document_id: str | None = None
+    knowledge_base_id: str | None = None
+    ingestion_error: str = ""
     created_at: datetime
 
 
@@ -268,6 +276,7 @@ __all__ = [
     "AgentMetricsOut",
     "ApprovalDecision",
     "ApprovalOut",
+    "ArtifactIngestRequest",
     "ArtifactOut",
     "CancelResult",
     "ConversationBranchOut",

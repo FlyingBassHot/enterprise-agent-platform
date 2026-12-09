@@ -25,16 +25,18 @@ import json
 import logging
 import re
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import and_, or_, select, text
+from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.contracts import ChatMessage, ModelGateway
 from app.infrastructure.database.session import get_session_factory
+from app.modules.memory.lifecycle import MemoryLifecycleService
 from app.modules.memory.models import (
     MEMORY_KINDS,
     MEMORY_SCOPES,
@@ -44,6 +46,12 @@ from app.modules.memory.models import (
     fingerprint_for,
     normalize_content,
     scope_key_for,
+)
+from app.modules.memory.planner import RelationPlanner
+from app.modules.memory.semantic import (
+    MemorySemanticIndex,
+    get_default_memory_index,
+    safe_search,
 )
 
 logger = logging.getLogger(__name__)
@@ -171,8 +179,25 @@ class MemoryService:
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
+        *,
+        planner: RelationPlanner | None = None,
+        semantic_index: MemorySemanticIndex | None = None,
     ) -> None:
         self.session_factory = session_factory or get_session_factory()
+        self._planner = planner
+        self._semantic_index = semantic_index
+
+    def lifecycle(self) -> MemoryLifecycleService:
+        return MemoryLifecycleService(
+            self.session_factory,
+            planner=self._planner,
+            semantic_index=self._semantic_index,
+        )
+
+    def semantic_index(self) -> MemorySemanticIndex | None:
+        if self._semantic_index is None:
+            self._semantic_index = get_default_memory_index()
+        return self._semantic_index
 
     async def context_for(
         self,
@@ -340,27 +365,38 @@ class MemoryService:
                 except IntegrityError:
                     await db.rollback()
                 return False
-            db.add(
-                UserMemory(
-                    user_id=user_id,
-                    agent_id=resolved_agent_id,
-                    scope=resolved_scope,
-                    workspace_id=resolved_workspace_id,
-                    scope_key=key,
-                    source_agent_id=resolved_source_agent,
-                    source_session_id=resolved_source_session,
-                    status="active",
-                    importance=weight,
-                    summary=_clip(summary, 300) or None,
-                    revision=1,
-                    kind=resolved_kind,
-                    content=normalized,
-                    fingerprint=fingerprint,
-                    conversation_id=conversation_id,
-                    confidence=score,
-                )
+            row = UserMemory(
+                user_id=user_id,
+                agent_id=resolved_agent_id,
+                scope=resolved_scope,
+                workspace_id=resolved_workspace_id,
+                scope_key=key,
+                source_agent_id=resolved_source_agent,
+                source_session_id=resolved_source_session,
+                status="active",
+                importance=weight,
+                summary=_clip(summary, 300) or None,
+                revision=1,
+                kind=resolved_kind,
+                content=normalized,
+                fingerprint=fingerprint,
+                conversation_id=conversation_id,
+                confidence=score,
             )
+            db.add(row)
             try:
+                await db.flush()
+                await self.lifecycle().record_version(
+                    db, row, action="ADD", actor_type="runtime"
+                )
+                from app.modules.memory.jobs import enqueue_memory_index
+
+                await enqueue_memory_index(
+                    db,
+                    user_id=user_id,
+                    memory_id=row.id,
+                    content_version=int(row.content_version or 1),
+                )
                 await db.commit()
             except IntegrityError:
                 await db.rollback()
@@ -379,18 +415,51 @@ class MemoryService:
         model_config_id: str | None = None,
         workspace_id: str | None = None,
         workspace_authorized: bool = False,
+        source_message_ids: Sequence[str] | None = None,
+        source_verified: bool = True,
+        observed_at: datetime | None = None,
+        execution_id: str | None = None,
+        verified_sources: Sequence[dict[str, Any]] | None = None,
     ) -> int:
-        """Ask the model for durable facts and store them in an allowed scope.
+        """Ask the model for durable facts, then apply them through lifecycle.
 
         The model's ``suggested_scope`` is advisory only: it is honoured when
         the corresponding switch is on (and the workspace is authorized),
         otherwise the fact lands in the caller's agent scope.
+
+        ``source_message_ids`` are the user messages this turn observed. They
+        are checked against deletion fences, so a background extraction queued
+        before a delete cannot recreate the fact with different wording.
         """
 
         switches = await self._settings(user_id)
         if not switches.write_enabled:
             return 0
-        transcript = f"用户: {user_text[:2000]}\n助手: {assistant_text[:3000]}".strip()
+        from app.modules.memory.roles import resolve_memory_config_id
+
+        role_config_id = await resolve_memory_config_id(self.session_factory)
+        effective_config_id = role_config_id or model_config_id
+        derived_messages, derived_sources, resolved_execution, observed = (
+            await self._resolve_provenance(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                execution_id=execution_id,
+                user_text=user_text,
+                observed_at=observed_at,
+            )
+        )
+        message_ids = list(source_message_ids or derived_messages)
+        extra_sources = [*(verified_sources or []), *derived_sources]
+        if observed_at is None:
+            observed_at = observed
+        verified_text = self._format_verified_sources(extra_sources)
+        transcript = (
+            f"用户: {user_text[:2000]}\n"
+            f"助手（仅供理解上下文，不能作为事实来源）: {assistant_text[:3000]}"
+        )
+        if verified_text:
+            transcript += f"\n已验证任务结果（可作为事实来源）:\n{verified_text}"
+        transcript = transcript.strip()
         if len(transcript) < 20:
             return 0
         allowed = ["agent"]
@@ -402,7 +471,7 @@ class MemoryService:
         try:
             response = await asyncio.wait_for(
                 model_gateway.chat(
-                    model_config_id=model_config_id,
+                    model_config_id=effective_config_id,
                     messages=[
                         ChatMessage(role="system", content=prompt),
                         ChatMessage(role="user", content=transcript),
@@ -419,6 +488,7 @@ class MemoryService:
         facts = _parse_facts(response.message.content)
         if not facts:
             return 0
+        lifecycle = self.lifecycle()
         stored = 0
         for item in facts:
             content = " ".join(str(item.get("content") or "").split())[:300]
@@ -429,25 +499,170 @@ class MemoryService:
                 kind = "fact"
             suggested = str(item.get("suggested_scope") or "").strip().lower()
             scope = suggested if suggested in allowed else "agent"
-            added = await self.add_fact(
-                user_id,
-                agent_id,
-                content,
-                kind=kind,
-                confidence=_clamp(item.get("confidence"), 0.6),
-                conversation_id=conversation_id,
+            outcome = await lifecycle.observe(
+                user_id=user_id,
+                agent_id=agent_id,
+                fact={
+                    "content": content,
+                    "kind": kind,
+                    "confidence": _clamp(item.get("confidence"), 0.6),
+                    "importance": _clamp(item.get("importance"), 0.5)
+                    if item.get("importance") is not None
+                    else None,
+                },
                 scope=scope,
                 workspace_id=workspace_id if scope == "workspace" else None,
-                source_agent_id=agent_id,
-                source_session_id=conversation_id,
-                importance=_clamp(item.get("importance"), 0.5)
-                if item.get("importance") is not None
-                else None,
-                enforce_settings=True,
+                conversation_id=conversation_id,
+                source_message_ids=message_ids,
+                source_type="message",
+                verified=source_verified,
+                observed_at=observed_at,
+                source_execution_id=(
+                    (resolved_execution.id if resolved_execution else None)
+                    or execution_id
+                ),
+                extra_sources=extra_sources,
+                model_gateway=model_gateway,
+                model_config_id=effective_config_id,
             )
-            if added:
-                stored += 1
+            stored += outcome.stored
         return stored
+
+    async def _resolve_provenance(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str | None,
+        execution_id: str | None,
+        user_text: str,
+        observed_at: datetime | None,
+    ) -> tuple[list[str], list[dict[str, Any]], Any, datetime | None]:
+        """Derive real source ids without trusting the model.
+
+        Returns ``(message_ids, verified_sources, execution, observed_at)``.
+        Only completed executions and done task steps become ``task_result``
+        sources; assistant speculation is never a source.
+        """
+
+        from app.modules.execution.models import AgentExecution, Message, TaskStep
+
+        message_ids: list[str] = []
+        sources: list[dict[str, Any]] = []
+        execution = None
+        try:
+            async with self.session_factory() as db:
+                if execution_id:
+                    execution = await db.get(AgentExecution, execution_id)
+                    if execution is not None and execution.user_id != user_id:
+                        execution = None
+                if execution is None and conversation_id:
+                    candidates = list(
+                        (
+                            await db.scalars(
+                                select(AgentExecution)
+                                .where(
+                                    AgentExecution.conversation_id == conversation_id,
+                                    AgentExecution.user_id == user_id,
+                                    AgentExecution.status == "completed",
+                                )
+                                .order_by(AgentExecution.updated_at.desc())
+                                .limit(5)
+                            )
+                        ).all()
+                    )
+                    normalized = " ".join(user_text.split())
+                    execution = next(
+                        (
+                            candidate
+                            for candidate in candidates
+                            if normalized
+                            and normalized
+                            in " ".join((candidate.input_text or "").split())
+                        ),
+                        candidates[0] if candidates else None,
+                    )
+                if execution is not None:
+                    ids = list(
+                        (
+                            await db.scalars(
+                                select(Message.id)
+                                .where(
+                                    Message.execution_id == execution.id,
+                                    Message.role == "user",
+                                )
+                                .order_by(Message.created_at.desc())
+                                .limit(3)
+                            )
+                        ).all()
+                    )
+                    message_ids = [str(item) for item in ids]
+                if not message_ids and conversation_id:
+                    rows = list(
+                        (
+                            await db.scalars(
+                                select(Message)
+                                .where(
+                                    Message.conversation_id == conversation_id,
+                                    Message.role == "user",
+                                )
+                                .order_by(Message.created_at.desc())
+                                .limit(20)
+                            )
+                        ).all()
+                    )
+                    matched = next(
+                        (row for row in rows if (row.content or "") == user_text),
+                        rows[0] if rows else None,
+                    )
+                    if matched is not None:
+                        message_ids = [matched.id]
+                if execution is not None and execution.status == "completed":
+                    sources.append(
+                        {
+                            "source_type": "task_result",
+                            "source_id": execution.id,
+                            "verified": True,
+                        }
+                    )
+                    if observed_at is None:
+                        observed_at = execution.finished_at
+                    if execution.task_id:
+                        steps = list(
+                            (
+                                await db.scalars(
+                                    select(TaskStep)
+                                    .where(
+                                        TaskStep.task_id == execution.task_id,
+                                        TaskStep.status == "done",
+                                        TaskStep.result.is_not(None),
+                                    )
+                                    .limit(5)
+                                )
+                            ).all()
+                        )
+                        for step in steps:
+                            sources.append(
+                                {
+                                    "source_type": "task_result",
+                                    "source_id": step.id,
+                                    "excerpt": str(step.result or "")[:500],
+                                    "verified": True,
+                                }
+                            )
+        except Exception:  # noqa: BLE001 - provenance must not block extraction
+            logger.warning("memory provenance lookup failed", exc_info=True)
+        return message_ids, sources, execution, observed_at
+
+    @staticmethod
+    def _format_verified_sources(
+        sources: Sequence[dict[str, Any]],
+    ) -> str:
+        lines = [
+            str(item.get("excerpt") or "")[:300]
+            for item in sources
+            if str(item.get("excerpt") or "").strip()
+        ][:5]
+        return "\n".join(f"- {line}" for line in lines)
 
     async def _settings(self, user_id: str) -> _MemorySwitches:
         """Read the user's switches; failures default to safe values."""
@@ -504,6 +719,17 @@ class MemoryService:
                     UserMemory.workspace_id == workspace_id,
                 )
             )
+        semantic_hits = await safe_search(
+            self.semantic_index(),
+            user_id=user_id,
+            query=query,
+            agent_id=agent_id,
+            workspace_id=workspace_id,
+            limit=max(limit * 2, 40),
+        )
+        semantic_by_id = {
+            hit.memory_id: hit for hit in (semantic_hits or [])
+        }
         async with self.session_factory() as db:
             rows = list(
                 (
@@ -519,13 +745,63 @@ class MemoryService:
                     )
                 ).all()
             )
-        return self._rank_hits(query, rows, limit)
+            seen = {row.id for row in rows}
+            missing = [
+                memory_id
+                for memory_id in semantic_by_id
+                if memory_id not in seen
+            ]
+            if missing:
+                # SQLite is authoritative: re-check owner, scope, status and
+                # content version before using an index candidate's body.
+                extra = list(
+                    (
+                        await db.scalars(
+                            select(UserMemory).where(
+                                UserMemory.id.in_(missing),
+                                UserMemory.user_id == user_id,
+                                UserMemory.status == "active",
+                                or_(*scope_clauses),
+                            )
+                        )
+                    ).all()
+                )
+                for row in extra:
+                    hit = semantic_by_id.get(row.id)
+                    if hit is None or (
+                        hit.content_version
+                        and int(row.content_version or 1) != hit.content_version
+                    ):
+                        continue
+                    rows.append(row)
+                    seen.add(row.id)
+            semantic_scores = {
+                row.id: semantic_by_id[row.id].score
+                for row in rows
+                if row.id in semantic_by_id
+                and (
+                    not semantic_by_id[row.id].content_version
+                    or int(row.content_version or 1)
+                    == semantic_by_id[row.id].content_version
+                )
+            }
+        ranked = self._rank_hits(query, rows, limit, semantic_scores)
+        if ranked:
+            await self._touch_access([hit.id for hit in ranked])
+        return ranked
 
     @staticmethod
-    def _rank_hits(query: str, rows: list[UserMemory], limit: int) -> list[MemoryHit]:
+    def _rank_hits(
+        query: str,
+        rows: list[UserMemory],
+        limit: int,
+        semantic_scores: dict[str, float] | None = None,
+    ) -> list[MemoryHit]:
         best: dict[str, MemoryHit] = {}
         for row in rows:
-            relevance = _relevance(query, row.content, row.summary)
+            lexical = _relevance(query, row.content, row.summary)
+            semantic = (semantic_scores or {}).get(row.id, 0.0)
+            relevance = max(lexical, semantic)
             hit = MemoryHit(
                 id=row.id,
                 scope=row.scope,
@@ -544,6 +820,25 @@ class MemoryService:
                 best[key] = hit
         ranked = sorted(best.values(), key=_final_score, reverse=True)
         return ranked[:limit]
+
+    async def _touch_access(self, memory_ids: Sequence[str]) -> None:
+        """Best-effort recall counters; never block a run on this write."""
+
+        if not memory_ids:
+            return
+        try:
+            async with self.session_factory() as db:
+                await db.execute(
+                    update(UserMemory)
+                    .where(UserMemory.id.in_(list(memory_ids)))
+                    .values(
+                        access_count=UserMemory.access_count + 1,
+                        last_accessed_at=datetime.now(UTC),
+                    )
+                )
+                await db.commit()
+        except Exception:  # noqa: BLE001 - stats must not break retrieval
+            logger.warning("memory access counter update failed", exc_info=True)
 
     @staticmethod
     def _refresh_duplicate(

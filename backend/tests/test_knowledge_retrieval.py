@@ -4,7 +4,6 @@ import pytest
 
 from app.core.config import get_settings
 from app.core.contracts import RetrievalChunk, UserContext
-from app.core.exceptions import ValidationError
 from app.core.ids import new_id
 from app.modules.knowledge.chunking import chunk_text
 from app.modules.knowledge.embeddings import (
@@ -24,6 +23,7 @@ from app.modules.knowledge.vector_store import (
     LocalVectorStore,
     RetrievalCandidate,
 )
+from app.modules.retrieval.service import RetrievalService
 
 
 def _candidate(
@@ -240,9 +240,9 @@ def test_embedding_provider_carries_configured_index_version() -> None:
     assert provider.dimension == settings.default_embedding_dim
 
 
-def _superuser() -> UserContext:
+def _superuser(user_id: str = "owner-1") -> UserContext:
     return UserContext(
-        user_id="owner-1",
+        user_id=user_id,
         username="owner",
         is_superuser=True,
         tenant_id="default",
@@ -258,15 +258,18 @@ async def _seed_document(
     base_index_version: str | None = None,
     record_dim: int | None = None,
     record_index_version: str | None = None,
+    owner_id: str | None = None,
 ) -> tuple[KnowledgeBase, Document]:
+    owner = owner_id or f"owner-{new_id()}"
     base = KnowledgeBase(
         id=new_id(),
         name=f"retrieval-{new_id()}",
         description="",
-        owner_id="owner-1",
+        owner_id=owner,
         tenant_id="default",
-        access_scope="public",
+        access_scope="private",
         status="active",
+        is_personal=True,
         embedding_model=model or provider.name,
         index_version=base_index_version or provider.index_version,
         chunk_size=900,
@@ -275,7 +278,7 @@ async def _seed_document(
     document = Document(
         id=new_id(),
         knowledge_base_id=base.id,
-        owner_id="owner-1",
+        owner_id=owner,
         tenant_id="default",
         filename="policy.txt",
         content_type="text/plain",
@@ -285,7 +288,7 @@ async def _seed_document(
         version=1,
         error="",
         doc_metadata={},
-        access_scope="public",
+        access_scope="private",
     )
     db.add(base)
     await db.flush()
@@ -319,43 +322,71 @@ async def _seed_document(
     return base, document
 
 
-async def test_search_rejects_embedding_model_mismatch(client, db) -> None:
+def _retrieval_settings():
+    return get_settings().model_copy(
+        update={
+            "retrieval_metrics_enabled": False,
+            "knowledge_adjacent_merge": False,
+            "knowledge_relevance_threshold": 0.0,
+        }
+    )
+
+
+async def test_retrieval_degrades_instead_of_422_on_model_mismatch(client, db) -> None:
+    """A stale generation/model never raises 422; authorized keyword retrieval wins."""
+
     provider = HashEmbeddingProvider(dimension=384, name="hash-384")
     base, _ = await _seed_document(db, provider, model="other-model")
-    service = KnowledgeService(db, embedding_provider=provider)
-    with pytest.raises(ValidationError) as mismatch:
-        await service.search(
-            knowledge_base_ids=[base.id],
-            query="audit revenue",
-            user=_superuser(),
-        )
-    assert "embedding model" in mismatch.value.message
+    service = RetrievalService(
+        db,
+        settings=_retrieval_settings(),
+        index=None,
+        embedding_provider=provider,
+    )
+    outcome = await service.search_with_diagnostics(
+        knowledge_base_ids=[base.id],
+        query="audit revenue",
+        user=_superuser(base.owner_id),
+    )
+    assert outcome.chunks
+    assert outcome.diagnostics.mode == "keyword"
+    assert outcome.diagnostics.error_code == "vector_disabled"
 
 
-async def test_search_rejects_embedding_dim_mismatch(client, db) -> None:
+async def test_retrieval_degrades_instead_of_422_on_dimension_mismatch(client, db) -> None:
     provider = HashEmbeddingProvider(dimension=384, name="hash-384")
     base, _ = await _seed_document(db, provider, record_dim=128)
-    service = KnowledgeService(db, embedding_provider=provider)
-    with pytest.raises(ValidationError) as mismatch:
-        await service.search(
-            knowledge_base_ids=[base.id],
-            query="audit revenue",
-            user=_superuser(),
-        )
-    assert "dimension mismatch" in mismatch.value.message
+    service = RetrievalService(
+        db,
+        settings=_retrieval_settings(),
+        index=None,
+        embedding_provider=provider,
+    )
+    outcome = await service.search_with_diagnostics(
+        knowledge_base_ids=[base.id],
+        query="audit revenue",
+        user=_superuser(base.owner_id),
+    )
+    assert outcome.chunks
+    assert outcome.diagnostics.mode == "keyword"
 
 
-async def test_search_rejects_index_version_mismatch(client, db) -> None:
+async def test_retrieval_degrades_instead_of_422_on_index_version_mismatch(client, db) -> None:
     provider = HashEmbeddingProvider(dimension=384, name="hash-384", index_version="1")
     base, _ = await _seed_document(db, provider, base_index_version="2")
-    service = KnowledgeService(db, embedding_provider=provider)
-    with pytest.raises(ValidationError) as mismatch:
-        await service.search(
-            knowledge_base_ids=[base.id],
-            query="audit revenue",
-            user=_superuser(),
-        )
-    assert "index version" in mismatch.value.message
+    service = RetrievalService(
+        db,
+        settings=_retrieval_settings(),
+        index=None,
+        embedding_provider=provider,
+    )
+    outcome = await service.search_with_diagnostics(
+        knowledge_base_ids=[base.id],
+        query="audit revenue",
+        user=_superuser(base.owner_id),
+    )
+    assert outcome.chunks
+    assert outcome.diagnostics.mode == "keyword"
 
 
 async def test_search_uses_configured_top_k_and_merges_adjacent_chunks(client, db) -> None:
@@ -381,7 +412,7 @@ async def test_search_uses_configured_top_k_and_merges_adjacent_chunks(client, d
     results = await service.search(
         knowledge_base_ids=[base.id],
         query="audit revenue",
-        user=_superuser(),
+        user=_superuser(base.owner_id),
     )
     assert len(results) == 1
     assert results[0].metadata["merged_chunk_ids"]
@@ -390,13 +421,17 @@ async def test_search_uses_configured_top_k_and_merges_adjacent_chunks(client, d
     assert "audit revenue follow up" in results[0].content
 
 
-async def test_search_ignores_records_from_other_index_versions(client, db) -> None:
+async def test_search_degrades_to_keyword_when_vector_index_is_absent(client, db) -> None:
     provider = HashEmbeddingProvider(dimension=384, name="hash-384", index_version="1")
     base, _ = await _seed_document(db, provider, record_index_version="9")
     service = KnowledgeService(db, embedding_provider=provider)
     results = await service.search(
         knowledge_base_ids=[base.id],
         query="audit revenue",
-        user=_superuser(),
+        user=_superuser(base.owner_id),
     )
-    assert results == []
+    # No Qdrant/generation is configured here: the shared RetrievalService
+    # degrades to authorized keyword retrieval over the SQLite chunks.
+    assert results
+    assert results[0].metadata["retrieval_source"] == "keyword"
+    assert results[0].metadata["document_version"] == 1

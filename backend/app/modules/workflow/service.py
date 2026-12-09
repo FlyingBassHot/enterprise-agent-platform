@@ -15,7 +15,6 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.modules.agent.service import AgentService
-from app.modules.knowledge.service import KnowledgeService
 from app.modules.model.service import ModelService
 from app.modules.permission.service import PermissionService
 from app.modules.tool.service import ToolService
@@ -291,7 +290,6 @@ class WorkflowService:
     ) -> list[str]:
         tool_service = ToolService(self.db)
         agent_service = AgentService(self.db)
-        knowledge_service = KnowledgeService(self.db)
         model_service = ModelService(self.db)
         errors: list[str] = []
 
@@ -329,15 +327,10 @@ class WorkflowService:
                     await self._agent_tool_errors(node.id, snapshot.tool_names, actor)
                 )
             elif node.type == "knowledge":
-                base_ids = node.config.get("knowledge_base_ids")
-                if not isinstance(base_ids, list) or not base_ids:
-                    continue
-                try:
-                    await knowledge_service.validate_bindings(
-                        [str(base) for base in base_ids], actor
-                    )
-                except AppError as exc:
-                    errors.append(f"knowledge node {node.id}: {exc.message}")
+                # Legacy static base ids are ignored: retrieval runs against
+                # the execution user's personal library.  Do not resolve old
+                # ids here, because that could expose another owner's metadata.
+                continue
             elif node.type == "llm":
                 config_id = node.config.get("model_config_id")
                 try:

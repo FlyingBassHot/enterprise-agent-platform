@@ -21,6 +21,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'open-artifact': [artifact: ArtifactInfo]
+  'open-citation': [documentId: string]
   copy: [text: string]
 }>()
 
@@ -172,6 +173,7 @@ onBeforeUnmount(() => {
               :message="message"
               @copy="emit('copy', $event)"
               @open-artifact="emit('open-artifact', $event)"
+              @open-citation="emit('open-citation', $event)"
             />
           </template>
 

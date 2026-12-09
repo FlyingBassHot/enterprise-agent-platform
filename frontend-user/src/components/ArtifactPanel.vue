@@ -12,6 +12,7 @@ import {
 import { ElMessage } from 'element-plus'
 import {
   Close,
+  Collection,
   Document,
   Download,
   EditPen,
@@ -19,10 +20,12 @@ import {
   Loading,
   RefreshRight,
   ScaleToOriginal,
+  Upload,
   Warning,
 } from '@element-plus/icons-vue'
 import { artifactsApi } from '@own/api/user'
-import { describeError } from '@own/api/client'
+import { artifactKnowledgeApi } from '@own/api/knowledge'
+import { describeError, httpStatus } from '@own/api/client'
 import type { ArtifactInfo } from '@own/types'
 import { formatBytes } from '@shared/utils/format'
 import { resolveArtifactFormat } from '@shared/components/artifacts/artifactFormat'
@@ -153,6 +156,95 @@ function selectSibling(id: string) {
   if (!id || id === props.artifact.id) return
   emit('select', id)
 }
+
+const ingestStatus = ref<string | null>(props.artifact.ingestion_status ?? null)
+const ingestKnown = ref(false)
+const ingestBusy = ref(false)
+
+const ingestTag = computed(() => {
+  switch (ingestStatus.value) {
+    case 'ready':
+    case 'succeeded':
+      return { label: '已入库', type: 'success' as const }
+    case 'pending':
+    case 'processing':
+    case 'indexing':
+      return { label: '入库中', type: 'warning' as const }
+    case 'failed':
+      return { label: '入库失败', type: 'danger' as const }
+    default:
+      return null
+  }
+})
+
+let ingestPoll: number | undefined
+
+function stopIngestPoll() {
+  if (ingestPoll !== undefined) {
+    window.clearInterval(ingestPoll)
+    ingestPoll = undefined
+  }
+}
+
+function ensureIngestPoll() {
+  const active = ['pending', 'processing', 'indexing'].includes(ingestStatus.value || '')
+  if (!active) {
+    stopIngestPoll()
+    return
+  }
+  if (ingestPoll === undefined) {
+    ingestPoll = window.setInterval(() => {
+      void loadIngestStatus()
+    }, 2500)
+  }
+}
+
+async function loadIngestStatus() {
+  if (!isReady.value) return
+  try {
+    const result = await artifactKnowledgeApi.status(props.artifact.id)
+    ingestStatus.value = result.status
+    ingestKnown.value = true
+  } catch (error) {
+    // No ingestion row yet is a normal state, not an error to surface.
+    if (httpStatus(error) === 404) ingestStatus.value = null
+    ingestKnown.value = true
+  }
+  ensureIngestPoll()
+}
+
+async function ingestToKnowledge() {
+  if (ingestBusy.value || !isReady.value) return
+  ingestBusy.value = true
+  try {
+    const result = await artifactKnowledgeApi.ingest(props.artifact.id)
+    ingestStatus.value = result.status || 'pending'
+    ingestKnown.value = true
+    if (result.status === 'ready') {
+      ElMessage.success('已存入个人知识库')
+    } else if (result.status === 'failed') {
+      ElMessage.error(`入库失败：${result.error || '请查看后端错误信息'}`)
+    } else {
+      ElMessage.success('已提交入库，后台解析与索引完成后可用')
+    }
+    ensureIngestPoll()
+  } catch (error) {
+    ElMessage.error(`入库失败：${describeError(error)}`)
+  } finally {
+    ingestBusy.value = false
+  }
+}
+
+watch(
+  () => props.artifact.id,
+  () => {
+    stopIngestPoll()
+    ingestStatus.value = props.artifact.ingestion_status ?? null
+    ingestKnown.value = false
+    void loadIngestStatus()
+  },
+  { immediate: true },
+)
 
 const downloading = ref(false)
 const objectUrls = new Set<string>()
@@ -541,6 +633,36 @@ onBeforeUnmount(() => {
           aria-label="编辑此文件"
           @click="startEditing"
         />
+        <el-tag
+          v-if="isReady && ingestTag"
+          size="small"
+          effect="light"
+          round
+          class="ingest-tag"
+          :type="ingestTag.type"
+        >
+          {{ ingestTag.label }}
+        </el-tag>
+        <el-button
+          v-if="isReady && ingestKnown && ingestStatus !== 'ready' && ingestStatus !== 'succeeded'"
+          link
+          size="small"
+          :icon="ingestStatus === 'failed' ? RefreshRight : Upload"
+          :loading="ingestBusy"
+          :title="ingestStatus === 'failed' ? '重新入库' : '存入个人知识库'"
+          :aria-label="ingestStatus === 'failed' ? '重新入库' : '存入个人知识库'"
+          @click="ingestToKnowledge"
+        />
+        <el-button
+          v-if="isReady && !ingestKnown"
+          link
+          size="small"
+          :icon="Collection"
+          :loading="ingestBusy"
+          title="存入个人知识库"
+          aria-label="存入个人知识库"
+          @click="ingestToKnowledge"
+        />
         <el-button
           link
           size="small"
@@ -732,6 +854,10 @@ onBeforeUnmount(() => {
   font-size: 11.5px;
   line-height: 1.5;
   color: var(--muted);
+}
+
+.ingest-tag {
+  margin-right: 2px;
 }
 
 .panel-actions {

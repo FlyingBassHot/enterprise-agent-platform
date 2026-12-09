@@ -72,7 +72,7 @@ const nodeTypes: { value: WorkflowNodeType; label: string; hint: string }[] = [
   { value: 'llm', label: 'LLM', hint: 'prompt 必填，写入 output_key' },
   { value: 'agent', label: 'Agent', hint: 'agent_id 必填' },
   { value: 'tool', label: '工具', hint: 'tool_name / arguments' },
-  { value: 'knowledge', label: '知识检索', hint: '知识库 + query' },
+  { value: 'knowledge', label: '知识检索', hint: '个人库 + query' },
   { value: 'condition', label: '条件分支', hint: 'expression + on_true/on_false' },
   { value: 'approval', label: '人工审批', hint: 'on_reject: fail|continue' },
   { value: 'end', label: '结束', hint: '不能有出边' },
@@ -99,7 +99,6 @@ const nodeTemplates: Record<WorkflowNodeType, Record<string, unknown>> = {
     requires_approval: false,
   },
   knowledge: {
-    knowledge_base_ids: [],
     query: '{{input}}',
     top_k: 5,
     output_key: 'knowledge',
@@ -140,8 +139,9 @@ const nodeReferences = [
   },
   {
     type: 'knowledge',
-    fields: 'knowledge_base_ids / query / top_k / output_key',
-    note: '至少一个知识库，query 必填；top_k 建议 1–20',
+    fields: 'query / top_k / output_key',
+    note:
+      'query 必填；运行时按认证用户的个人知识库检索。仅旧工作流可保留 knowledge_base_ids（legacy 静态绑定）。',
   },
   {
     type: 'condition',

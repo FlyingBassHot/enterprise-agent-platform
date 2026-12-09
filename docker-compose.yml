@@ -33,6 +33,26 @@ services:
       APP_LLM_MODEL: ${APP_LLM_MODEL:-local-model}
       APP_HTTP_TOOL_ALLOWED_HOSTS: ${APP_HTTP_TOOL_ALLOWED_HOSTS:-}
       APP_HTTP_TOOL_MAX_RESPONSE_KB: ${APP_HTTP_TOOL_MAX_RESPONSE_KB:-256}
+      # Semantic embeddings are required in prod; the hash provider is blocked
+      # unless APP_EMBEDDING_ALLOW_HASH_IN_PRODUCTION is explicitly true.
+      APP_EMBEDDING_PROVIDER: ${APP_EMBEDDING_PROVIDER:-openai_compatible}
+      APP_EMBEDDING_BASE_URL: ${APP_EMBEDDING_BASE_URL:-http://host.docker.internal:8000/v1}
+      APP_EMBEDDING_MODEL: ${APP_EMBEDDING_MODEL:-}
+      APP_EMBEDDING_API_KEY: ${APP_EMBEDDING_API_KEY:-}
+      APP_EMBEDDING_INDEX_VERSION: ${APP_EMBEDDING_INDEX_VERSION:-1}
+      APP_EMBEDDING_ALLOW_HASH_IN_PRODUCTION: ${APP_EMBEDDING_ALLOW_HASH_IN_PRODUCTION:-false}
+      APP_EMBEDDING_TIMEOUT_SECONDS: ${APP_EMBEDDING_TIMEOUT_SECONDS:-30}
+      APP_EMBEDDING_BATCH_SIZE: ${APP_EMBEDDING_BATCH_SIZE:-32}
+      APP_EMBEDDING_MAX_RETRIES: ${APP_EMBEDDING_MAX_RETRIES:-2}
+      # Qdrant stays on the internal rag-net network; no host port is published.
+      APP_QDRANT_URL: http://qdrant:6333
+      APP_QDRANT_CLIENT: ${APP_QDRANT_CLIENT:-official}
+      APP_QDRANT_API_KEY: ${QDRANT_API_KEY:?Set QDRANT_API_KEY in .env (shared with qdrant)}
+      APP_QDRANT_KNOWLEDGE_COLLECTION: ${APP_QDRANT_KNOWLEDGE_COLLECTION:-knowledge_chunks_v1}
+      APP_QDRANT_MEMORY_COLLECTION: ${APP_QDRANT_MEMORY_COLLECTION:-user_memories_v1}
+      APP_RETRIEVAL_VECTOR_ENABLED: ${APP_RETRIEVAL_VECTOR_ENABLED:-true}
+      APP_RETRIEVAL_KEYWORD_FALLBACK: ${APP_RETRIEVAL_KEYWORD_FALLBACK:-true}
+      APP_JOBS_HANDLER_MODULES: ${APP_JOBS_HANDLER_MODULES:-app.modules.retrieval.jobs}
       # Server-side folder picker may browse the host home mounted below.
       APP_WORKSPACE_ROOTS: /host-home
     volumes:
@@ -42,8 +62,32 @@ services:
       - ${HOME:-/home}:/host-home
     ports:
       - "8000:8000"
+    networks:
+      - default
+      - rag-net
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  qdrant:
+    # Pinned version; the backend uses the stable Qdrant REST API.
+    image: qdrant/qdrant:v1.12.4
+    environment:
+      # Qdrant enables API-key auth whenever this variable is set, so an
+      # empty value would reject every client. Require an explicit key.
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?Set QDRANT_API_KEY in .env (shared with qdrant)}
+      QDRANT__TELEMETRY_DISABLED: "true"
+      QDRANT__LOG_LEVEL: INFO
+    volumes:
+      - qdrant-storage:/qdrant/storage
+    networks:
+      - rag-net
+    # No published ports: only the backend can reach Qdrant.
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333' || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5
@@ -74,3 +118,9 @@ services:
 
 volumes:
   platform-data:
+  qdrant-storage:
+
+networks:
+  rag-net:
+    driver: bridge
+    internal: true

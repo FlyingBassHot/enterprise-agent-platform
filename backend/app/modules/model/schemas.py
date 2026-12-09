@@ -9,7 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 class ProviderCreate(BaseModel):
     name: str = Field(min_length=2, max_length=120)
-    provider_type: Literal["mock", "openai_compatible"]
+    # ``local`` speaks the OpenAI wire protocol but targets a self-hosted
+    # vLLM / Ollama / LM Studio endpoint that usually needs no API key.
+    provider_type: Literal["mock", "openai_compatible", "local"]
     base_url: str | None = None
     api_key: str | None = None
     enabled: bool = True
@@ -20,6 +22,14 @@ class ProviderCreate(BaseModel):
     @classmethod
     def _strip_url(cls, value: str | None) -> str | None:
         return value.rstrip("/") if value else value
+
+    @model_validator(mode="after")
+    def _require_base_url(self) -> ProviderCreate:
+        if self.provider_type != "mock" and not (self.base_url or "").strip():
+            raise ValueError(
+                "base_url is required for openai_compatible and local providers"
+            )
+        return self
 
 
 class ProviderUpdate(BaseModel):
@@ -44,6 +54,34 @@ class ProviderOut(BaseModel):
     masked_api_key: str = ""
     extra: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
+
+
+class ProviderProbeIn(BaseModel):
+    """Probe a saved provider or the values currently typed in the form."""
+
+    provider_id: str | None = None
+    provider_type: Literal["mock", "openai_compatible", "local"] | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    timeout: float = Field(default=5.0, ge=1.0, le=30.0)
+
+    @field_validator("base_url")
+    @classmethod
+    def _strip_url(cls, value: str | None) -> str | None:
+        return value.rstrip("/") if value else value
+
+
+class ProviderModelOut(BaseModel):
+    id: str
+    owned_by: str = ""
+
+
+class ProviderProbeOut(BaseModel):
+    ok: bool = False
+    message: str = ""
+    latency_ms: int = 0
+    context_window: int | None = None
+    models: list[ProviderModelOut] = Field(default_factory=list)
 
 
 class ModelParams(BaseModel):
@@ -220,3 +258,47 @@ class AvailableModelOut(BaseModel):
     model_name: str
     is_default: bool = False
     description: str = ""
+
+
+class ModelRoleUpdate(BaseModel):
+    """Bind one RAG role to an existing model config (admin only)."""
+
+    config_id: str | None = None
+    enabled: bool = True
+    embedding_dimensions: int | None = Field(default=None, ge=1, le=65536)
+    max_input_tokens: int | None = Field(default=None, ge=1, le=10_000_000)
+    batch_size: int | None = Field(default=None, ge=1, le=4096)
+
+
+class ModelRoleOut(BaseModel):
+    role: str
+    label: str
+    enabled: bool
+    optional: bool
+    available: bool
+    direct_config_id: str | None = None
+    config_id: str | None = None
+    inherited_from: str | None = None
+    config_name: str = ""
+    provider_name: str = ""
+    provider_type: str = ""
+    model_name: str = ""
+    supports_vision: bool = False
+    embedding_dimensions: int | None = None
+    max_input_tokens: int | None = None
+    batch_size: int | None = None
+    issues: list[str] = Field(default_factory=list)
+
+
+class ModelRoleProbeOut(BaseModel):
+    role: str
+    ok: bool = False
+    message: str = ""
+    latency_ms: int = 0
+    config_id: str | None = None
+    config_name: str = ""
+    provider_type: str = ""
+    model_name: str = ""
+    inherited_from: str | None = None
+    optional: bool = False
+    dimension: int | None = None

@@ -27,6 +27,7 @@ from app.modules.tool.builtin import register as register_builtin_tools
 from app.modules.tool.service import ToolService
 from app.modules.workflow.seed import seed_deep_research_template
 from app.modules.workflow.service import WorkflowService
+from app.workers.job_worker import shutdown_jobs, start_jobs
 
 configure_logging()
 logger = get_logger("app.main")
@@ -66,8 +67,10 @@ async def lifespan(app: FastAPI):
         recovered = await ExecutionService(db).recover_stale_executions()
         if recovered:
             logger.info("recovered stale executions", extra={"event": "recovery"})
+    await start_jobs()
     logger.info("application started", extra={"event": "startup"})
     yield
+    await shutdown_jobs(timeout=3.0)
     await shutdown_executions(timeout=3.0)
     await close_checkpointer()
     logger.info("application stopped", extra={"event": "shutdown"})

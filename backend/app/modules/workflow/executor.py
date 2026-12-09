@@ -48,6 +48,7 @@ class WorkflowRuntime:
         sink: ExecutionSink,
         checkpointer: Any = None,
         workspace_path: str | None = None,
+        knowledge_scope_resolver: Any = None,
     ) -> None:
         self.model_gateway = model_gateway
         if isinstance(tool_gateway, GuardedToolGateway):
@@ -62,6 +63,7 @@ class WorkflowRuntime:
         self.skill_gateway = skill_gateway
         self.agent_loader = agent_loader
         self.sink = sink
+        self.knowledge_scope_resolver = knowledge_scope_resolver
         self._checkpointer = checkpointer
 
     async def _resolve_checkpointer(self) -> Any:
@@ -111,6 +113,7 @@ class WorkflowRuntime:
                 user=user,
                 execution_id=execution_id,
                 checkpointer=checkpointer,
+                knowledge_scope_resolver=self.knowledge_scope_resolver,
             )
             timeout = self._timeout()
             async with asyncio.timeout(timeout):
@@ -151,6 +154,7 @@ class WorkflowRuntime:
                 user=user,
                 execution_id=execution_id,
                 checkpointer=checkpointer,
+                knowledge_scope_resolver=self.knowledge_scope_resolver,
             )
             config = self._config(execution_id, snapshot)
             if decision is None and interrupt_id is None:

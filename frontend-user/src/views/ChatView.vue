@@ -3,6 +3,11 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useExecutionStream, type ExecutionEventDto } from '@shared/composables/useExecutionStream'
+import {
+  mergeKnowledgeCitations,
+  parseKnowledgeCitations,
+  type KnowledgeCitation,
+} from '@shared/components/knowledgeCitations'
 import { formatBytes } from '@shared/utils/format'
 import {
   appendReasoning,
@@ -23,6 +28,7 @@ import FileExplorer from '@own/components/files/FileExplorer.vue'
 import FilePreviewDialog from '@own/components/FilePreviewDialog.vue'
 import QuotaBar from '@own/components/QuotaBar.vue'
 import { describeError } from '@own/api/client'
+import { knowledgeApi } from '@own/api/knowledge'
 import { artifactsApi, executionsApi, filesApi, modelsApi, storageApi, userAgentsApi } from '@own/api/user'
 import { useAgentsStore } from '@own/stores/agents'
 import { useAuthStore } from '@own/stores/auth'
@@ -34,6 +40,7 @@ import type {
   ChatMessage,
   ConversationInfo,
   ExecutionInfo,
+  KnowledgeChunk,
   MessageInfo,
   SessionItem,
   SessionWorkspace,
@@ -193,6 +200,7 @@ const messagesLoading = ref(false)
 const messagesError = ref('')
 
 const draft = ref('')
+const attachmentIngest = ref<'default' | 'save' | 'skip'>('default')
 const attachments = ref<ArtifactInfo[]>([])
 const uploading = ref(false)
 const sending = ref(false)
@@ -561,7 +569,109 @@ function mapMessages(list: MessageInfo[]): ChatMessage[] {
     created_at: item.created_at,
     execution_id: item.execution_id,
     artifacts: [],
+    citations: [],
   }))
+}
+
+const citationChunkCache = new Map<string, Map<string, KnowledgeChunk>>()
+
+function metaNumber(metadata: Record<string, unknown>, key: string): number | null {
+  if (!(key in metadata)) return null
+  const value = Number(metadata[key])
+  return Number.isFinite(value) ? value : null
+}
+
+function metaText(metadata: Record<string, unknown>, key: string): string | null {
+  if (!(key in metadata)) return null
+  const value = metadata[key]
+  if (value === null || value === undefined) return null
+  const text = String(value)
+  return text || null
+}
+
+async function loadCitationChunks(documentId: string): Promise<Map<string, KnowledgeChunk>> {
+  const cached = citationChunkCache.get(documentId)
+  if (cached) return cached
+  const map = new Map<string, KnowledgeChunk>()
+  citationChunkCache.set(documentId, map)
+  try {
+    const chunks = await knowledgeApi.chunks(documentId)
+    for (const chunk of chunks) map.set(chunk.id, chunk)
+  } catch {
+    // Citation still renders title/label; overlay just lacks page metadata.
+  }
+  return map
+}
+
+/**
+ * Runtime citations carry chunk_id + document_id but not the chunk's source
+ * location. Fetch the authorized chunk list once per document and overlay
+ * page/section/sheet/slide so the chat shows where the snippet came from.
+ */
+async function enrichCitationLocations(
+  citations: KnowledgeCitation[],
+): Promise<KnowledgeCitation[]> {
+  const needsLocation = citations.filter(
+    (citation) =>
+      citation.document_id &&
+      !citation.page &&
+      !citation.section &&
+      !citation.sheet &&
+      !citation.slide &&
+      (citation.chunk_index === null || citation.chunk_index === undefined),
+  )
+  const documentIds = Array.from(
+    new Set(needsLocation.map((citation) => citation.document_id)),
+  ).slice(0, 8)
+  await Promise.all(documentIds.map((documentId) => loadCitationChunks(documentId)))
+  return citations.map((citation) => {
+    const chunks = citationChunkCache.get(citation.document_id)
+    const chunk = chunks?.get(citation.chunk_id)
+    if (!chunk) return citation
+    return {
+      ...citation,
+      page: citation.page ?? metaNumber(chunk.metadata, 'page'),
+      section: citation.section ?? metaText(chunk.metadata, 'section'),
+      sheet: citation.sheet ?? metaText(chunk.metadata, 'sheet'),
+      slide: citation.slide ?? metaNumber(chunk.metadata, 'slide'),
+      chunk_index: citation.chunk_index ?? chunk.chunk_index,
+      source_start: citation.source_start ?? metaNumber(chunk.metadata, 'source_start'),
+      source_end: citation.source_end ?? metaNumber(chunk.metadata, 'source_end'),
+    }
+  })
+}
+
+async function hydrateCitations(loaded: ChatMessage[], token: number) {
+  // History only stores execution ids; citations live in the execution's
+  // output_payload, so fetch the latest assistant runs and merge them in.
+  const targets = loaded
+    .filter((message) => message.role === 'assistant' && message.execution_id)
+    .slice(-30)
+  const unique = Array.from(new Set(targets.map((message) => message.execution_id as string)))
+  const citationsByExecution = new Map<string, ReturnType<typeof parseKnowledgeCitations>>()
+  for (let start = 0; start < unique.length; start += 4) {
+    const batch = unique.slice(start, start + 4)
+    const results = await Promise.allSettled(
+      batch.map((executionId) => executionsApi.detail(executionId)),
+    )
+    for (let index = 0; index < results.length; index += 1) {
+      const result = results[index]
+      if (result.status !== 'fulfilled') continue
+      const payload = result.value.output_payload
+      const citations = parseKnowledgeCitations(
+        payload && typeof payload === 'object' ? payload.knowledge_citations : null,
+      )
+      if (citations.length) {
+        citationsByExecution.set(batch[index], await enrichCitationLocations(citations))
+      }
+    }
+  }
+  if (token !== messagesToken || !citationsByExecution.size) return
+  for (const message of messages.value) {
+    if (message.role !== 'assistant' || !message.execution_id) continue
+    const citations = citationsByExecution.get(message.execution_id)
+    if (citations) message.citations = mergeKnowledgeCitations(citations)
+  }
 }
 
 async function loadMessages(conversationId: string) {
@@ -578,6 +688,7 @@ async function loadMessages(conversationId: string) {
     messages.value = mapMessages(list)
     if (artifactList) artifacts.value = artifactList
     reattachArtifacts()
+    void hydrateCitations(messages.value, token)
   } catch (err) {
     if (token === messagesToken) messagesError.value = describeError(err)
   } finally {
@@ -1201,6 +1312,20 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'artifact_failed':
       applyArtifactEvent(payload)
       break
+    case 'knowledge_retrieved': {
+      const citations = parseKnowledgeCitations(payload.citations ?? payload)
+      if (citations.length) {
+        const draft = ensureDraft()
+        const draftId = draft.id
+        void enrichCitationLocations(citations).then((enriched) => {
+          const target = messages.value.find((item) => item.id === draftId)
+          if (target) {
+            target.citations = mergeKnowledgeCitations(target.citations || [], enriched)
+          }
+        })
+      }
+      break
+    }
     case 'tool_call_started':
       liveStatus.value = 'running'
       thinkingHint.value = `正在调用工具 ${String(payload.tool_name || '')}…`
@@ -1330,6 +1455,11 @@ function handleStreamEvent(event: ExecutionEventDto) {
   }
 }
 
+function openCitation(documentId: string) {
+  if (!documentId) return
+  void router.push({ name: 'knowledge', query: { doc: documentId } })
+}
+
 async function send() {
   if (!canSend.value || !selectedAgent.value) return
   const requestAgentId = agentId.value
@@ -1374,6 +1504,7 @@ async function send() {
       })
       draft.value = ''
       attachments.value = []
+      attachmentIngest.value = 'default'
       messagesToken += 1
       execution.value = null
       resetLiveState()
@@ -1430,7 +1561,14 @@ async function onAttach(files: File[]) {
   uploading.value = true
   try {
     for (const file of files) {
-      const artifact = await artifactsApi.upload(file, selectedConversationId.value || null)
+      const artifact = await artifactsApi.upload(file, selectedConversationId.value || null, {
+        ingest:
+          attachmentIngest.value === 'save'
+            ? true
+            : attachmentIngest.value === 'skip'
+              ? false
+              : null,
+      })
       attachments.value.push(artifact)
     }
   } catch (err) {
@@ -1703,14 +1841,17 @@ onBeforeUnmount(() => {
                 @send="send"
                 @stop="cancelGeneration"
                 @attach="onAttach"
+                :attachment-ingest="attachmentIngest"
                 @remove-attachment="removeAttachment"
                 @update:model-id="selectedModelId = $event"
+                @update:attachment-ingest="attachmentIngest = $event"
               />
             </div>
           </div>
 
           <template v-else>
             <MessageList
+        @open-citation="openCitation"
               class="messages"
               :messages="messages"
               :loading="messagesLoading"
@@ -1741,8 +1882,10 @@ onBeforeUnmount(() => {
                 @send="send"
                 @stop="cancelGeneration"
                 @attach="onAttach"
+                :attachment-ingest="attachmentIngest"
                 @remove-attachment="removeAttachment"
                 @update:model-id="selectedModelId = $event"
+                @update:attachment-ingest="attachmentIngest = $event"
               />
             </div>
           </template>

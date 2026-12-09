@@ -54,6 +54,8 @@ SYSTEM_PERMISSIONS: list[tuple[str, str, str]] = [
     ("audit:read", "访问审计演示", "audit"),
     ("knowledge:read", "查看知识库", "knowledge"),
     ("knowledge:write", "管理知识库与文档", "knowledge"),
+    ("knowledge:read_all", "管理员读取他人知识库正文", "knowledge"),
+    ("knowledge:write_all", "管理员写入他人知识库", "knowledge"),
     ("skills:read", "查看 Skill", "skill"),
     ("skills:write", "同步与启停 Skill", "skill"),
     ("workflows:read", "查看工作流", "workflow"),
@@ -61,6 +63,10 @@ SYSTEM_PERMISSIONS: list[tuple[str, str, str]] = [
     ("workflows:publish", "发布工作流", "workflow"),
     ("audit:logs:read", "查看审计日志", "audit"),
 ]
+
+# Cross-user writes are never granted implicitly: an administrator must be
+# explicitly granted these on top of the read-all default.
+ADMIN_DENIED_PERMISSIONS: frozenset[str] = frozenset({"knowledge:write_all"})
 
 _BOOTSTRAP_LOCKS: dict[int, asyncio.Lock] = {}
 
@@ -70,11 +76,13 @@ def _bootstrap_lock() -> asyncio.Lock:
     return _BOOTSTRAP_LOCKS.setdefault(id(loop), asyncio.Lock())
 
 ROLE_PERMISSIONS: dict[str, set[str] | None] = {
-    "admin": None,  # all
+    "admin": None,  # all permissions except ADMIN_DENIED_PERMISSIONS
     "user": {
         "executions:read",
         "executions:write",
         "approvals:read",
+        "knowledge:read",
+        "knowledge:write",
     },
     "developer": {
         "agents:read",
@@ -164,8 +172,13 @@ class PermissionService:
                 )
                 self.db.add(role)
                 await self.db.flush()
-            codes = set(all_permissions) if permission_codes is None else permission_codes
-            if role_name == "admin" or role_name not in existing_roles:
+            if permission_codes is None:
+                codes = set(all_permissions) - (
+                    ADMIN_DENIED_PERMISSIONS if role_name == "admin" else set()
+                )
+            else:
+                codes = permission_codes
+            if role_name in {"admin", "user"} or role_name not in existing_roles:
                 await self.repo.set_role_permissions(
                     role.id, [all_permissions[code].id for code in codes if code in all_permissions]
                 )
@@ -208,6 +221,7 @@ class PermissionService:
             await self.db.flush()
             await self.repo.set_user_roles(user.id, [admin_role.id])
             await self.db.commit()
+            await self._provision_personal_knowledge(user)
             return await self._user_out(user)
 
     async def authenticate(self, username: str, password: str) -> User:
@@ -304,7 +318,21 @@ class PermissionService:
         await self.db.flush()
         await self.repo.set_user_roles(user.id, role_ids)
         await self.db.commit()
+        await self._provision_personal_knowledge(user)
         return await self._user_out(user)
+
+    async def _provision_personal_knowledge(self, user: User) -> None:
+        """Every registered user gets exactly one private personal library."""
+
+        from app.modules.knowledge.service import ensure_personal_base
+
+        await ensure_personal_base(
+            self.db,
+            user_id=user.id,
+            username=user.username,
+            display_name=user.display_name,
+            tenant_id=user.tenant_id,
+        )
 
     async def update_user(
         self, user_id: str, payload: UserUpdate, actor: UserContext | None = None

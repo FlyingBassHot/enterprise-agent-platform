@@ -592,18 +592,22 @@ class OpenAICompatibleProvider(BaseModelProvider):
                     "message": "模型元数据不是 JSON",
                     "latency_ms": latency,
                 }
-            parsed = parse_models_metadata(response.json(), self.resolved.model)
+            payload = response.json()
+            models = parse_models_list(payload)
+            parsed = parse_models_metadata(payload, self.resolved.model)
             if parsed.get("context_window"):
                 return {
                     "ok": True,
                     "message": "已读取 vLLM /v1/models 元数据",
                     "latency_ms": latency,
+                    "models": models,
                     **parsed,
                 }
             return {
                 "ok": True,
                 "message": "已连接，但模型元数据没有上下文长度",
                 "latency_ms": latency,
+                "models": models,
             }
         except (httpx.HTTPError, ModelError, TypeError, ValueError) as exc:
             return {
@@ -656,6 +660,27 @@ def _model_id_matches(candidate: str, model_name: str) -> bool:
     if left == right:
         return True
     return left.split("/")[-1] == right.split("/")[-1]
+
+
+def parse_models_list(payload: Any) -> list[dict[str, str]]:
+    """Return ``/v1/models`` entries as ``{id, owned_by}`` pairs."""
+
+    if not isinstance(payload, dict):
+        return []
+    data = payload.get("data")
+    if not isinstance(data, list):
+        return []
+    models: list[dict[str, str]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        model_id = str(item.get("id") or "").strip()
+        if not model_id:
+            continue
+        models.append(
+            {"id": model_id, "owned_by": str(item.get("owned_by") or "")}
+        )
+    return models
 
 
 def parse_models_metadata(payload: Any, model_name: str) -> dict[str, int]:

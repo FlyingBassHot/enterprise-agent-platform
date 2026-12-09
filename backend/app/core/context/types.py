@@ -72,6 +72,12 @@ class BudgetReport(BaseModel):
     compressed_after_tokens: int = 0
     retrieval_latency_ms: float = 0.0
     cache_hit: bool = False
+    # Retrieval diagnostics: counts and stable reasons only. Never queries or
+    # document text, because the inspector keeps these reports in memory.
+    retrieval_attempts: int = 0
+    retrieval_cache_hits: int = 0
+    retrieval_extra_calls: int = 0
+    retrieval_degraded: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     items: list[dict[str, Any]] = Field(default_factory=list)
 

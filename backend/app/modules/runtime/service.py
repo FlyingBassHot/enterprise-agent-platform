@@ -56,6 +56,10 @@ from app.modules.runtime.execution_phase import (
     STRATEGY_PLAN_BUILD,
 )
 from app.modules.runtime.graph import build_agent_graph
+from app.modules.runtime.retrieval import (
+    RetrievalPlanner,
+    resolve_retrieval_generation,
+)
 from app.modules.tool.builtin import with_baseline_tools
 
 logger = get_logger(__name__)
@@ -144,6 +148,9 @@ class RuntimeService:
         artifact_image_loader: (
             Callable[[str, UserContext], Awaitable[ChatImage | None]] | None
         ) = None,
+        knowledge_scope_resolver: (
+            Callable[[UserContext], Awaitable[Sequence[str]]] | None
+        ) = None,
     ) -> None:
         self.model_gateway = model_gateway
         self.tool_gateway = tool_gateway
@@ -155,7 +162,77 @@ class RuntimeService:
         self.environment_gateway = environment_gateway
         self.memory_gateway = memory_gateway
         self.artifact_image_loader = artifact_image_loader
+        self.knowledge_scope_resolver = knowledge_scope_resolver
         self._checkpointer = checkpointer
+
+    async def _resolve_knowledge_base_ids(
+        self, snapshot: AgentSnapshot, user: UserContext
+    ) -> tuple[list[str], str | None]:
+        """Dynamic personal library for the authenticated user.
+
+        With a resolver (production), the Agent's published ``knowledge_base_ids``
+        are never used for retrieval: a stale binding cannot recall another
+        user's documents.  Without one (custom/legacy gateway), the snapshot
+        binding is still honored for compatibility.
+        """
+
+        if not snapshot.retrieval_enabled:
+            return [], None
+        if self.knowledge_scope_resolver is None:
+            return list(snapshot.knowledge_base_ids), None
+        try:
+            resolved = await self.knowledge_scope_resolver(user)
+            return list(dict.fromkeys(str(item) for item in resolved if item)), None
+        except Exception as exc:  # noqa: BLE001 - retrieval scope must degrade
+            logger.warning(
+                "failed to resolve personal knowledge scope",
+                extra={"error": str(exc)[:300]},
+            )
+            return [], "scope_resolution_failed"
+
+    async def _build_retrieval_planner(
+        self, snapshot: AgentSnapshot, user: UserContext
+    ) -> tuple[RetrievalPlanner | None, str | None]:
+        if not snapshot.retrieval_enabled or self.knowledge_gateway is None:
+            return None, None
+        base_ids, error = await self._resolve_knowledge_base_ids(snapshot, user)
+        if error is not None:
+            return None, error
+        if not base_ids:
+            return None, None
+        settings = get_settings()
+        generation = await resolve_retrieval_generation(self.knowledge_gateway)
+        return (
+            RetrievalPlanner(
+                gateway=self.knowledge_gateway,
+                user=user,
+                knowledge_base_ids=base_ids,
+                top_k=snapshot.retrieval_top_k,
+                max_extra_calls=int(settings.retrieval_extra_calls),
+                time_budget_seconds=float(settings.retrieval_extra_total_seconds),
+                timeout_seconds=float(settings.retrieval_single_timeout_seconds),
+                candidate_max_tokens=int(settings.retrieval_candidate_max_tokens),
+                generation=generation,
+            ),
+            None,
+        )
+
+    @staticmethod
+    def _retrieval_report(
+        report: Any, planner: RetrievalPlanner | None
+    ) -> Any:
+        if planner is None:
+            return report
+        metrics = planner.metrics()
+        return report.model_copy(
+            update={
+                "retrieval_attempts": int(metrics.get("attempts", 0)),
+                "retrieval_cache_hits": int(metrics.get("cache_hits", 0)),
+                "retrieval_extra_calls": int(metrics.get("extra_calls", 0)),
+                "retrieval_degraded": list(metrics.get("degraded") or []),
+                "retrieval_latency_ms": float(metrics.get("latency_ms", 0.0)),
+            }
+        )
 
     async def _resolve_checkpointer(self) -> Any:
         if self._checkpointer is not None:
@@ -293,7 +370,14 @@ class RuntimeService:
             )
         return selected
 
-    def _graph(self, snapshot: AgentSnapshot, user: UserContext, checkpointer: Any, skills: list[SkillContext]):
+    def _graph(
+        self,
+        snapshot: AgentSnapshot,
+        user: UserContext,
+        checkpointer: Any,
+        skills: list[SkillContext],
+        retrieval_planner: RetrievalPlanner | None = None,
+    ):
         return build_agent_graph(
             model_gateway=self.model_gateway,
             tool_gateway=self.tool_gateway,
@@ -303,6 +387,7 @@ class RuntimeService:
             checkpointer=checkpointer,
             task_gateway=self.task_gateway,
             verifier_gateway=self.verifier_gateway,
+            retrieval_planner=retrieval_planner,
         )
 
     @staticmethod
@@ -406,19 +491,65 @@ class RuntimeService:
         skills = await self._resolve_skills(snapshot, user, user_text)
         chunks: list[RetrievalChunk] = []
         retrieval_attempted = False
-        if snapshot.retrieval_enabled and snapshot.knowledge_base_ids and user_text.strip():
-            if self.knowledge_gateway is None:
-                return RuntimeResult(
-                    status="failed",
-                    error="knowledge retrieval is enabled but no gateway is configured",
-                )
-            chunks = await self.knowledge_gateway.search(
-                knowledge_base_ids=snapshot.knowledge_base_ids,
-                query=user_text,
-                user=user,
-                top_k=snapshot.retrieval_top_k,
+        retrieval_degraded: str | None = None
+        retrieval_planner, scope_error = await self._build_retrieval_planner(
+            snapshot, user
+        )
+        if scope_error is not None:
+            retrieval_degraded = scope_error
+            await self.sink.emit(
+                "knowledge_retrieval_failed",
+                {
+                    "phase": "initial",
+                    "reason": scope_error,
+                    "degraded": True,
+                },
             )
-            retrieval_attempted = True
+        elif (
+            retrieval_planner is None
+            and snapshot.retrieval_enabled
+            and (snapshot.knowledge_base_ids or self.knowledge_scope_resolver is not None)
+            and self.knowledge_gateway is None
+        ):
+            retrieval_degraded = "gateway_unavailable"
+        if retrieval_planner is not None and user_text.strip():
+            outcome = await retrieval_planner.retrieve(user_text, reason="initial")
+            if outcome is not None:
+                chunks = outcome.chunks
+                retrieval_attempted = True
+                if outcome.degraded:
+                    retrieval_degraded = outcome.error or "retrieval_degraded"
+                    await self.sink.emit(
+                        "knowledge_retrieval_degraded",
+                        {
+                            "phase": "initial",
+                            "reason": outcome.error or "retrieval_degraded",
+                            "mode": outcome.mode,
+                            "generation": outcome.generation,
+                            "count": len(chunks),
+                            "degraded": True,
+                        },
+                    )
+                    if not chunks:
+                        retrieval_attempted = False
+                        await self.sink.emit(
+                            "knowledge_retrieval_failed",
+                            {
+                                "phase": "initial",
+                                "reason": outcome.error or "retrieval_degraded",
+                                "error": outcome.error,
+                                "degraded": True,
+                            },
+                        )
+        if retrieval_degraded == "gateway_unavailable":
+            await self.sink.emit(
+                "knowledge_retrieval_failed",
+                {
+                    "phase": "initial",
+                    "reason": "gateway_unavailable",
+                    "degraded": True,
+                },
+            )
         environment = await self._open_environment(execution_id, user)
         if environment is not None:
             await self.sink.emit(
@@ -508,6 +639,11 @@ class RuntimeService:
             trimmed.append({"id": drop_id, "reason": "memory_token_limit"})
             memory_context = ""
 
+        bundle = bundle.model_copy(
+            update={
+                "report": self._retrieval_report(bundle.report, retrieval_planner)
+            }
+        )
         memory_report = _memory_report(
             candidates=memory_hits,
             accepted=memory_items,
@@ -687,10 +823,16 @@ class RuntimeService:
             "context_budget_report": {
                 **bundle.report.model_dump(),
                 "memory": memory_report,
+                "retrieval": (
+                    retrieval_planner.metrics() if retrieval_planner else {}
+                ),
             },
+            "retrieval_metrics": (
+                retrieval_planner.metrics() if retrieval_planner else {}
+            ),
         }
         checkpointer = await self._resolve_checkpointer()
-        graph = self._graph(snapshot, user, checkpointer, skills)
+        graph = self._graph(snapshot, user, checkpointer, skills, retrieval_planner)
         config = self._config(execution_id, snapshot)
         try:
             async with asyncio.timeout(self._timeout(snapshot)):
@@ -731,7 +873,23 @@ class RuntimeService:
         _ = workspace_id
         checkpointer = await self._resolve_checkpointer()
         skills = await self._resolve_skills(snapshot, user, "") if snapshot else []
-        graph = self._graph(snapshot, user, checkpointer, skills)  # type: ignore[arg-type]
+        resume_planner: RetrievalPlanner | None = None
+        if snapshot is not None:
+            resume_planner, scope_error = await self._build_retrieval_planner(
+                snapshot, user
+            )
+            if scope_error is not None:
+                await self.sink.emit(
+                    "knowledge_retrieval_failed",
+                    {
+                        "phase": "resume",
+                        "reason": scope_error,
+                        "degraded": True,
+                    },
+                )
+        graph = self._graph(  # type: ignore[arg-type]
+            snapshot, user, checkpointer, skills, resume_planner
+        )
         config = self._config(execution_id, snapshot)
         await self._open_environment(execution_id, user)
         # Workspace grants can be revoked between runs: refreshed facts travel
@@ -905,6 +1063,7 @@ class RuntimeService:
                 "attempts": state.get("verification_attempts", 0),
                 "issues": state.get("verification_issues") or [],
             },
+            "retrieval": state.get("retrieval_metrics") or {},
         }
         if stop_reason:
             output_payload["stop_reason"] = stop_reason

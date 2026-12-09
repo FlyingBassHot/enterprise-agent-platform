@@ -177,7 +177,11 @@ class AgentService:
                 if context.version_id
             },
             knowledge_base_ids=list(config.knowledge_base_ids),
-            retrieval_enabled=bool(config.retrieval.enabled and config.knowledge_base_ids),
+            # Static bindings are legacy metadata only. The runtime resolves the
+            # authenticated user's personal library at execution time, so a
+            # fresh Agent must not lose retrieval merely because it has no
+            # static knowledge_base_ids.
+            retrieval_enabled=bool(config.retrieval.enabled),
             retrieval_top_k=config.retrieval.top_k,
             max_iterations=config.execution.max_iterations,
             timeout_seconds=config.execution.timeout_seconds,
@@ -615,7 +619,8 @@ class AgentService:
                 errors.append(f"Knowledge: {exc.message}")
         elif config.retrieval.enabled:
             warnings.append(
-                "Retrieval is enabled but no knowledge base is bound; retrieval will be skipped"
+                "Retrieval is enabled; the authenticated user's personal knowledge base "
+                "will be used at execution time"
             )
 
         permission_service = PermissionService(self.db)

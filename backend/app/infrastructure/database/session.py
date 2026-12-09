@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from sqlalchemy.pool import NullPool, StaticPool
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
@@ -26,9 +27,17 @@ def _make_engine() -> AsyncEngine:
     settings = get_settings()
     kwargs: dict = {"echo": settings.sql_echo, "pool_pre_ping": True}
     if settings.is_sqlite:
-        if ":memory:" not in settings.database_url:
+        if ":memory:" in settings.database_url:
+            # In-memory SQLite only exists per connection; keep one shared
+            # connection or the schema disappears between sessions.
+            kwargs["poolclass"] = StaticPool
+        else:
             db_path = settings.database_url.split("///")[-1]
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+            # No cross-event-loop connection reuse: a session that is
+            # cancelled/abandoned must not leave a pooled aiosqlite connection
+            # (and its write transaction) for the next startup/lifespan.
+            kwargs["poolclass"] = NullPool
         kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
     engine = create_async_engine(settings.database_url, **kwargs)
     if settings.is_sqlite:
@@ -38,6 +47,8 @@ def _make_engine() -> AsyncEngine:
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.execute("PRAGMA synchronous=NORMAL")
             cursor.close()
 
     return engine

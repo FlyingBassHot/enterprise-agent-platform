@@ -69,6 +69,7 @@ class ToolExecutionStatus(StrEnum):
 class ModelProviderType(StrEnum):
     MOCK = "mock"
     OPENAI_COMPATIBLE = "openai_compatible"
+    LOCAL = "local"
 
 
 class MessageRole(StrEnum):

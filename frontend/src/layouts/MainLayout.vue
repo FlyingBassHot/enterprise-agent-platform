@@ -10,6 +10,7 @@ import {
   Document,
   FolderOpened,
   Grid,
+  Connection,
   Monitor,
   Odometer,
   Reading,
@@ -49,6 +50,12 @@ const menuItems = computed(() => [
     icon: DataLine,
     permission: '',
   },
+  {
+    path: '/settings/rag',
+    label: 'RAG 运维',
+    icon: Connection,
+    permission: '',
+  },
   { path: '/knowledge', label: '知识库', icon: FolderOpened, permission: 'knowledge:read' },
   { path: '/skills', label: 'Skill 管理', icon: Reading, permission: 'skills:read' },
   { path: '/workflows', label: '工作流', icon: Share, permission: 'workflows:read' },
@@ -60,13 +67,18 @@ const menuItems = computed(() => [
   { path: '/audit', label: '审计演示', icon: Setting, permission: 'audit:read' },
   { path: '/audit-logs', label: '审计日志', icon: Tickets, permission: 'audit:logs:read' },
   { path: '/users', label: '用户与角色', icon: User, permission: 'users:manage' },
-].filter((item) => !item.permission || auth.has(item.permission)))
+].filter(
+  (item) =>
+    (!item.permission || auth.has(item.permission)) &&
+    (item.path !== '/settings/rag' || auth.user?.is_superuser === true),
+))
 
 const activeMenu = computed(() => {
   const path = route.path
   if (path.startsWith('/settings/file-roots')) return '/settings/file-roots'
   if (path.startsWith('/settings/memory')) return '/settings/memory'
   if (path.startsWith('/settings/context-inspector')) return '/settings/context-inspector'
+  if (path.startsWith('/settings/rag')) return '/settings/rag'
   if (path.startsWith('/agents')) return '/agents'
   if (path.startsWith('/workspaces')) return '/workspaces'
   if (path.startsWith('/executions')) return '/executions'

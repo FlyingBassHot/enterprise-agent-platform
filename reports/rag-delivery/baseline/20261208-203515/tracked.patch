@@ -1,0 +1,1666 @@
+diff --git i/README.md w/README.md
+index da8dda2..e3d0878 100644
+--- i/README.md
++++ w/README.md
+@@ -47,7 +47,7 @@ Agent 执行链路：
+ | 模块 | 能力 |
+ |---|---|
+ | 认证与权限 | JWT、用户/角色/权限、RBAC、资源级授权、首次初始化令牌 |
+-| 模型管理 | Provider / Model Config、健康检查、API Key 加密与掩码、Mock + OpenAI 兼容 |
++| 模型管理 | Provider / Model Config、连接测试与 `/v1/models` 模型发现、健康检查、API Key 加密与掩码、Mock / 云端 OpenAI 兼容 / 本地 vLLM·Ollama |
+ | Prompt | 模板版本、变量 Schema、渲染校验、预览、发布 |
+ | Agent | CRUD、草稿/发布/停用、版本快照、发布前校验、工具版本固定 |
+ | Tool Registry | Native / HTTP / MCP 工具、JSON Schema 校验、权限范围、风险等级、超时、脱敏、执行记录；L1 基线自动注入（计划、附件、HTTP、网页搜索/读取、计算、代码沙箱、浏览器自动化、工具检索、按需能力查询）；扩展工具全局发现、按需延迟注入 schema，无需 Agent 逐个绑定；`platform_capabilities` 惰性解析文档/运行环境/工具/Skill/知识库/模型/记忆能力，不预注入固定清单；工作区文件工具受工作区授权与 ACL 约束；工具管理页只展示扩展工具；聊天内 Canvas 可运行代码/预览 HTML |
+@@ -232,7 +232,7 @@ APP_HTTP_TOOL_MAX_RESPONSE_KB=256   # 单次响应截断上限，默认 256 KB
+ 
+ ### 切换到真实模型
+ 
+-在「模型管理」中新建 `openai_compatible` Provider（如 vLLM / LiteLLM 的 `/v1` 地址），再创建模型配置并绑定到 Agent。密钥加密存储，接口只返回掩码。
++在「模型管理」中新建 `openai_compatible`（云端 API）或 `local`（本地 vLLM / Ollama / LM Studio）Provider，填写 `/v1` 根地址；用「测试连接」读取 `/v1/models` 验证地址与密钥，并点击返回的模型直接创建配置，再绑定到 Agent。普通用户只看到模型配置，所以新建供应商后必须至少创建一个启用的配置。密钥加密存储，接口只返回掩码。
+ 
+ ### 切换到 PostgreSQL
+ 
+@@ -305,7 +305,7 @@ python -m app.cli skills migrate
+ - `POST /auth/login`、`POST /auth/bootstrap`、`GET /auth/me`
+ - `GET/POST /agents`、`POST /agents/{id}/publish`、`GET /agents/{id}/versions`
+ - `GET/POST /prompts`、`POST /prompts/{id}/versions`
+-- `GET/POST /model-providers`、`GET/POST /model-configs`
++- `GET/POST /model-providers`、`POST /model-providers/probe`、`GET/POST /model-configs`、`GET /model-configs/available`
+ - `GET/POST /tools`、`POST /tools/{id}/test`
+ - `GET/POST /mcp-servers`、`POST /mcp-servers/{id}/sync`
+ - `GET/POST /knowledge-bases`、`POST /knowledge-bases/{id}/documents`、`POST /knowledge-bases/{id}/search`
+diff --git i/backend/app/core/contracts.py w/backend/app/core/contracts.py
+index 25a0c99..f7b4c92 100644
+--- i/backend/app/core/contracts.py
++++ w/backend/app/core/contracts.py
+@@ -284,6 +284,24 @@ class AgentLoader(Protocol):
+     async def load_published(self, agent_id: str) -> AgentSnapshot: ...
+ 
+ 
++def apply_model_override(
++    snapshot: AgentSnapshot, model_config_id: object
++) -> AgentSnapshot:
++    """Return a runtime copy with this execution's model binding applied.
++
++    The published AgentVersion snapshot is immutable; only the in-memory copy
++    handed to the runtime (and capabilities resolved for that execution) uses
++    the per-execution model selection.
++    """
++
++    if not isinstance(model_config_id, str) or not model_config_id:
++        return snapshot
++    if snapshot.model.config_id == model_config_id:
++        return snapshot
++    model = snapshot.model.model_copy(update={"config_id": model_config_id})
++    return snapshot.model_copy(update={"model": model})
++
++
+ # ---------------------------------------------------------------------------
+ # Tools
+ # ---------------------------------------------------------------------------
+diff --git i/backend/app/core/enums.py w/backend/app/core/enums.py
+index 1690d45..a14cafc 100644
+--- i/backend/app/core/enums.py
++++ w/backend/app/core/enums.py
+@@ -69,6 +69,7 @@ class ToolExecutionStatus(StrEnum):
+ class ModelProviderType(StrEnum):
+     MOCK = "mock"
+     OPENAI_COMPATIBLE = "openai_compatible"
++    LOCAL = "local"
+ 
+ 
+ class MessageRole(StrEnum):
+diff --git i/backend/app/infrastructure/model_gateway/openai_compatible.py w/backend/app/infrastructure/model_gateway/openai_compatible.py
+index b3d3de3..8d26951 100644
+--- i/backend/app/infrastructure/model_gateway/openai_compatible.py
++++ w/backend/app/infrastructure/model_gateway/openai_compatible.py
+@@ -592,18 +592,22 @@ class OpenAICompatibleProvider(BaseModelProvider):
+                     "message": "模型元数据不是 JSON",
+                     "latency_ms": latency,
+                 }
+-            parsed = parse_models_metadata(response.json(), self.resolved.model)
++            payload = response.json()
++            models = parse_models_list(payload)
++            parsed = parse_models_metadata(payload, self.resolved.model)
+             if parsed.get("context_window"):
+                 return {
+                     "ok": True,
+                     "message": "已读取 vLLM /v1/models 元数据",
+                     "latency_ms": latency,
++                    "models": models,
+                     **parsed,
+                 }
+             return {
+                 "ok": True,
+                 "message": "已连接，但模型元数据没有上下文长度",
+                 "latency_ms": latency,
++                "models": models,
+             }
+         except (httpx.HTTPError, ModelError, TypeError, ValueError) as exc:
+             return {
+@@ -658,6 +662,27 @@ def _model_id_matches(candidate: str, model_name: str) -> bool:
+     return left.split("/")[-1] == right.split("/")[-1]
+ 
+ 
++def parse_models_list(payload: Any) -> list[dict[str, str]]:
++    """Return ``/v1/models`` entries as ``{id, owned_by}`` pairs."""
++
++    if not isinstance(payload, dict):
++        return []
++    data = payload.get("data")
++    if not isinstance(data, list):
++        return []
++    models: list[dict[str, str]] = []
++    for item in data:
++        if not isinstance(item, dict):
++            continue
++        model_id = str(item.get("id") or "").strip()
++        if not model_id:
++            continue
++        models.append(
++            {"id": model_id, "owned_by": str(item.get("owned_by") or "")}
++        )
++    return models
++
++
+ def parse_models_metadata(payload: Any, model_name: str) -> dict[str, int]:
+     """Extract a context window from a /v1/models response.
+ 
+diff --git i/backend/app/modules/capability/service.py w/backend/app/modules/capability/service.py
+index 5c87374..aecf155 100644
+--- i/backend/app/modules/capability/service.py
++++ w/backend/app/modules/capability/service.py
+@@ -20,7 +20,7 @@ from sqlalchemy import func, select
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+ from app.core.config import Settings, get_settings
+-from app.core.contracts import AgentSnapshot, UserContext
++from app.core.contracts import AgentSnapshot, UserContext, apply_model_override
+ from app.modules.agent.models import Agent, AgentVersion
+ from app.modules.execution.models import AgentExecution
+ from app.modules.knowledge.models import KnowledgeBase
+@@ -142,6 +142,10 @@ _PLAN: dict[str, _Plan] = {
+         dependencies=("model.config",),
+         required_permissions=("models:read",),
+     ),
++    "model.current": _Plan(
++        dependencies=("model.config", "model.provider"),
++        required_permissions=("models:read",),
++    ),
+     "memory.long_term": _Plan(dependencies=("memory.store",)),
+ }
+ 
+@@ -534,9 +538,20 @@ class ModelCapabilityProvider:
+         config_id = ctx.agent.model.config_id if ctx.agent else None
+         config = await ctx.db.get(ModelConfig, config_id) if config_id else None
+         if config is None:
+-            reason = "当前 Agent 没有可解析的模型配置。"
++            reason = "当前执行没有可解析的模型配置。"
+             probe = "model_config+model_provider+supports_tools"
+             return [
++                _descriptor(
++                    id="model.current",
++                    category=self.category,
++                    title="当前模型",
++                    description="本次执行实际调用的模型配置与供应商。",
++                    status=CapabilityStatus.UNAVAILABLE,
++                    reason=reason,
++                    usage="由管理员配置模型 Provider。",
++                    source="execution_model",
++                    health=_health(CapabilityStatus.UNAVAILABLE, probe, reason),
++                ),
+                 _descriptor(
+                     id="model.runtime",
+                     category=self.category,
+@@ -544,7 +559,7 @@ class ModelCapabilityProvider:
+                     status=CapabilityStatus.UNAVAILABLE,
+                     reason=reason,
+                     usage="由管理员配置模型 Provider。",
+-                    source="agent_snapshot",
++                    source="execution_model",
+                     health=_health(CapabilityStatus.UNAVAILABLE, probe, reason),
+                 ),
+                 _descriptor(
+@@ -555,7 +570,7 @@ class ModelCapabilityProvider:
+                     status=CapabilityStatus.UNAVAILABLE,
+                     reason=reason,
+                     usage="由管理员配置支持工具调用的模型。",
+-                    source="agent_snapshot",
++                    source="execution_model",
+                     health=_health(CapabilityStatus.UNAVAILABLE, probe, reason),
+                 ),
+             ]
+@@ -569,6 +584,29 @@ class ModelCapabilityProvider:
+         )
+         reason = "" if available else "模型配置或 Provider 未启用，或模型不支持工具调用。"
+         return [
++            _descriptor(
++                id="model.current",
++                category=self.category,
++                title="当前模型",
++                description="本次执行实际调用的模型配置与供应商。",
++                status=_status(available),
++                constraints={
++                    "config_id": config.id,
++                    "model": config.model_name,
++                    "provider": provider.name if provider else "",
++                    "provider_type": provider.provider_type if provider else "",
++                    "context_window": capabilities.get("context_window"),
++                    "supports_tools": bool(capabilities.get("supports_tools", True)),
++                },
++                reason=reason,
++                usage="每次执行按用户选择的模型配置解析；未选择时使用 Agent 默认模型。",
++                source="execution_model+model_repository",
++                health=_health(
++                    _status(available),
++                    "model_config+model_provider",
++                    reason or "模型配置与 Provider 均可用。",
++                ),
++            ),
+             _descriptor(
+                 id="model.tool_calling",
+                 category=self.category,
+@@ -582,13 +620,13 @@ class ModelCapabilityProvider:
+                 },
+                 reason=reason,
+                 usage="运行时自动使用。",
+-                source="agent_snapshot+model_repository",
++                source="execution_model+model_repository",
+                 health=_health(
+                     _status(available),
+                     "model_config+model_provider+supports_tools",
+                     reason or "模型配置与 Provider 均可用，且支持工具调用。",
+                 ),
+-            )
++            ),
+         ]
+ 
+ 
+@@ -635,7 +673,13 @@ async def _load_snapshot(
+         if execution is not None:
+             version = await db.get(AgentVersion, execution.agent_version_id)
+             if version is not None:
+-                return AgentSnapshot.model_validate(version.snapshot)
++                snapshot = AgentSnapshot.model_validate(version.snapshot)
++                # Capabilities describe the model this execution actually
++                # runs, not the model pinned on the Agent version.
++                return apply_model_override(
++                    snapshot,
++                    (execution.input_payload or {}).get("model_config_id"),
++                )
+             agent_id = agent_id or execution.agent_id
+     if agent_id:
+         agent = await db.get(Agent, agent_id)
+@@ -647,7 +691,13 @@ async def _load_snapshot(
+ 
+ 
+ def _matches(query: str, item: CapabilityDescriptor) -> bool:
+-    terms = [term for term in query.casefold().split() if term]
++    terms: list[str] = []
++    for token in query.casefold().split():
++        terms.append(token)
++        # Chinese queries usually have no spaces; two-character bigrams keep
++        # keyword filtering useful without matching on single characters.
++        if len(token) > 2 and any("\u4e00" <= ch <= "\u9fff" for ch in token):
++            terms.extend(token[index : index + 2] for index in range(len(token) - 1))
+     haystack = " ".join(
+         [item.id, item.title, item.description, item.reason, item.usage, str(item.constraints)]
+     ).casefold()
+diff --git i/backend/app/modules/execution/service.py w/backend/app/modules/execution/service.py
+index a8729b9..c553e83 100644
+--- i/backend/app/modules/execution/service.py
++++ w/backend/app/modules/execution/service.py
+@@ -24,6 +24,7 @@ from app.core.contracts import (
+     SkillGateway,
+     ToolGateway,
+     UserContext,
++    apply_model_override,
+ )
+ from app.core.enums import TERMINAL_EXECUTION_STATUSES, ExecutionStatus
+ from app.core.exceptions import (
+@@ -156,23 +157,6 @@ def _execution_lock(execution_id: str) -> asyncio.Lock:
+     return _EXECUTION_LOCKS.setdefault(execution_id, asyncio.Lock())
+ 
+ 
+-def _apply_model_override(
+-    snapshot: AgentSnapshot, model_config_id: object
+-) -> AgentSnapshot:
+-    """Return a runtime copy with this execution's model binding applied.
+-
+-    The published AgentVersion snapshot is immutable: only the in-memory copy
+-    handed to the runtime changes, so the pinned version stays reproducible.
+-    """
+-
+-    if not isinstance(model_config_id, str) or not model_config_id:
+-        return snapshot
+-    if snapshot.model.config_id == model_config_id:
+-        return snapshot
+-    model = snapshot.model.model_copy(update={"config_id": model_config_id})
+-    return snapshot.model_copy(update={"model": model})
+-
+-
+ def _resume_lock(execution_id: str) -> asyncio.Lock:
+     return _RESUME_LOCKS.setdefault(execution_id, asyncio.Lock())
+ 
+@@ -1507,7 +1491,7 @@ class ExecutionService:
+                     snapshot = await self._pinned_agent_snapshot(
+                         loader, execution.agent_id, execution.agent_version_id
+                     )
+-                    snapshot = _apply_model_override(
++                    snapshot = apply_model_override(
+                         snapshot, (execution.input_payload or {}).get("model_config_id")
+                     )
+                     conversation_name = snapshot.agent_name
+diff --git i/backend/app/modules/model/router.py w/backend/app/modules/model/router.py
+index cc5e516..4528466 100644
+--- i/backend/app/modules/model/router.py
++++ w/backend/app/modules/model/router.py
+@@ -16,6 +16,8 @@ from app.modules.model.schemas import (
+     ModelHealthOut,
+     ProviderCreate,
+     ProviderOut,
++    ProviderProbeIn,
++    ProviderProbeOut,
+     ProviderUpdate,
+ )
+ from app.modules.model.service import ModelService
+@@ -40,6 +42,17 @@ async def create_provider(
+     return await ModelService(db).create_provider(payload)
+ 
+ 
++@router.post("/model-providers/probe", response_model=ProviderProbeOut)
++async def probe_provider(
++    payload: ProviderProbeIn,
++    _: UserContext = Depends(require_superuser),
++    db: AsyncSession = Depends(get_db),
++):
++    """Test a provider connection and list the models it serves."""
++
++    return await ModelService(db).probe_provider(payload)
++
++
+ @router.patch("/model-providers/{provider_id}", response_model=ProviderOut)
+ async def update_provider(
+     provider_id: str,
+diff --git i/backend/app/modules/model/schemas.py w/backend/app/modules/model/schemas.py
+index 0d01460..0dde718 100644
+--- i/backend/app/modules/model/schemas.py
++++ w/backend/app/modules/model/schemas.py
+@@ -9,7 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
+ 
+ class ProviderCreate(BaseModel):
+     name: str = Field(min_length=2, max_length=120)
+-    provider_type: Literal["mock", "openai_compatible"]
++    # ``local`` speaks the OpenAI wire protocol but targets a self-hosted
++    # vLLM / Ollama / LM Studio endpoint that usually needs no API key.
++    provider_type: Literal["mock", "openai_compatible", "local"]
+     base_url: str | None = None
+     api_key: str | None = None
+     enabled: bool = True
+@@ -21,6 +23,14 @@ class ProviderCreate(BaseModel):
+     def _strip_url(cls, value: str | None) -> str | None:
+         return value.rstrip("/") if value else value
+ 
++    @model_validator(mode="after")
++    def _require_base_url(self) -> ProviderCreate:
++        if self.provider_type != "mock" and not (self.base_url or "").strip():
++            raise ValueError(
++                "base_url is required for openai_compatible and local providers"
++            )
++        return self
++
+ 
+ class ProviderUpdate(BaseModel):
+     name: str | None = Field(default=None, min_length=2, max_length=120)
+@@ -46,6 +56,34 @@ class ProviderOut(BaseModel):
+     created_at: datetime
+ 
+ 
++class ProviderProbeIn(BaseModel):
++    """Probe a saved provider or the values currently typed in the form."""
++
++    provider_id: str | None = None
++    provider_type: Literal["mock", "openai_compatible", "local"] | None = None
++    base_url: str | None = None
++    api_key: str | None = None
++    timeout: float = Field(default=5.0, ge=1.0, le=30.0)
++
++    @field_validator("base_url")
++    @classmethod
++    def _strip_url(cls, value: str | None) -> str | None:
++        return value.rstrip("/") if value else value
++
++
++class ProviderModelOut(BaseModel):
++    id: str
++    owned_by: str = ""
++
++
++class ProviderProbeOut(BaseModel):
++    ok: bool = False
++    message: str = ""
++    latency_ms: int = 0
++    context_window: int | None = None
++    models: list[ProviderModelOut] = Field(default_factory=list)
++
++
+ class ModelParams(BaseModel):
+     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+     max_tokens: int = Field(default=8192, ge=1, le=131072)
+diff --git i/backend/app/modules/model/service.py w/backend/app/modules/model/service.py
+index 0480083..68be1ef 100644
+--- i/backend/app/modules/model/service.py
++++ w/backend/app/modules/model/service.py
+@@ -35,13 +35,20 @@ from app.modules.model.schemas import (
+     ModelParams,
+     ModelProbeOut,
+     ProviderCreate,
++    ProviderModelOut,
+     ProviderOut,
++    ProviderProbeIn,
++    ProviderProbeOut,
+     ProviderUpdate,
+ )
+ 
++# Both hosted APIs and local servers expose the OpenAI wire protocol.
++OPENAI_STYLE_TYPES = frozenset({"openai_compatible", "local"})
++
+ PROVIDERS: dict[str, type[BaseModelProvider]] = {
+     "mock": MockModelProvider,
+     "openai_compatible": OpenAICompatibleProvider,
++    "local": OpenAICompatibleProvider,
+ }
+ 
+ 
+@@ -360,6 +367,10 @@ class ModelService(ModelGateway):
+                 # Never send a stored credential to a newly configured host.
+                 provider.api_key_encrypted = ""
+             provider.base_url = new_base_url
++            if provider.provider_type != "mock" and not (provider.base_url or "").strip():
++                raise ValidationError(
++                    "base_url is required for openai_compatible and local providers"
++                )
+         if payload.api_key is not None:
+             provider.api_key_encrypted = encrypt_secret(payload.api_key)
+         if payload.enabled is not None:
+@@ -469,7 +480,7 @@ class ModelService(ModelGateway):
+     ) -> ModelProbeOut | None:
+         """Best-effort vLLM metadata; failures never block a config write."""
+ 
+-        if provider.provider_type != "openai_compatible" or not provider.base_url:
++        if provider.provider_type not in OPENAI_STYLE_TYPES or not provider.base_url:
+             return None
+         try:
+             resolved = ModelConfigResolver(
+@@ -491,6 +502,76 @@ class ModelService(ModelGateway):
+         except Exception as exc:  # noqa: BLE001 - probe is strictly best-effort
+             return ModelProbeOut(ok=False, message=str(exc)[:200])
+ 
++    async def probe_provider(self, payload: ProviderProbeIn) -> ProviderProbeOut:
++        """Test a provider connection and list the models it serves.
++
++        Works for saved providers (values come from the row and the stored
++        credential is reused only while the host stays the same) and for a
++        form that has not been saved yet.
++        """
++
++        provider: ModelProvider | None = None
++        if payload.provider_id:
++            provider = await self.repo.get_provider(payload.provider_id)
++            if provider is None:
++                raise NotFoundError("Provider not found")
++        provider_type = payload.provider_type or (
++            provider.provider_type if provider else None
++        )
++        if provider_type is None:
++            raise ValidationError("provider_id or provider_type is required")
++        if provider_type == "mock":
++            return ProviderProbeOut(
++                ok=True,
++                message="Mock 供应商不发起网络请求",
++                latency_ms=0,
++            )
++        base_url = (
++            payload.base_url
++            if payload.base_url is not None
++            else (provider.base_url if provider else None)
++        )
++        base_url = (base_url or "").rstrip("/")
++        if not base_url:
++            return ProviderProbeOut(ok=False, message="需要填写 Base URL")
++        api_key = payload.api_key or ""
++        if (
++            not api_key
++            and provider is not None
++            and base_url == (provider.base_url or "").rstrip("/")
++        ):
++            api_key = decrypt_secret(provider.api_key_encrypted or "")
++        started = time.perf_counter()
++        try:
++            resolved = ModelConfigResolver(
++                provider_type=provider_type,
++                provider_name=provider.name if provider else base_url,
++                model="",
++                base_url=base_url,
++                extra=dict(provider.extra or {}) if provider else {},
++            )
++            probe = await OpenAICompatibleProvider(resolved, api_key).probe_metadata(
++                timeout=payload.timeout
++            )
++        except Exception as exc:  # noqa: BLE001 - a bad endpoint must not 500
++            return ProviderProbeOut(
++                ok=False,
++                message=str(exc)[:200],
++                latency_ms=round((time.perf_counter() - started) * 1000),
++            )
++        models = [
++            ProviderModelOut(id=str(item["id"]), owned_by=str(item.get("owned_by") or ""))
++            for item in probe.get("models") or []
++            if isinstance(item, dict) and item.get("id")
++        ]
++        return ProviderProbeOut(
++            ok=bool(probe.get("ok")),
++            message=str(probe.get("message") or ""),
++            latency_ms=int(probe.get("latency_ms") or 0),
++            context_window=probe.get("context_window"),
++            models=models,
++        )
++
+     async def create_config(self, payload: ModelConfigCreate) -> ModelConfigOut:
+         if await self.repo.get_config_by_name(payload.name):
+             raise ConflictError("Model config name already exists")
+diff --git i/backend/tests/test_capabilities.py w/backend/tests/test_capabilities.py
+index aadaac3..0328de9 100644
+--- i/backend/tests/test_capabilities.py
++++ w/backend/tests/test_capabilities.py
+@@ -1,5 +1,7 @@
+ from __future__ import annotations
+ 
++from uuid import uuid4
++
+ from httpx import AsyncClient
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+@@ -169,3 +171,47 @@ async def test_resolver_runs_only_the_requested_provider(
+     assert document.calls == 1
+     assert runtime.calls == 0
+     assert [item["id"] for item in result["capabilities"]] == ["document.test"]
++
++
++async def test_capability_model_uses_execution_model_override(
++    client: AsyncClient, admin: dict[str, str], db: AsyncSession
++) -> None:
++    from app.modules.execution.models import AgentExecution
++
++    agent = await _published_agent(client, admin)
++    actor = await _actor(db)
++    override_id = await create_model_config(client, admin)
++    override = await client.get(f"{API}/model-configs/{override_id}", headers=admin)
++    assert override.status_code == 200, override.text
++    override_provider = override.json()["provider_name"]
++
++    execution = AgentExecution(
++        id=str(uuid4()),
++        agent_id=agent["id"],
++        agent_version_id=agent["current_version_id"],
++        agent_version=agent["current_version"] or 1,
++        user_id=actor.user_id,
++        mode="agent",
++        status="running",
++        input_text="which model?",
++        input_payload={"model_config_id": override_id},
++    )
++    db.add(execution)
++    await db.commit()
++
++    result = await CapabilityService(db).query(
++        user=actor, execution_id=execution.id, category="model"
++    )
++    capabilities = {item["id"]: item for item in result["capabilities"]}
++    constraints = capabilities["model.current"]["constraints"]
++    assert constraints["config_id"] == override_id
++    assert constraints["provider"] == override_provider
++    assert constraints["model"] == "mock-agent"
++
++    filtered = await CapabilityService(db).query(
++        user=actor,
++        execution_id=execution.id,
++        category="model",
++        query="当前模型名称和供应商",
++    )
++    assert "model.current" in [item["id"] for item in filtered["capabilities"]]
+diff --git i/backend/tests/test_models.py w/backend/tests/test_models.py
+index f3c5e8b..b7ee4fa 100644
+--- i/backend/tests/test_models.py
++++ w/backend/tests/test_models.py
+@@ -230,3 +230,66 @@ async def test_auto_output_limit_uses_context_fallback(
+     assert fixed.status_code == 201, fixed.text
+     resolved_fixed = await ModelService(db).resolve(fixed.json()["id"])
+     assert resolved_fixed.max_tokens == 16384
++
++
++async def test_local_provider_probe_discovers_models(
++    client: AsyncClient, admin: dict[str, str], monkeypatch
++) -> None:
++    from app.infrastructure.model_gateway.openai_compatible import (
++        OpenAICompatibleProvider,
++    )
++
++    async def fake_probe(self, timeout: float = 3.0) -> dict:
++        return {
++            "ok": True,
++            "message": "fake vLLM",
++            "latency_ms": 3,
++            "models": [
++                {"id": "Qwen/Qwen3-8B", "owned_by": "vllm"},
++                {"id": "Qwen2.5-72B-Instruct", "owned_by": "vllm"},
++            ],
++        }
++
++    monkeypatch.setattr(OpenAICompatibleProvider, "probe_metadata", fake_probe)
++
++    missing = await client.post(
++        "/api/v1/model-providers",
++        headers=admin,
++        json={"name": "local-without-url", "provider_type": "local"},
++    )
++    assert missing.status_code == 422, missing.text
++
++    provider = await client.post(
++        "/api/v1/model-providers",
++        headers=admin,
++        json={
++            "name": "local-vllm",
++            "provider_type": "local",
++            "base_url": "http://10.0.0.5:8080/v1/",
++        },
++    )
++    assert provider.status_code == 201, provider.text
++    body = provider.json()
++    assert body["provider_type"] == "local"
++    assert body["base_url"] == "http://10.0.0.5:8080/v1"
++
++    probe = await client.post(
++        "/api/v1/model-providers/probe",
++        headers=admin,
++        json={"provider_id": body["id"]},
++    )
++    assert probe.status_code == 200, probe.text
++    probed = probe.json()
++    assert probed["ok"] is True
++    assert [item["id"] for item in probed["models"]] == [
++        "Qwen/Qwen3-8B",
++        "Qwen2.5-72B-Instruct",
++    ]
++
++    unsaved = await client.post(
++        "/api/v1/model-providers/probe",
++        headers=admin,
++        json={"provider_type": "local", "base_url": "http://10.0.0.6:9000/v1"},
++    )
++    assert unsaved.status_code == 200, unsaved.text
++    assert unsaved.json()["ok"] is True
+diff --git i/frontend/src/api/platform.ts w/frontend/src/api/platform.ts
+index d50aa37..fa6f428 100644
+--- i/frontend/src/api/platform.ts
++++ w/frontend/src/api/platform.ts
+@@ -14,6 +14,7 @@ import type {
+   ModelCatalogLookup,
+   ModelHealth,
+   ModelProvider,
++  ProviderProbe,
+   PermissionInfo,
+   PromptInfo,
+   PromptVariable,
+@@ -134,6 +135,8 @@ export const modelsApi = {
+   updateProvider: (id: string, payload: Record<string, unknown>) =>
+     client.patch<ModelProvider>(`/model-providers/${id}`, payload).then((r) => r.data),
+   removeProvider: (id: string) => client.delete(`/model-providers/${id}`),
++  probeProvider: (payload: Record<string, unknown>) =>
++    client.post<ProviderProbe>('/model-providers/probe', payload).then((r) => r.data),
+   configs: () => client.get<ModelConfig[]>('/model-configs').then((r) => r.data),
+   catalog: () =>
+     client.get<ModelCatalogEntry[]>('/model-catalog').then((r) => r.data),
+diff --git i/frontend/src/types/api.ts w/frontend/src/types/api.ts
+index 08ae860..c8cd4af 100644
+--- i/frontend/src/types/api.ts
++++ w/frontend/src/types/api.ts
+@@ -90,6 +90,19 @@ export interface ModelProbe {
+   latency_ms: number
+ }
+ 
++export interface ProviderModel {
++  id: string
++  owned_by: string
++}
++
++export interface ProviderProbe {
++  ok: boolean
++  message: string
++  latency_ms: number
++  context_window: number | null
++  models: ProviderModel[]
++}
++
+ export interface ModelCatalogLookup {
+   model_name: string
+   entry: ModelCatalogEntry | null
+diff --git i/frontend/src/views/model/ModelView.vue w/frontend/src/views/model/ModelView.vue
+index 52a28b6..a54c62d 100644
+--- i/frontend/src/views/model/ModelView.vue
++++ w/frontend/src/views/model/ModelView.vue
+@@ -11,6 +11,7 @@ import type {
+   ModelCatalogLookup,
+   ModelConfig,
+   ModelProvider,
++  ProviderProbe,
+ } from '@/types/api'
+ import { formatDate } from '@/utils/format'
+ 
+@@ -22,10 +23,43 @@ const configs = ref<ModelConfig[]>([])
+ const loading = ref(false)
+ const error = ref('')
+ const healthLoadingId = ref('')
++const probing = ref(false)
++const probeResult = ref<ProviderProbe | null>(null)
++const probeLoadingId = ref('')
++const configModels = ref<string[]>([])
++const configModelsLoading = ref(false)
++const providerDetailVisible = ref(false)
++const detailProvider = ref<ModelProvider | null>(null)
++const configDetailVisible = ref(false)
++const detailConfig = ref<ModelConfig | null>(null)
++const modelPickerVisible = ref(false)
++const pickerProvider = ref<ModelProvider | null>(null)
++const pickerResult = ref<ProviderProbe | null>(null)
++const pickerLoading = ref(false)
++const pickerSelected = ref<string[]>([])
++const pickerFilter = ref('')
++const pickerSaving = ref(false)
+ 
+ const canWrite = computed(() => auth.has('models:write'))
+ const canManageProviders = computed(() => auth.user?.is_superuser === true || auth.has('*'))
+ 
++const configsByProvider = computed(() => {
++  const map = new Map<string, ModelConfig[]>()
++  for (const config of configs.value) {
++    const list = map.get(config.provider_id) || []
++    list.push(config)
++    map.set(config.provider_id, list)
++  }
++  return map
++})
++
++const pickerModels = computed(() => {
++  const keyword = pickerFilter.value.trim().toLowerCase()
++  const models = pickerResult.value?.models || []
++  if (!keyword) return models
++  return models.filter((item) => item.id.toLowerCase().includes(keyword))
++})
++
+ const providerVisible = ref(false)
+ const editingProvider = ref<ModelProvider | null>(null)
+ const savingProvider = ref(false)
+@@ -91,6 +125,7 @@ function describeError(value: unknown): string {
+ 
+ function providerTypeLabel(type: string): string {
+   if (type === 'mock') return 'Mock'
++  if (type === 'local') return '本地（OpenAI 兼容）'
+   if (type === 'openai_compatible') return 'OpenAI 兼容'
+   return type
+ }
+@@ -143,6 +178,7 @@ function openProviderDialog(provider?: ModelProvider) {
+         description: '',
+         enabled: true,
+       }
++  probeResult.value = null
+   providerVisible.value = true
+ }
+ 
+@@ -207,7 +243,242 @@ async function removeProvider(provider: ModelProvider) {
+   }
+ }
+ 
++async function testProviderForm(): Promise<void> {
++  const form = providerForm.value
++  const baseUrl = form.base_url.trim()
++  if (form.provider_type !== 'mock' && !baseUrl) {
++    ElMessage.warning('请先填写 Base URL')
++    return
++  }
++  probing.value = true
++  probeResult.value = null
++  try {
++    probeResult.value = await modelsApi.probeProvider({
++      provider_id: editingProvider.value?.id,
++      provider_type: form.provider_type,
++      base_url: baseUrl || null,
++      api_key: form.api_key.trim() || null,
++    })
++    if (!probeResult.value.ok) ElMessage.error(probeResult.value.message || '连接失败')
++  } catch {
++    // interceptor surfaces the backend message
++  } finally {
++    probing.value = false
++  }
++}
++
++async function testProviderRow(provider: ModelProvider): Promise<void> {
++  probeLoadingId.value = provider.id
++  try {
++    const result = await modelsApi.probeProvider({ provider_id: provider.id })
++    const names = result.models.map((item) => item.id)
++    const detail = names.length
++      ? `发现 ${names.length} 个模型：\n${names.slice(0, 40).join('\n')}${
++          names.length > 40 ? `\n… 还有 ${names.length - 40} 个` : ''
++        }`
++      : '连接成功，但 /v1/models 没有返回模型。'
++    await ElMessageBox.alert(
++      [
++        `${result.message || '无返回信息'}${result.latency_ms ? ` · ${result.latency_ms} ms` : ''}`,
++        detail,
++      ]
++        .filter(Boolean)
++        .join('\n\n'),
++      result.ok ? '连接成功' : '连接失败',
++      { type: result.ok ? 'success' : 'error', confirmButtonText: '关闭' },
++    )
++  } catch {
++    // interceptor surfaces the backend message
++  } finally {
++    probeLoadingId.value = ''
++  }
++}
++
++function configNameFromModel(modelName: string): string {
++  return modelName
++    .toLowerCase()
++    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
++    .replace(/^-+|-+$/g, '')
++    .slice(0, 80)
++}
++
++function createConfigFromModel(modelName: string): void {
++  const provider = editingProvider.value
++  if (!provider) return
++  providerVisible.value = false
++  openConfigDialog()
++  configForm.value.provider_id = provider.id
++  configForm.value.model_name = modelName
++  configForm.value.name = configNameFromModel(modelName)
++  void detectCatalog()
++}
++
++async function discoverConfigModels(): Promise<void> {
++  if (!configForm.value.provider_id) {
++    ElMessage.warning('请先选择供应商')
++    return
++  }
++  configModelsLoading.value = true
++  try {
++    const result = await modelsApi.probeProvider({
++      provider_id: configForm.value.provider_id,
++    })
++    configModels.value = result.models.map((item) => item.id)
++    if (!result.ok) ElMessage.warning(result.message || '连接失败')
++    else if (!configModels.value.length) ElMessage.info('连接成功，但供应商没有返回模型列表')
++  } catch {
++    configModels.value = []
++  } finally {
++    configModelsLoading.value = false
++  }
++}
++
++function pickModel(modelName: string): void {
++  configForm.value.model_name = modelName
++  void detectCatalog()
++}
++
++function providerConfigs(providerId: string): ModelConfig[] {
++  return configsByProvider.value.get(providerId) || []
++}
++
++function pickerState(modelId: string): 'enabled' | 'disabled' | 'none' {
++  const provider = pickerProvider.value
++  if (!provider) return 'none'
++  const existing = providerConfigs(provider.id).filter(
++    (item) => item.model_name === modelId,
++  )
++  if (existing.some((item) => item.enabled)) return 'enabled'
++  if (existing.length) return 'disabled'
++  return 'none'
++}
++
++async function openModelPicker(provider: ModelProvider): Promise<void> {
++  pickerProvider.value = provider
++  pickerResult.value = null
++  pickerSelected.value = []
++  pickerFilter.value = ''
++  modelPickerVisible.value = true
++  pickerLoading.value = true
++  try {
++    const result = await modelsApi.probeProvider({ provider_id: provider.id })
++    pickerResult.value = result
++    const enabled = new Set(
++      providerConfigs(provider.id)
++        .filter((item) => item.enabled)
++        .map((item) => item.model_name),
++    )
++    pickerSelected.value = result.models
++      .map((item) => item.id)
++      .filter((id) => enabled.has(id))
++  } catch {
++    pickerResult.value = null
++  } finally {
++    pickerLoading.value = false
++  }
++}
++
++function selectAllModels(): void {
++  const visible = pickerModels.value.map((item) => item.id)
++  pickerSelected.value = Array.from(new Set([...pickerSelected.value, ...visible]))
++}
++
++function uniqueConfigName(base: string): string {
++  const taken = new Set(configs.value.map((item) => item.name))
++  const fallback = base || 'model'
++  if (!taken.has(fallback)) return fallback
++  let index = 2
++  while (taken.has(`${fallback}-${index}`)) index += 1
++  return `${fallback}-${index}`
++}
++
++async function saveModelSelection(): Promise<void> {
++  const provider = pickerProvider.value
++  const result = pickerResult.value
++  if (!provider || !result?.ok) return
++  pickerSaving.value = true
++  let created = 0
++  let enabled = 0
++  let disabled = 0
++  const failures: string[] = []
++  try {
++    for (const model of result.models) {
++      const selected = pickerSelected.value.includes(model.id)
++      const existing = providerConfigs(provider.id).filter(
++        (item) => item.model_name === model.id,
++      )
++      if (selected) {
++        if (!existing.length) {
++          try {
++            await modelsApi.createConfig({
++              name: uniqueConfigName(
++                configNameFromModel(model.id) || `${provider.name}-model`,
++              ),
++              display_name: model.id,
++              provider_id: provider.id,
++              model_name: model.id,
++              description: '',
++            })
++            created += 1
++          } catch (error) {
++            failures.push(`${model.id}: ${describeError(error)}`)
++          }
++          continue
++        }
++        for (const item of existing.filter((entry) => !entry.enabled)) {
++          try {
++            await modelsApi.updateConfig(item.id, { enabled: true })
++            enabled += 1
++          } catch (error) {
++            failures.push(`${item.name}: ${describeError(error)}`)
++          }
++        }
++      } else if (existing.some((item) => item.enabled)) {
++        for (const item of existing.filter((entry) => entry.enabled)) {
++          try {
++            await modelsApi.updateConfig(item.id, { enabled: false })
++            disabled += 1
++          } catch (error) {
++            failures.push(`${item.name}: ${describeError(error)}`)
++          }
++        }
++      }
++    }
++    await load()
++    const parts = [
++      created ? `新建 ${created}` : '',
++      enabled ? `启用 ${enabled}` : '',
++      disabled ? `停用 ${disabled}` : '',
++    ].filter(Boolean)
++    if (failures.length) {
++      ElMessage.warning(
++        `部分完成：${parts.join('、') || '无变更'}；失败 ${failures.length} 项（${failures[0]}）`,
++      )
++    } else {
++      ElMessage.success(parts.length ? `已${parts.join('，')}` : '选择未变化')
++    }
++    modelPickerVisible.value = false
++  } finally {
++    pickerSaving.value = false
++  }
++}
++
++function openProviderDetail(provider: ModelProvider): void {
++  detailProvider.value = provider
++  providerDetailVisible.value = true
++}
++
++function openConfigDetail(config: ModelConfig): void {
++  detailConfig.value = config
++  configDetailVisible.value = true
++}
++
++function configExtraText(config: ModelConfig): string {
++  return JSON.stringify(config.extra || {}, null, 2)
++}
++
+ function openConfigDialog(config?: ModelConfig) {
++  configModels.value = []
+   editingConfig.value = config || null
+   if (config) {
+     configForm.value = {
+@@ -498,7 +769,7 @@ onMounted(load)
+ 
+ <template>
+   <div class="page-stack">
+-    <PageHeader title="模型管理" subtitle="供应商接入与模型配置，支持 Mock 与 OpenAI 兼容协议">
++    <PageHeader title="模型管理" subtitle="供应商接入与模型配置：Mock、云端 OpenAI 兼容 API、本地 vLLM / Ollama / LM Studio">
+       <template #actions>
+         <el-button :loading="loading" @click="load">
+           <el-icon><Refresh /></el-icon>
+@@ -521,6 +792,11 @@ onMounted(load)
+           两级结构：<strong>供应商</strong>保存协议、Base URL 与加密后的 API Key；
+           <strong>模型配置</strong>引用供应商，定义模型名、采样参数与能力。一个供应商可被多个模型配置复用。
+         </li>
++        <li>
++          推荐流程：<strong>供应商先“测试连接”</strong>，成功后点“选择模型”，勾选该连接下要开放的模型；
++          每个勾选的模型都会生成一条启用中的模型配置，<strong>普通用户只能使用这里勾选的模型</strong>。
++          取消勾选只会停用对应配置，不会删除，避免影响已绑定的 Agent。
++        </li>
+         <li>
+           <code>supports_tools</code> 关闭时，使用该配置的 Agent 无法进行工具调用；
+           需要文件生成、检索、业务工具时必须开启，否则运行时会拒绝带工具的模型。
+@@ -546,68 +822,80 @@ onMounted(load)
+     <div class="card">
+       <el-tabs v-model="activeTab">
+         <el-tab-pane label="供应商" name="providers">
+-          <el-table v-loading="loading" :data="providers" row-key="id" size="small">
+-            <el-table-column label="名称" min-width="150">
+-              <template #default="{ row }">
++          <div v-loading="loading" class="provider-grid">
++            <div v-for="provider in providers" :key="provider.id" class="provider-card">
++              <div class="provider-head">
+                 <div class="name-cell">
+-                  <span class="name">{{ row.name }}</span>
+-                  <span class="muted mono">{{ row.id }}</span>
++                  <span class="name">{{ provider.name }}</span>
++                  <span class="muted mono provider-url">{{ provider.base_url || '—' }}</span>
+                 </div>
+-              </template>
+-            </el-table-column>
+-            <el-table-column label="类型" width="128">
+-              <template #default="{ row }">
+-                <el-tag size="small" effect="plain">{{ providerTypeLabel(row.provider_type) }}</el-tag>
+-              </template>
+-            </el-table-column>
+-            <el-table-column label="Base URL" min-width="210">
+-              <template #default="{ row }">
+-                <span class="mono muted">{{ row.base_url || '-' }}</span>
+-              </template>
+-            </el-table-column>
+-            <el-table-column label="API Key" width="150">
+-              <template #default="{ row }">
+-                <el-tag v-if="row.has_api_key" size="small" type="success" effect="plain">
+-                  {{ row.masked_api_key || '已配置' }}
++                <StatusTag :status="provider.enabled ? 'enabled' : 'disabled'" />
++              </div>
++              <div class="provider-meta">
++                <el-tag size="small" effect="plain">{{ providerTypeLabel(provider.provider_type) }}</el-tag>
++                <span class="muted">{{ providerConfigs(provider.id).length }} 个模型配置</span>
++                <el-tag v-if="provider.has_api_key" size="small" type="success" effect="plain">
++                  已配置密钥
+                 </el-tag>
+-                <span v-else class="muted">未配置</span>
+-              </template>
+-            </el-table-column>
+-            <el-table-column label="状态" width="92">
+-              <template #default="{ row }">
+-                <StatusTag :status="row.enabled ? 'enabled' : 'disabled'" />
+-              </template>
+-            </el-table-column>
+-            <el-table-column label="创建时间" width="168">
+-              <template #default="{ row }">{{ formatDate(row.created_at) }}</template>
+-            </el-table-column>
+-            <el-table-column label="操作" width="132" fixed="right">
+-              <template #default="{ row }">
+-                <el-button v-if="canManageProviders" link type="primary" @click="openProviderDialog(row)">
++                <span v-else class="muted">无密钥</span>
++              </div>
++              <div class="provider-desc muted">{{ provider.description || '—' }}</div>
++              <div class="provider-actions">
++                <el-button
++                  size="small"
++                  :loading="probeLoadingId === provider.id"
++                  @click="testProviderRow(provider)"
++                >
++                  测试连接
++                </el-button>
++                <el-button
++                  size="small"
++                  type="primary"
++                  :disabled="!canManageProviders || provider.provider_type === 'mock'"
++                  @click="openModelPicker(provider)"
++                >
++                  选择模型
++                </el-button>
++                <el-button size="small" link @click="openProviderDetail(provider)">详情</el-button>
++                <el-button
++                  v-if="canManageProviders"
++                  size="small"
++                  link
++                  type="primary"
++                  @click="openProviderDialog(provider)"
++                >
+                   编辑
+                 </el-button>
+-                <el-button v-if="canManageProviders" link type="danger" @click="removeProvider(row)">
++                <el-button
++                  v-if="canManageProviders"
++                  size="small"
++                  link
++                  type="danger"
++                  @click="removeProvider(provider)"
++                >
+                   删除
+                 </el-button>
+-              </template>
+-            </el-table-column>
+-            <template #empty>
+-              <el-empty description="暂无模型供应商" :image-size="80" />
+-            </template>
+-          </el-table>
++              </div>
++            </div>
++            <el-empty
++              v-if="!providers.length && !loading"
++              description="暂无模型供应商"
++              :image-size="80"
++            />
++          </div>
+         </el-tab-pane>
+ 
+         <el-tab-pane label="模型配置" name="configs">
+           <el-table v-loading="loading" :data="configs" row-key="id" size="small">
+-            <el-table-column label="名称" min-width="150">
++            <el-table-column label="模型" min-width="200" show-overflow-tooltip>
+               <template #default="{ row }">
+                 <div class="name-cell">
+-                  <span class="name">{{ row.name }}</span>
+-                  <span class="muted">{{ row.display_name || '-' }}</span>
++                  <span class="name">{{ row.display_name || row.name }}</span>
++                  <span class="muted mono">{{ row.model_name }}</span>
+                 </div>
+               </template>
+             </el-table-column>
+-            <el-table-column label="供应商" min-width="120">
++            <el-table-column label="供应商" width="140" show-overflow-tooltip>
+               <template #default="{ row }">
+                 <div class="name-cell">
+                   <span>{{ row.provider_name }}</span>
+@@ -615,30 +903,7 @@ onMounted(load)
+                 </div>
+               </template>
+             </el-table-column>
+-            <el-table-column label="模型" min-width="190">
+-              <template #default="{ row }">
+-                <div class="name-cell">
+-                  <span class="mono">{{ row.model_name }}</span>
+-                  <span>
+-                    <el-tag
+-                      v-if="row.catalog"
+-                      size="small"
+-                      type="info"
+-                      effect="plain"
+-                    >
+-                      目录 · {{ row.catalog.label }}
+-                    </el-tag>
+-                    <el-tag v-else size="small" effect="plain">自定义</el-tag>
+-                  </span>
+-                </div>
+-              </template>
+-            </el-table-column>
+-            <el-table-column label="参数" min-width="190">
+-              <template #default="{ row }">
+-                <span class="muted mono">{{ paramsLabel(row) }}</span>
+-              </template>
+-            </el-table-column>
+-            <el-table-column label="能力" min-width="170">
++            <el-table-column label="能力" width="200">
+               <template #default="{ row }">
+                 <div class="cap-tags">
+                   <el-tag v-if="row.capabilities.supports_tools" size="small" effect="plain">
+@@ -659,7 +924,7 @@ onMounted(load)
+                 </div>
+               </template>
+             </el-table-column>
+-            <el-table-column label="状态" width="140">
++            <el-table-column label="状态" width="120">
+               <template #default="{ row }">
+                 <div class="cap-tags">
+                   <StatusTag :status="row.enabled ? 'enabled' : 'disabled'" />
+@@ -669,14 +934,15 @@ onMounted(load)
+                 </div>
+               </template>
+             </el-table-column>
+-            <el-table-column label="操作" width="206" fixed="right">
++            <el-table-column label="操作" width="210" align="right">
+               <template #default="{ row }">
++                <el-button link @click="openConfigDetail(row)">详情</el-button>
+                 <el-button
+                   link
+                   :loading="healthLoadingId === row.id"
+                   @click="checkHealth(row)"
+                 >
+-                  健康检查
++                  检查
+                 </el-button>
+                 <el-button v-if="canWrite" link type="primary" @click="openConfigDialog(row)">
+                   编辑
+@@ -704,23 +970,77 @@ onMounted(load)
+           <el-input v-model="providerForm.name" maxlength="120" show-word-limit placeholder="如：本地 Mock" />
+         </el-form-item>
+         <el-form-item label="类型" required>
+-          <el-select v-model="providerForm.provider_type" :disabled="Boolean(editingProvider)" class="full">
++          <el-select
++            v-model="providerForm.provider_type"
++            :disabled="Boolean(editingProvider)"
++            class="full"
++            @change="probeResult = null"
++          >
+             <el-option label="Mock（本地模拟）" value="mock" />
+-            <el-option label="OpenAI 兼容" value="openai_compatible" />
++            <el-option label="OpenAI 兼容（云端 API）" value="openai_compatible" />
++            <el-option label="本地（vLLM / Ollama / LM Studio）" value="local" />
+           </el-select>
+           <div v-if="editingProvider" class="inline-hint muted">供应商类型创建后不可修改。</div>
+         </el-form-item>
+         <el-form-item label="Base URL">
+-          <el-input v-model="providerForm.base_url" placeholder="https://api.example.com/v1" />
++          <el-input
++            v-model="providerForm.base_url"
++            :placeholder="providerForm.provider_type === 'local' ? 'http://host.docker.internal:8080/v1' : 'https://api.example.com/v1'"
++          />
++          <div v-if="providerForm.provider_type !== 'mock'" class="inline-hint muted">
++            OpenAI 兼容接口的根路径，通常以 <code>/v1</code> 结尾。容器内访问宿主机上的本地模型请用
++            <code>host.docker.internal</code> 或宿主机局域网 IP；<code>localhost</code> 指向容器自身。
++          </div>
+         </el-form-item>
+         <el-form-item label="API Key">
+           <el-input
+             v-model="providerForm.api_key"
+             type="password"
+             show-password
+-            :placeholder="editingProvider?.has_api_key ? '留空则保持现有密钥' : '可选，服务端加密存储'"
++            :placeholder="
++              providerForm.provider_type === 'local'
++                ? '本地服务通常留空；需要时填写 vLLM --api-key 的值'
++                : editingProvider?.has_api_key
++                  ? '留空则保持现有密钥'
++                  : '可选，服务端加密存储'
++            "
+           />
+         </el-form-item>
++        <el-form-item label="连接测试">
++          <div class="probe-actions">
++            <el-button :loading="probing" @click="testProviderForm">测试连接</el-button>
++            <span class="muted">读取 /v1/models，验证地址与密钥，并列出该连接下的模型</span>
++          </div>
++          <div v-if="probeResult" class="probe-result">
++            <el-tag size="small" :type="probeResult.ok ? 'success' : 'danger'" effect="plain">
++              {{ probeResult.ok ? '连接成功' : '连接失败' }}
++            </el-tag>
++            <span class="muted">{{ probeResult.message || '无返回信息' }}</span>
++            <span v-if="probeResult.latency_ms" class="muted mono">{{ probeResult.latency_ms }} ms</span>
++          </div>
++          <div v-if="probeResult?.models.length" class="model-tags">
++            <el-tag
++              v-for="model in probeResult.models"
++              :key="model.id"
++              size="small"
++              effect="plain"
++              :class="{ 'model-tag-clickable': Boolean(editingProvider) }"
++              @click="createConfigFromModel(model.id)"
++            >
++              {{ model.id }}
++            </el-tag>
++          </div>
++          <div v-if="probeResult?.ok && !probeResult.models.length" class="inline-hint muted">
++            连接成功，但 /v1/models 没有返回模型；请确认 Base URL 指向 OpenAI 兼容服务的 /v1 根路径。
++          </div>
++          <div v-if="probeResult?.models.length" class="inline-hint muted">
++            {{
++              editingProvider
++                ? '点击模型即可创建引用该供应商的模型配置。'
++                : '供应商保存后才能用这些模型创建配置。'
++            }}
++          </div>
++        </el-form-item>
+         <el-form-item label="描述">
+           <el-input v-model="providerForm.description" type="textarea" :rows="2" />
+         </el-form-item>
+@@ -794,7 +1114,28 @@ onMounted(load)
+               v-model="configForm.model_name"
+               placeholder="如 gpt-4o-mini / Qwen/Qwen3.5-397B-A17B"
+               @blur="detectCatalog"
+-            />
++            >
++              <template #append>
++                <el-button :loading="configModelsLoading" @click="discoverConfigModels">
++                  拉取模型
++                </el-button>
++              </template>
++            </el-input>
++            <div v-if="configModels.length" class="model-tags">
++              <el-tag
++                v-for="model in configModels"
++                :key="model"
++                size="small"
++                effect="plain"
++                class="model-tag-clickable"
++                @click="pickModel(model)"
++              >
++                {{ model }}
++              </el-tag>
++            </div>
++            <div v-else class="inline-hint muted">
++              点击“拉取模型”从所选供应商读取 /v1/models；也可直接输入模型名。
++            </div>
+           </el-form-item>
+         </div>
+         <div class="catalog-line">
+@@ -981,6 +1322,162 @@ onMounted(load)
+         <el-button type="primary" :loading="savingConfig" @click="saveConfig">保存</el-button>
+       </template>
+     </el-dialog>
++
++    <el-dialog v-model="providerDetailVisible" title="供应商详情" width="560px">
++      <el-descriptions v-if="detailProvider" :column="1" border size="small">
++        <el-descriptions-item label="名称">{{ detailProvider.name }}</el-descriptions-item>
++        <el-descriptions-item label="类型">{{ providerTypeLabel(detailProvider.provider_type) }}</el-descriptions-item>
++        <el-descriptions-item label="Base URL">
++          <span class="mono">{{ detailProvider.base_url || '—' }}</span>
++        </el-descriptions-item>
++        <el-descriptions-item label="API Key">
++          {{ detailProvider.has_api_key ? detailProvider.masked_api_key || '已配置' : '未配置' }}
++        </el-descriptions-item>
++        <el-descriptions-item label="状态">
++          <StatusTag :status="detailProvider.enabled ? 'enabled' : 'disabled'" />
++        </el-descriptions-item>
++        <el-descriptions-item label="模型配置">{{ providerConfigs(detailProvider.id).length }} 个</el-descriptions-item>
++        <el-descriptions-item label="描述">{{ detailProvider.description || '—' }}</el-descriptions-item>
++        <el-descriptions-item label="供应商 ID">
++          <span class="mono">{{ detailProvider.id }}</span>
++        </el-descriptions-item>
++        <el-descriptions-item label="创建时间">{{ formatDate(detailProvider.created_at) }}</el-descriptions-item>
++      </el-descriptions>
++    </el-dialog>
++
++    <el-dialog v-model="configDetailVisible" title="模型配置详情" width="640px">
++      <el-descriptions v-if="detailConfig" :column="2" border size="small">
++        <el-descriptions-item label="名称">{{ detailConfig.name }}</el-descriptions-item>
++        <el-descriptions-item label="显示名称">{{ detailConfig.display_name || '—' }}</el-descriptions-item>
++        <el-descriptions-item label="供应商">
++          {{ detailConfig.provider_name }}（{{ providerTypeLabel(detailConfig.provider_type) }}）
++        </el-descriptions-item>
++        <el-descriptions-item label="模型名">
++          <span class="mono">{{ detailConfig.model_name }}</span>
++        </el-descriptions-item>
++        <el-descriptions-item label="内置目录">
++          {{ detailConfig.catalog ? `${detailConfig.catalog.label} · ${detailConfig.catalog.id}` : '自定义' }}
++        </el-descriptions-item>
++        <el-descriptions-item label="采样参数">{{ paramsLabel(detailConfig) }}</el-descriptions-item>
++        <el-descriptions-item label="上下文窗口">
++          {{ detailConfig.capabilities.context_window.toLocaleString('zh-CN') }}
++        </el-descriptions-item>
++        <el-descriptions-item label="预留 Token">
++          {{ detailConfig.capabilities.reserve_tokens.toLocaleString('zh-CN') }}
++        </el-descriptions-item>
++        <el-descriptions-item label="最大输出">
++          {{
++            detailConfig.capabilities.auto_output_limit
++              ? '按上下文自动拟合'
++              : detailConfig.capabilities.max_output_tokens ?? '未设置'
++          }}
++        </el-descriptions-item>
++        <el-descriptions-item label="状态">
++          <StatusTag :status="detailConfig.enabled ? 'enabled' : 'disabled'" />
++          <el-tag
++            v-if="detailConfig.is_default"
++            size="small"
++            type="success"
++            effect="dark"
++            class="detail-tag"
++          >
++            默认
++          </el-tag>
++        </el-descriptions-item>
++        <el-descriptions-item label="能力" :span="2">
++          <div class="cap-tags">
++            <el-tag v-if="detailConfig.capabilities.supports_tools" size="small" effect="plain">工具</el-tag>
++            <el-tag v-if="detailConfig.capabilities.supports_streaming" size="small" effect="plain">流式</el-tag>
++            <el-tag v-if="detailConfig.capabilities.supports_vision" size="small" effect="plain">视觉</el-tag>
++            <el-tag v-if="detailConfig.capabilities.supports_json" size="small" effect="plain">JSON</el-tag>
++            <el-tag v-if="detailConfig.capabilities.supports_reasoning" size="small" effect="plain">推理</el-tag>
++            <span
++              v-if="!detailConfig.capabilities.supports_tools && !detailConfig.capabilities.supports_streaming && !detailConfig.capabilities.supports_vision && !detailConfig.capabilities.supports_json && !detailConfig.capabilities.supports_reasoning"
++              class="muted"
++            >
++              仅文本
++            </span>
++          </div>
++        </el-descriptions-item>
++        <el-descriptions-item label="描述" :span="2">{{ detailConfig.description || '—' }}</el-descriptions-item>
++        <el-descriptions-item label="Extra" :span="2">
++          <pre class="detail-json">{{ configExtraText(detailConfig) }}</pre>
++        </el-descriptions-item>
++        <el-descriptions-item label="配置 ID" :span="2">
++          <span class="mono">{{ detailConfig.id }}</span>
++        </el-descriptions-item>
++        <el-descriptions-item label="创建时间" :span="2">{{ formatDate(detailConfig.created_at) }}</el-descriptions-item>
++      </el-descriptions>
++    </el-dialog>
++
++    <el-dialog
++      v-model="modelPickerVisible"
++      :title="pickerProvider ? `选择模型 · ${pickerProvider.name}` : '选择模型'"
++      width="600px"
++    >
++      <div v-loading="pickerLoading" class="picker-body">
++        <el-alert
++          v-if="pickerResult && !pickerResult.ok"
++          type="error"
++          :closable="false"
++          show-icon
++          :title="pickerResult.message || '连接失败'"
++        />
++        <template v-else-if="pickerResult">
++          <div class="picker-toolbar">
++            <span class="muted">已选 {{ pickerSelected.length }} / {{ pickerResult.models.length }}</span>
++            <div class="picker-actions">
++              <el-button size="small" link type="primary" @click="selectAllModels">全选</el-button>
++              <el-button size="small" link @click="pickerSelected = []">清空</el-button>
++            </div>
++          </div>
++          <el-input
++            v-if="pickerResult.models.length > 8"
++            v-model="pickerFilter"
++            size="small"
++            clearable
++            placeholder="搜索模型"
++            class="picker-search"
++          />
++          <el-checkbox-group v-if="pickerModels.length" v-model="pickerSelected" class="picker-list">
++            <el-checkbox
++              v-for="model in pickerModels"
++              :key="model.id"
++              :value="model.id"
++              class="picker-item"
++            >
++              <span class="mono">{{ model.id }}</span>
++              <el-tag v-if="pickerState(model.id) === 'enabled'" size="small" type="success" effect="plain">
++                已启用
++              </el-tag>
++              <el-tag v-else-if="pickerState(model.id) === 'disabled'" size="small" type="info" effect="plain">
++                已停用
++              </el-tag>
++            </el-checkbox>
++          </el-checkbox-group>
++          <el-empty
++            v-else
++            :description="pickerResult.models.length ? '没有匹配的模型' : '该连接没有返回模型'"
++            :image-size="70"
++          />
++          <div class="inline-hint muted">
++            勾选的模型会创建为模型配置并对普通用户可见；取消勾选会停用对应配置（不删除，避免影响已绑定的 Agent）。
++          </div>
++        </template>
++        <el-empty v-else description="正在读取模型列表" :image-size="70" />
++      </div>
++      <template #footer>
++        <el-button @click="modelPickerVisible = false">取消</el-button>
++        <el-button
++          type="primary"
++          :loading="pickerSaving"
++          :disabled="!pickerResult?.ok"
++          @click="saveModelSelection"
++        >
++          保存选择
++        </el-button>
++      </template>
++    </el-dialog>
+   </div>
+ </template>
+ 
+@@ -1035,6 +1532,161 @@ onMounted(load)
+   width: 100%;
+ }
+ 
++.probe-actions {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: 8px;
++  font-size: 12px;
++}
++
++.probe-result {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: 8px;
++  margin-top: 8px;
++  font-size: 12px;
++}
++
++.model-tags {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 6px;
++  margin-top: 8px;
++  max-height: 168px;
++  overflow-y: auto;
++}
++
++.model-tag-clickable {
++  cursor: pointer;
++}
++
++.model-tag-clickable:hover {
++  color: var(--el-color-primary);
++  border-color: var(--el-color-primary);
++}
++
++.provider-grid {
++  display: grid;
++  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
++  gap: 12px;
++  padding: 4px 0 8px;
++}
++
++.provider-card {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  min-width: 0;
++  padding: 12px 14px;
++  border: 1px solid var(--app-border);
++  border-radius: 12px;
++  background: var(--app-surface);
++}
++
++.provider-head {
++  display: flex;
++  align-items: flex-start;
++  justify-content: space-between;
++  gap: 10px;
++}
++
++.provider-url {
++  max-width: 100%;
++  overflow: hidden;
++  font-size: 11.5px;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.provider-meta {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: 6px;
++  font-size: 12px;
++}
++
++.provider-desc {
++  display: -webkit-box;
++  overflow: hidden;
++  font-size: 12px;
++  line-height: 1.5;
++  -webkit-box-orient: vertical;
++  -webkit-line-clamp: 2;
++}
++
++.provider-actions {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: 6px;
++  margin-top: auto;
++}
++
++.name-cell {
++  min-width: 0;
++}
++
++.name-cell .name,
++.name-cell .mono {
++  overflow-wrap: anywhere;
++}
++
++.picker-body {
++  min-height: 120px;
++}
++
++.picker-toolbar {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  margin-bottom: 8px;
++  font-size: 12px;
++}
++
++.picker-actions {
++  display: flex;
++  gap: 4px;
++}
++
++.picker-search {
++  margin-bottom: 8px;
++}
++
++.picker-list {
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++  max-height: 320px;
++  padding-right: 4px;
++  overflow-y: auto;
++}
++
++.picker-item {
++  height: auto;
++  margin-right: 0;
++}
++
++.picker-item :deep(.el-checkbox__label) {
++  display: inline-flex;
++  align-items: center;
++  gap: 8px;
++}
++
++.detail-json {
++  margin: 0;
++  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
++  font-size: 11.5px;
++  white-space: pre-wrap;
++  word-break: break-all;
++}
++
++.detail-tag {
++  margin-left: 8px;
++}
++
+ .grid-2 {
+   display: grid;
+   grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));

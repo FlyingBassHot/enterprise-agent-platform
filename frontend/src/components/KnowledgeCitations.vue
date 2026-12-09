@@ -8,9 +8,14 @@ withDefaults(
     citations: KnowledgeCitation[]
     title?: string
     compact?: boolean
+    selectable?: boolean
   }>(),
-  { title: '知识引用', compact: false },
+  { title: '知识引用', compact: false, selectable: false },
 )
+
+const emit = defineEmits<{
+  select: [citation: KnowledgeCitation, index: number]
+}>()
 
 const expanded = reactive(new Set<number>())
 
@@ -26,6 +31,25 @@ function scoreText(score: number | null): string {
 function preview(content: string, limit = 160): string {
   if (content.length <= limit) return content
   return `${content.slice(0, limit)}…`
+}
+
+function sourceLocation(citation: KnowledgeCitation): string {
+  const parts: string[] = []
+  if (citation.page) parts.push(`第 ${citation.page} 页`)
+  if (citation.section) parts.push(`章节：${citation.section}`)
+  if (citation.sheet) parts.push(`工作表：${citation.sheet}`)
+  if (citation.slide) parts.push(`幻灯片 ${citation.slide}`)
+  if (citation.chunk_index !== null && citation.chunk_index !== undefined) {
+    parts.push(`片段 #${citation.chunk_index + 1}`)
+  }
+  if (citation.source_start !== null && citation.source_start !== undefined) {
+    parts.push(
+      citation.source_end !== null && citation.source_end !== undefined
+        ? `字符 ${citation.source_start}–${citation.source_end}`
+        : `字符 ${citation.source_start}`,
+    )
+  }
+  return parts.join(' · ')
 }
 </script>
 
@@ -46,20 +70,38 @@ function preview(content: string, limit = 160): string {
         :key="citation.chunk_id || `${citation.label}-${index}`"
         class="citation"
       >
-        <button type="button" class="citation-head" @click="toggle(index)">
-          <span class="citation-label">{{ citation.label }}</span>
-          <span class="citation-doc">
-            {{ citation.document_title || citation.document_id || '未知文档' }}
+        <div class="citation-head">
+          <button type="button" class="citation-toggle" @click="toggle(index)">
+            <span class="citation-label">{{ citation.label }}</span>
+            <span class="citation-doc">
+              {{ citation.document_title || citation.document_id || '未知文档' }}
+            </span>
+            <span v-if="citation.score !== null" class="citation-score">
+              score {{ scoreText(citation.score) }}
+            </span>
+            <el-icon class="citation-arrow" :class="{ open: expanded.has(index) }">
+              <ArrowRight />
+            </el-icon>
+          </button>
+          <button
+            v-if="selectable && citation.document_id"
+            type="button"
+            class="citation-open"
+            @click="emit('select', citation, index)"
+          >
+            查看原文
+          </button>
+        </div>
+        <div
+          v-if="sourceLocation(citation) || citation.chunk_id"
+          class="citation-source"
+        >
+          <span v-if="sourceLocation(citation)" class="citation-location">
+            {{ sourceLocation(citation) }}
           </span>
-          <span v-if="citation.score !== null" class="citation-score">
-            score {{ scoreText(citation.score) }}
+          <span v-if="citation.chunk_id" class="citation-chunk mono">
+            chunk: {{ citation.chunk_id }}
           </span>
-          <el-icon class="citation-arrow" :class="{ open: expanded.has(index) }">
-            <ArrowRight />
-          </el-icon>
-        </button>
-        <div v-if="citation.chunk_id" class="citation-chunk mono">
-          chunk: {{ citation.chunk_id }}
         </div>
         <div
           v-if="citation.content"
@@ -152,6 +194,14 @@ function preview(content: string, limit = 160): string {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.citation-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   border: 0;
   background: transparent;
   padding: 0;
@@ -180,6 +230,20 @@ function preview(content: string, limit = 160): string {
   white-space: nowrap;
 }
 
+.citation-open {
+  border: 0;
+  background: transparent;
+  color: var(--accent, #4f46e5);
+  font: inherit;
+  font-size: 12px;
+  padding: 0;
+  cursor: pointer;
+}
+
+.citation-open:hover {
+  text-decoration: underline;
+}
+
 .citation-score {
   flex: 0 0 auto;
   font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
@@ -198,8 +262,22 @@ function preview(content: string, limit = 160): string {
   transform: rotate(90deg);
 }
 
+.citation-source {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: var(--app-muted);
+}
+
+.citation-location {
+  color: #0f766e;
+  font-weight: 550;
+}
+
 .citation-chunk {
-  margin-top: 3px;
   font-size: 10px;
   color: var(--app-muted);
   word-break: break-all;

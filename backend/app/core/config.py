@@ -103,6 +103,60 @@ class Settings(BaseSettings):
     embedding_model: str = "hash-384"
     embedding_base_url: str | None = None
     embedding_api_key: str | None = None
+    # Request shaping for the OpenAI-compatible embedding provider. One logical
+    # embed() call is split into ``embedding_batch_size`` inputs per request;
+    # ``embedding_max_concurrency`` bounds concurrent HTTP requests.
+    embedding_timeout_seconds: float = 30.0
+    embedding_batch_size: int = 32
+    embedding_max_input_chars: int = 8000
+    embedding_max_retries: int = 2
+    embedding_retry_backoff_seconds: float = 0.5
+    embedding_max_concurrency: int = 4
+    # Reject responses whose vector length differs from default_embedding_dim
+    # instead of silently mutating the provider dimension (mixed vector spaces
+    # are never queryable together).
+    embedding_enforce_dimension: bool = True
+    # The deterministic hash provider is a dev/test fallback only. Production
+    # deployments must point at a semantic embedding model; set this true only
+    # for an explicit, temporary offline deployment.
+    embedding_allow_hash_in_production: bool = False
+
+    # Qdrant vector index. Empty qdrant_url disables the vector path and leaves
+    # authorized keyword retrieval active. Collections are addressed through
+    # aliases; physical collections are generation-scoped.
+    qdrant_url: str = ""
+    qdrant_api_key: str | None = None
+    # official = qdrant-client adapter (default); rest = httpx fallback.
+    qdrant_client_mode: str = "official"
+    qdrant_timeout_seconds: float = 10.0
+    qdrant_prefer_grpc: bool = False
+    qdrant_knowledge_collection: str = "knowledge_chunks_v1"
+    qdrant_memory_collection: str = "user_memories_v1"
+    qdrant_batch_size: int = 64
+    qdrant_max_retries: int = 2
+    qdrant_retry_backoff_seconds: float = 0.5
+
+    # Unified retrieval. Vector and keyword candidates are fused with
+    # reciprocal-rank fusion (RRF); ``retrieval_rrf_k`` is the RRF constant.
+    retrieval_vector_enabled: bool = True
+    retrieval_rrf_k: int = 60
+    retrieval_vector_candidates: int = 20
+    retrieval_keyword_candidates: int = 20
+    retrieval_memory_candidates: int = 20
+    retrieval_memory_top_k: int = 8
+    retrieval_write_candidates: int = 10
+    retrieval_keyword_scan_limit: int = 5000
+    retrieval_metrics_enabled: bool = True
+    retrieval_metrics_retention_days: int = 30
+    # Retrieval pins the SQL-committed generation and fails closed when the
+    # Qdrant alias does not point at that physical collection. Alias lookups are
+    # cached for this many seconds per logical collection.
+    retrieval_alias_check_seconds: int = 30
+    # POST /admin/retrieval/generations/{id}/rebuild?wait=true upper bound.
+    retrieval_rebuild_wait_seconds: int = 300
+    # Keep serving authorized keyword hits when the vector store or embedding
+    # provider fails. Set false to surface an explicit empty/degraded result.
+    retrieval_keyword_fallback: bool = True
     knowledge_search_mode: str = "hybrid"
     knowledge_top_k: int = 5
     knowledge_relevance_threshold: float = 0.12
@@ -159,6 +213,16 @@ class Settings(BaseSettings):
     # Optional fixed resource guard per execution. 0 disables it; normal runs
     # are bounded by context compaction and max_iterations instead.
     execution_token_budget: int = 0
+    # On-demand knowledge retrieval during the Agent loop. ``extra_calls`` is
+    # the number of supplemental searches after the initial one; 0 disables
+    # them. ``extra_total_seconds``/``single_timeout_seconds`` of 0 mean no
+    # time limit (the per-call timeout is still bounded by the model run).
+    retrieval_extra_calls: int = 3
+    retrieval_extra_total_seconds: float = 15.0
+    retrieval_single_timeout_seconds: float = 10.0
+    # Token cap for chunks handed to the prompt from one retrieval result;
+    # 0 disables the cap (ContextEngine soft limits still apply).
+    retrieval_candidate_max_tokens: int = 3000
     # Upper bound on concurrently running tool calls in one batch.
     tool_max_parallel: int = 8
     # Char-based proxy for the model context budget. Older tool results are
@@ -222,6 +286,15 @@ class Settings(BaseSettings):
             )
         if self.bootstrap_admin_password in {"admin-pass-123", "change-me"}:
             raise ValueError("APP_BOOTSTRAP_ADMIN_PASSWORD must not use a default value")
+        provider = (self.embedding_provider or "").strip().lower()
+        if provider in {"hash", "local", "deterministic"} and not (
+            self.embedding_allow_hash_in_production
+        ):
+            raise ValueError(
+                "APP_EMBEDDING_PROVIDER=hash is a dev/test fallback and is disabled "
+                "outside dev/test; configure a semantic embedding endpoint or set "
+                "APP_EMBEDDING_ALLOW_HASH_IN_PRODUCTION=true explicitly"
+            )
         return self
 
     @property

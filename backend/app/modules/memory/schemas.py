@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -48,6 +48,108 @@ class MemoryUpdate(BaseModel):
     workspace_id: str | None = None
     agent_id: str | None = None
     confirm_scope: bool = False
+    expected_revision: int | None = Field(default=None, ge=1)
+
+
+class MemoryDetailOut(MemoryOut):
+    """Superset used by `/memories/{id}` without changing list responses."""
+
+    subject_type: str = "user"
+    subject_key: str | None = None
+    attribute_key: str | None = None
+    content_version: int = 1
+    observation_count: int = 1
+    index_status: str = "pending"
+    access_count: int = 0
+    last_accessed_at: datetime | None = None
+    expires_at: datetime | None = None
+    superseded_by: str | None = None
+    deleted_at: datetime | None = None
+
+
+class MemoryVersionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    memory_id: str
+    revision: int
+    content: str
+    kind: str
+    status: str
+    confidence: float
+    importance: float
+    subject_type: str
+    subject_key: str | None = None
+    attribute_key: str | None = None
+    action: str
+    actor_type: str
+    actor_id: str | None = None
+    source_id: str | None = None
+    created_at: datetime
+
+
+class MemorySourceOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    memory_id: str
+    revision: int
+    source_type: str
+    source_id: str
+    conversation_id: str | None = None
+    message_id: str | None = None
+    excerpt: str | None = None
+    verified: bool
+    created_at: datetime
+
+
+class MemoryResolveRequest(BaseModel):
+    resolution: str = Field(pattern="^(accept|reject|keep|discard|merge)$")
+    supersedes: str | None = None
+    merged_content: str | None = Field(default=None, min_length=3, max_length=300)
+
+
+class MemoryConsolidateRequest(BaseModel):
+    scope: MemoryScope | None = None
+    agent_id: str | None = None
+    workspace_id: str | None = None
+
+
+class MemoryConsolidationRunOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    user_id: str
+    trigger: str
+    status: str
+    scope: str | None = None
+    agent_id: str | None = None
+    workspace_id: str | None = None
+    candidate_count: int
+    added: int
+    merged: int
+    updated: int
+    skipped: int
+    archived: int
+    conflicted: int
+    error: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class MemoryConsolidationActionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    run_id: str
+    memory_id: str
+    action: str
+    before_revision: int | None = None
+    after_revision: int | None = None
+    detail: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
 
 
 class MemorySettingsOut(BaseModel):
@@ -98,11 +200,18 @@ class AdminMemoryUser(BaseModel):
 __all__ = [
     "AdminMemoryStats",
     "AdminMemoryUser",
+    "MemoryConsolidateRequest",
+    "MemoryConsolidationActionOut",
+    "MemoryConsolidationRunOut",
     "MemoryCreate",
+    "MemoryDetailOut",
     "MemoryOut",
+    "MemoryResolveRequest",
     "MemoryScope",
     "MemorySettingsOut",
     "MemorySettingsUpdate",
+    "MemorySourceOut",
     "MemoryStats",
     "MemoryUpdate",
+    "MemoryVersionOut",
 ]

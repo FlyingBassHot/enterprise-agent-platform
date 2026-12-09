@@ -6,6 +6,7 @@ import PageHeader from '@/components/PageHeader.vue'
 import PageGuide from '@/components/PageGuide.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import JsonBlock from '@/components/JsonBlock.vue'
+import ToolParamGuide from '@/components/ToolParamGuide.vue'
 import { toolsApi, mcpApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
 import type { MCPServerInfo, MCPSyncResult, ToolInfo, ToolTestResult } from '@/types/api'
@@ -419,6 +420,10 @@ function openTest(tool: ToolInfo) {
   testResult.value = null
   testRunError.value = ''
   testVisible.value = true
+}
+
+function applyTestTemplate(text: string) {
+  testArgsText.value = text
 }
 
 async function runTest() {
@@ -971,6 +976,8 @@ onMounted(() => {
           </div>
         </div>
 
+        <ToolParamGuide :schema="detailTool.input_schema" />
+
         <div class="block">
           <div class="block-label">输入 Schema</div>
           <JsonBlock :value="detailTool.input_schema" max-height="240px" />
@@ -1115,6 +1122,11 @@ onMounted(() => {
             需审批
           </el-tag>
         </div>
+        <ToolParamGuide
+          :schema="testTool.input_schema"
+          apply-label="填入参数框"
+          @apply="applyTestTemplate"
+        />
         <el-form label-position="top" @submit.prevent="runTest">
           <el-form-item label="参数（JSON 对象）">
             <el-input

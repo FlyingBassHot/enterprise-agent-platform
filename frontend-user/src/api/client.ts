@@ -53,6 +53,14 @@ client.interceptors.response.use(
   },
 )
 
+/** Runtime-safe HTTP status read for axios-like errors. */
+export function httpStatus(value: unknown): number | null {
+  if (typeof value !== 'object' || value === null || !('response' in value)) return null
+  const response = value.response
+  if (typeof response !== 'object' || response === null || !('status' in response)) return null
+  return typeof response.status === 'number' ? response.status : null
+}
+
 export function describeError(value: unknown): string {
   if (typeof value === 'object' && value !== null && 'response' in value) {
     const response = (

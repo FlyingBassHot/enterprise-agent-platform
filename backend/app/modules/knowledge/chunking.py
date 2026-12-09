@@ -10,6 +10,34 @@ class ChunkDraft:
     char_count: int
     chunk_index: int
     metadata: dict[str, Any] = field(default_factory=dict)
+    token_count: int = 0
+
+
+def estimate_tokens(text: str) -> int:
+    """Conservative token estimate without a tokenizer dependency.
+
+    CJK characters are counted individually; other text at four characters per
+    token. Over-estimating is safe for context budgeting and never affects the
+    character-based chunk size contract.
+    """
+
+    if not text:
+        return 0
+    cjk = sum(1 for char in text if "\u3400" <= char <= "\u9fff" or "\uf900" <= char <= "\ufaff")
+    other = max(0, len(text) - cjk)
+    return max(1, cjk + (other + 3) // 4)
+
+
+def _avoid_code_fence(text: str, start: int, end: int) -> int:
+    """Move a cut that lands inside a fenced code block back to its opening."""
+
+    if text.count("```", start, end) % 2 == 0:
+        return end
+    opening = text.rfind("```", start, end)
+    if opening <= start:
+        return end
+    line_start = text.rfind("\n", start, opening) + 1
+    return line_start if line_start > start else end
 
 
 _SECTION_TITLE_KEYS = ("title", "heading", "section")
@@ -103,16 +131,25 @@ def chunk_text(
         end = min(start + size, length)
         if end < length:
             end = _preferred_cut(cleaned, start, end)
+            end = _avoid_code_fence(cleaned, start, end)
             end = _avoid_table_split(cleaned, start, end)
         piece = cleaned[start:end].strip()
         if piece:
-            chunk_metadata = {**base_metadata, "chunk_index": index}
+            tokens = estimate_tokens(piece)
+            chunk_metadata = {
+                **base_metadata,
+                "chunk_index": index,
+                "token_count": tokens,
+                "source_start": start,
+                "source_end": end,
+            }
             drafts.append(
                 ChunkDraft(
                     content=piece,
                     char_count=len(piece),
                     chunk_index=index,
                     metadata=chunk_metadata,
+                    token_count=tokens,
                 )
             )
             index += 1

@@ -440,8 +440,9 @@ async def test_publish_versions_and_snapshot_pinning(
 
 
 async def test_validation_resolves_tool_knowledge_and_llm_bindings(
-    client: AsyncClient, admin: dict[str, str]
+    client: AsyncClient, admin: dict[str, str], db
 ) -> None:
+    admin_me = (await client.get("/api/v1/auth/me", headers=admin)).json()
     tool_workflow = await create_workflow(
         client, admin, definition=tool_definition("analyze_transactions")
     )
@@ -468,28 +469,45 @@ async def test_validation_resolves_tool_knowledge_and_llm_bindings(
         client, admin, definition=knowledge_definition([knowledge_base.json()["id"]])
     )
     assert (await validate(client, admin, valid_knowledge["id"]))["valid"] is True
+    dynamic_knowledge = await create_workflow(
+        client, admin, definition=knowledge_definition([])
+    )
+    assert (await validate(client, admin, dynamic_knowledge["id"]))["valid"] is True
 
     unknown_knowledge = await create_workflow(
         client, admin, definition=knowledge_definition([str(uuid4())])
     )
     result = await validate(client, admin, unknown_knowledge["id"])
-    assert result["valid"] is False
-    assert any("knowledge" in error.lower() for error in result["errors"])
+    # Static ids are legacy hints only; runtime retrieval uses the execution
+    # user's personal library, so an unknown old id neither leaks metadata nor
+    # blocks publication.
+    assert result["valid"] is True
 
-    disabled_base = await client.post(
-        "/api/v1/knowledge-bases",
-        headers=admin,
-        json={"name": unique("kb"), "access_scope": "public", "status": "disabled"},
+    from app.modules.knowledge.models import KnowledgeBase
+
+    legacy = KnowledgeBase(
+        id=unique("legacy-kb"),
+        name=unique("legacy-kb"),
+        description="",
+        owner_id=admin_me["id"],
+        tenant_id="default",
+        access_scope="private",
+        status="disabled",
+        is_personal=False,
+        embedding_model="hash-384",
+        index_version="1",
+        chunk_size=900,
+        chunk_overlap=120,
     )
-    assert disabled_base.status_code == 201, disabled_base.text
+    db.add(legacy)
+    await db.commit()
     disabled_knowledge = await create_workflow(
         client,
         admin,
-        definition=knowledge_definition([disabled_base.json()["id"]]),
+        definition=knowledge_definition([legacy.id]),
     )
     result = await validate(client, admin, disabled_knowledge["id"])
-    assert result["valid"] is False
-    assert any("disabled" in error for error in result["errors"])
+    assert result["valid"] is True
 
     model_config_id = await create_model_config(client, admin)
     explicit_model = await create_workflow(

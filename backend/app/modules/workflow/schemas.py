@@ -198,9 +198,14 @@ def validate_definition(definition: WorkflowDefinition) -> WorkflowValidationRes
             if _output_key(config, "tool_output") is None:
                 errors.append(f"tool node {node.id} has an invalid output_key")
         elif node.type == "knowledge":
+            # Retrieval is switched on by the execution user's personal
+            # library; legacy ``knowledge_base_ids`` only remain accepted for
+            # old snapshots and are ignored by the runtime.
             bases = config.get("knowledge_base_ids")
-            if not isinstance(bases, list) or not bases:
-                errors.append(f"knowledge node {node.id} requires knowledge_base_ids")
+            if bases is not None and not isinstance(bases, list):
+                errors.append(
+                    f"knowledge node {node.id} knowledge_base_ids must be a list"
+                )
             if not isinstance(config.get("query"), str) or not config["query"].strip():
                 errors.append(f"knowledge node {node.id} requires a query")
             if _output_key(config, "knowledge") is None:

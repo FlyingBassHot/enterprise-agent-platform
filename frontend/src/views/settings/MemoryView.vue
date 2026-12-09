@@ -8,6 +8,7 @@ import { useAuthStore } from '@/stores/auth'
 import type {
   AdminMemoryStats,
   AdminMemoryUser,
+  MemoryConsolidationRun,
   MemoryInfo,
   MemoryScope,
   MemoryStats,
@@ -42,6 +43,10 @@ const adminDrawerVisible = ref(false)
 const adminSelectedUser = ref<AdminMemoryUser | null>(null)
 const adminPurpose = ref('')
 const adminMemories = ref<MemoryInfo[]>([])
+const adminRuns = ref<MemoryConsolidationRun[]>([])
+const adminRunsVisible = ref(false)
+const adminRunsLoading = ref(false)
+const adminRunsError = ref('')
 const adminMemoriesLoading = ref(false)
 const adminMemoriesError = ref('')
 const adminDeletingId = ref('')
@@ -337,6 +342,22 @@ async function inspectUser(user: AdminMemoryUser) {
   adminMemoriesError.value = ''
   adminDrawerVisible.value = true
   await loadAdminUserMemories()
+}
+
+async function openAdminRuns() {
+  const user = adminSelectedUser.value
+  if (!user) return
+  adminRunsVisible.value = true
+  adminRunsLoading.value = true
+  adminRunsError.value = ''
+  try {
+    adminRuns.value = await adminMemoriesApi.consolidationRuns(user.user_id, 100)
+  } catch (err) {
+    adminRuns.value = []
+    adminRunsError.value = describeError(err)
+  } finally {
+    adminRunsLoading.value = false
+  }
 }
 
 async function loadAdminUserMemories() {
@@ -775,13 +796,16 @@ onMounted(() => {
         />
         <div class="drawer-toolbar">
           <span class="muted">{{ adminMemories.length }} 条记忆</span>
-          <el-button
-            :loading="adminMemoriesLoading"
-            @click="loadAdminUserMemories"
-          >
-            <el-icon><Refresh /></el-icon>
-            重新加载
-          </el-button>
+          <div class="drawer-toolbar-actions">
+            <el-button @click="openAdminRuns">整理记录</el-button>
+            <el-button
+              :loading="adminMemoriesLoading"
+              @click="loadAdminUserMemories"
+            >
+              <el-icon><Refresh /></el-icon>
+              重新加载
+            </el-button>
+          </div>
         </div>
         <el-alert
           v-if="adminMemoriesError"
@@ -809,6 +833,26 @@ onMounted(() => {
             <template #default="{ row }">
               <el-tag size="small" effect="plain" round :type="scopeTagType(row.scope)">
                 {{ scopeLabel(row.scope) }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="状态" width="110">
+            <template #default="{ row }">
+              <el-tag
+                size="small"
+                effect="light"
+                round
+                :type="
+                  row.status === 'active'
+                    ? 'success'
+                    : row.status === 'conflicted'
+                      ? 'warning'
+                      : row.status === 'deleted'
+                        ? 'danger'
+                        : 'info'
+                "
+              >
+                {{ row.status || 'active' }}
               </el-tag>
             </template>
           </el-table-column>
@@ -844,6 +888,44 @@ onMounted(() => {
         </el-table>
       </div>
     </el-drawer>
+
+    <el-dialog v-model="adminRunsVisible" title="用户记忆整理记录" width="860px" top="6vh">
+      <el-alert
+        v-if="adminRunsError"
+        type="error"
+        :closable="false"
+        show-icon
+        :title="adminRunsError"
+      />
+      <el-table
+        v-loading="adminRunsLoading"
+        :data="adminRuns"
+        row-key="id"
+        empty-text="暂无整理记录"
+      >
+        <el-table-column label="状态" width="100">
+          <template #default="{ row }">
+            <el-tag size="small" effect="light" round>{{ row.status }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="触发" width="90" prop="trigger" />
+        <el-table-column label="候选" width="70" prop="candidate_count" />
+        <el-table-column label="新增" width="64" prop="added" />
+        <el-table-column label="合并" width="64" prop="merged" />
+        <el-table-column label="更新" width="64" prop="updated" />
+        <el-table-column label="归档" width="64" prop="archived" />
+        <el-table-column label="冲突" width="64" prop="conflicted" />
+        <el-table-column label="开始" width="150">
+          <template #default="{ row }">{{ formatDate(row.started_at || row.created_at) }}</template>
+        </el-table-column>
+        <el-table-column label="错误" min-width="140">
+          <template #default="{ row }">
+            <span v-if="row.error" class="muted">{{ row.error }}</span>
+            <span v-else class="muted">-</span>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-dialog>
   </div>
 </template>
 
@@ -978,6 +1060,11 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.drawer-toolbar-actions {
+  display: flex;
+  gap: 6px;
 }
 
 .drawer-toolbar {

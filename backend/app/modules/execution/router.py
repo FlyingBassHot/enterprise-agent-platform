@@ -34,6 +34,7 @@ from app.modules.execution.schemas import (
     AgentMetricsOut,
     ApprovalDecision,
     ApprovalOut,
+    ArtifactIngestRequest,
     ArtifactOut,
     ArtifactVersionCreate,
     CompactionEntryOut,
@@ -410,10 +411,41 @@ async def list_messages(
 async def upload_artifact(
     file: UploadFile = File(...),
     conversation_id: str | None = Form(default=None),
+    ingest: bool | None = Form(default=None),
+    knowledge_base_id: str | None = Form(default=None),
     actor: UserContext = Depends(require_permission("executions:write")),
     service: ArtifactService = Depends(get_artifact_service),
 ):
-    return await service.save(actor, file, conversation_id=conversation_id)
+    return await service.save(
+        actor,
+        file,
+        conversation_id=conversation_id,
+        ingest=ingest,
+        knowledge_base_id=knowledge_base_id,
+    )
+
+
+@router.post("/artifacts/{artifact_id}/ingest", response_model=ArtifactOut)
+async def ingest_artifact(
+    artifact_id: str,
+    payload: ArtifactIngestRequest,
+    actor: UserContext = Depends(require_permission("executions:write")),
+    service: ArtifactService = Depends(get_artifact_service),
+):
+    """Manually add a saved attachment to the caller's personal library."""
+
+    return await service.ingest_existing(
+        actor, artifact_id, knowledge_base_id=payload.knowledge_base_id
+    )
+
+
+@router.get("/artifacts/{artifact_id}/ingestion", response_model=ArtifactOut)
+async def artifact_ingestion(
+    artifact_id: str,
+    actor: UserContext = Depends(get_current_user),
+    service: ArtifactService = Depends(get_artifact_service),
+):
+    return await service.ingestion_status(actor, artifact_id)
 
 
 @router.get("/artifacts/{artifact_id}/meta", response_model=ArtifactOut)

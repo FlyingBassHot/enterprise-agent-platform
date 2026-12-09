@@ -24,6 +24,7 @@ from app.core.contracts import (
     SkillGateway,
     ToolGateway,
     UserContext,
+    apply_model_override,
 )
 from app.core.enums import TERMINAL_EXECUTION_STATUSES, ExecutionStatus
 from app.core.exceptions import (
@@ -69,9 +70,18 @@ from app.modules.execution.schemas import (
 from app.modules.execution.tasks import TaskService
 from app.modules.execution.tool_gateway import SessionToolGateway
 from app.modules.execution.verification import TaskVerifier
+from app.modules.jobs.outbox import build_job_key, enqueue_outbox_job
+from app.modules.jobs.wakeup import wake_jobs
 from app.modules.memory.service import MemoryService
 from app.modules.permission.service import PermissionService
 from app.modules.runtime.context import render_user_text
+from app.modules.runtime.memory_jobs import (
+    CONVERSATION_EXTRACT_KIND,
+    MEMORY_EXTRACT_JOB,
+    attachments_are_temporary,
+    metadata_opts_into_attachment_memory,
+    strip_attachment_markers,
+)
 from app.modules.runtime.service import RuntimeResult, RuntimeService
 
 logger = get_logger(__name__)
@@ -82,7 +92,6 @@ _EXECUTION_LOCKS: dict[str, asyncio.Lock] = {}
 _RESUME_LOCKS: dict[str, asyncio.Lock] = {}
 _RESUME_DRAINS: set[asyncio.Task[Any]] = {}
 _TITLE_TASKS: set[asyncio.Task[Any]] = set()
-_MEMORY_TASKS: set[asyncio.Task[Any]] = set()
 # One pending queue-timeout watchdog per queued execution.
 _QUEUE_TIMERS: dict[str, asyncio.Task[Any]] = {}
 
@@ -156,23 +165,6 @@ def _execution_lock(execution_id: str) -> asyncio.Lock:
     return _EXECUTION_LOCKS.setdefault(execution_id, asyncio.Lock())
 
 
-def _apply_model_override(
-    snapshot: AgentSnapshot, model_config_id: object
-) -> AgentSnapshot:
-    """Return a runtime copy with this execution's model binding applied.
-
-    The published AgentVersion snapshot is immutable: only the in-memory copy
-    handed to the runtime changes, so the pinned version stays reproducible.
-    """
-
-    if not isinstance(model_config_id, str) or not model_config_id:
-        return snapshot
-    if snapshot.model.config_id == model_config_id:
-        return snapshot
-    model = snapshot.model.model_copy(update={"config_id": model_config_id})
-    return snapshot.model_copy(update={"model": model})
-
-
 def _resume_lock(execution_id: str) -> asyncio.Lock:
     return _RESUME_LOCKS.setdefault(execution_id, asyncio.Lock())
 
@@ -210,13 +202,38 @@ def _title_task_done(task: asyncio.Task[Any]) -> None:
         logger.error("conversation title task failed", exc_info=error)
 
 
-def _memory_task_done(task: asyncio.Task[Any]) -> None:
-    _MEMORY_TASKS.discard(task)
-    if task.cancelled():
+async def _require_workflow_read(
+    db: AsyncSession, actor: UserContext, workflow_snapshot: Any
+) -> None:
+    """Enforce the Workflow owner/scope on both direct and Agent-mode runs."""
+
+    if actor.is_superuser or workflow_snapshot.owner_id == actor.user_id:
         return
-    error = task.exception()
-    if error is not None:
-        logger.error("conversation memory task failed", exc_info=error)
+    await PermissionService(db).require_resource_access(
+        actor,
+        resource_type="workflow",
+        resource_id=workflow_snapshot.workflow_id,
+        action="read",
+        owner_id=workflow_snapshot.owner_id,
+    )
+
+
+def _personal_knowledge_scope_resolver(db: AsyncSession):
+    """Resolve the authenticated user's personal knowledge base ids.
+
+    ``KnowledgeService.personal_base`` is the committed w41a interface and
+    provisions the base idempotently.  A resolution failure is reported as a
+    degraded retrieval by the runtime; it never falls back to snapshot ids,
+    which could belong to another user.
+    """
+
+    async def resolve(user: UserContext) -> list[str]:
+        from app.modules.knowledge.service import KnowledgeService
+
+        base = await KnowledgeService(db).personal_base(user)
+        return [base.id] if base is not None else []
+
+    return resolve
 
 
 async def _agent_limits(db: AsyncSession, agent_id: str) -> tuple[int, int]:
@@ -674,6 +691,7 @@ class ExecutionService:
                 workflow_snapshot = await WorkflowService(self.db).load_version(
                     snapshot.workflow_id, snapshot.workflow_version_id
                 )
+                await _require_workflow_read(self.db, actor, workflow_snapshot)
             elif payload.workflow_id:
                 raise ValidationError("workflow_id is not allowed for agent-mode executions")
         else:
@@ -685,14 +703,7 @@ class ExecutionService:
             workflow_snapshot = await WorkflowService(self.db).load_published(
                 payload.workflow_id  # type: ignore[arg-type]
             )
-            if not actor.is_superuser and workflow_snapshot.owner_id != actor.user_id:
-                await PermissionService(self.db).require_resource_access(
-                    actor,
-                    resource_type="workflow",
-                    resource_id=workflow_snapshot.workflow_id,
-                    action="read",
-                    owner_id=workflow_snapshot.owner_id,
-                )
+            await _require_workflow_read(self.db, actor, workflow_snapshot)
 
         if snapshot is not None:
             conversation_agent_id = snapshot.agent_id
@@ -811,6 +822,13 @@ class ExecutionService:
                 "variables": payload.variables,
                 "metadata": payload.metadata,
                 "model_config_id": payload.model_config_id,
+                "agent_model_config_id": (
+                    snapshot.model.config_id if snapshot is not None else None
+                ),
+                # Temporary attachments never enter automatic memory unless
+                # this execution explicitly opts in.
+                "attachments_temporary": bool(attachments)
+                and not metadata_opts_into_attachment_memory(payload.metadata),
                 "root_id": payload.root_id or None,
                 "workflow_id": workflow_snapshot.workflow_id if workflow_snapshot else None,
             },
@@ -830,6 +848,13 @@ class ExecutionService:
             execution_id=execution_id,
             message_id=user_message.id,
         )
+        # Source fence for delayed memory extraction: the lifecycle checks this
+        # message id against deletion before writing, so a queued extraction
+        # cannot resurrect a fact after the user deletes the message.
+        execution.input_payload = {
+            **(execution.input_payload or {}),
+            "user_message_id": user_message.id,
+        }
         await self.db.commit()
 
         if workflow_snapshot is not None:
@@ -945,10 +970,15 @@ class ExecutionService:
             "execution_cancelled", {"reason": "cancelled by user", "by": actor.user_id}
         )
         _drop_queue_timer(execution_id)
-        await get_scheduler().cancel(execution_id)
-        task = _TASKS.get(execution_id)
-        if task is not None and not task.done():
-            task.cancel()
+        cancelled = await get_scheduler().cancel(execution_id)
+        if not cancelled:
+            # The scheduler cancels the very task registered in _TASKS.  A
+            # second cancel can interrupt aiosqlite's session close mid-await
+            # and leak its SQLite write lock into the next operation, so only
+            # cancel here when the scheduler was not tracking this execution.
+            task = _TASKS.get(execution_id)
+            if task is not None and not task.done():
+                task.cancel()
         return ExecutionOut.model_validate(execution)
 
     async def resume(
@@ -1458,6 +1488,7 @@ class ExecutionService:
                         "trace_id": execution.trace_id,
                     },
                 )
+            knowledge_scope_resolver = _personal_knowledge_scope_resolver(self.db)
             async with contextlib.AsyncExitStack() as stack:
                 (
                     model_gateway,
@@ -1486,6 +1517,7 @@ class ExecutionService:
                         sink=sink,
                         checkpointer=self._checkpointer,
                         workspace_path=workspace.path,
+                        knowledge_scope_resolver=knowledge_scope_resolver,
                     )
                     if mode == "start":
                         result = await runtime.run(
@@ -1507,7 +1539,7 @@ class ExecutionService:
                     snapshot = await self._pinned_agent_snapshot(
                         loader, execution.agent_id, execution.agent_version_id
                     )
-                    snapshot = _apply_model_override(
+                    snapshot = apply_model_override(
                         snapshot, (execution.input_payload or {}).get("model_config_id")
                     )
                     conversation_name = snapshot.agent_name
@@ -1530,6 +1562,7 @@ class ExecutionService:
                         ),
                         memory_gateway=MemoryService(self.session_factory),
                         artifact_image_loader=self._load_chat_image,
+                        knowledge_scope_resolver=knowledge_scope_resolver,
                     )
                     if mode == "start":
                         result = await runtime.run(
@@ -1562,22 +1595,8 @@ class ExecutionService:
                         )
             await self._apply_result(execution_id, result, sink)
             if result.status == "completed" and execution.conversation_id:
-                # Re-resolve at submission so a grant revoked during the run
-                # never reaches the extraction task, even before its own
-                # pre-write check.
-                submitted_workspace_id: str | None = None
-                try:
-                    from app.modules.workspace.service import WorkspaceService
-
-                    submitted = await WorkspaceService(
-                        self.db
-                    ).resolve_execution_workspace(actor, execution_id)
-                    submitted_workspace_id = submitted.workspace_id
-                except Exception:  # noqa: BLE001 - extraction must still run
-                    logger.warning(
-                        "workspace resolution failed before memory extraction",
-                        extra={"execution_id": execution_id},
-                    )
+                # Memory extraction was already enqueued in the completion
+                # transaction; the durable worker owns its retries/recovery.
                 self._schedule_conversation_title(
                     execution_id=execution_id,
                     conversation_id=execution.conversation_id,
@@ -1589,20 +1608,6 @@ class ExecutionService:
                     current_input=str(
                         (execution.input_payload or {}).get("input") or ""
                     ),
-                )
-                self._schedule_memory_extraction(
-                    execution_id=execution_id,
-                    conversation_id=execution.conversation_id,
-                    user_id=execution.user_id,
-                    agent_id=execution.agent_id,
-                    user_text=execution.input_text,
-                    assistant_text=result.output_text or "",
-                    model_gateway=self._model_gateway,
-                    model_config_id=(
-                        snapshot.model.config_id if snapshot is not None else None
-                    ),
-                    actor=actor,
-                    workspace_id=submitted_workspace_id,
                 )
         except asyncio.CancelledError:
             # Release this worker's transaction before another session writes
@@ -1673,9 +1678,12 @@ class ExecutionService:
         else:
             skill_gateway = self._skill_gateway
         if self._knowledge_gateway is None:
-            from app.modules.knowledge.service import KnowledgeService
+            # The retrieval facade adds pinned index-generation diagnostics and
+            # authorized keyword fallback; KnowledgeService remains the
+            # document/CRUD owner used by validation and admin APIs.
+            from app.modules.knowledge.retrieval import create_retrieval_service
 
-            knowledge_gateway = KnowledgeService(db)
+            knowledge_gateway = create_retrieval_service(db)
         else:
             knowledge_gateway = self._knowledge_gateway
         return model_gateway, tool_gateway, loader, skill_gateway, knowledge_gateway
@@ -1749,39 +1757,6 @@ class ExecutionService:
             )
         return history
 
-    def _schedule_memory_extraction(
-        self,
-        *,
-        execution_id: str,
-        conversation_id: str,
-        user_id: str,
-        agent_id: str,
-        user_text: str,
-        assistant_text: str,
-        model_gateway: ModelGateway | None,
-        model_config_id: str | None,
-        actor: UserContext,
-        workspace_id: str | None,
-    ) -> None:
-        if _SHUTTING_DOWN or not assistant_text.strip():
-            return
-        task = asyncio.create_task(
-            self._extract_conversation_memory(
-                execution_id=execution_id,
-                conversation_id=conversation_id,
-                user_id=user_id,
-                agent_id=agent_id,
-                user_text=user_text,
-                assistant_text=assistant_text,
-                model_gateway=model_gateway,
-                model_config_id=model_config_id,
-                actor=actor,
-                workspace_id=workspace_id,
-            )
-        )
-        _MEMORY_TASKS.add(task)
-        task.add_done_callback(_memory_task_done)
-
     async def _extract_conversation_memory(
         self,
         *,
@@ -1815,10 +1790,13 @@ class ExecutionService:
                 gateway = model_gateway or _model_service(db)
                 await MemoryService(self.session_factory).extract_and_store(
                     user_id=user_id,
-                    agent_id=agent_id,
+                    # An empty agent id is not a namespace: legacy workflow
+                    # executions must use the unscoped (NULL) namespace instead
+                    # of a second, invisible "agent:" bucket.
+                    agent_id=agent_id or None,
                     conversation_id=conversation_id,
-                    user_text=user_text,
-                    assistant_text=assistant_text,
+                    user_text=strip_attachment_markers(user_text),
+                    assistant_text=strip_attachment_markers(assistant_text),
                     model_gateway=gateway,
                     model_config_id=model_config_id,
                     workspace_id=effective_workspace_id,
@@ -1953,6 +1931,52 @@ class ExecutionService:
                 },
             )
 
+    async def _enqueue_memory_extract_job(
+        self, execution: AgentExecution, result: RuntimeResult
+    ) -> None:
+        """Write the extraction job in the completion transaction (outbox).
+
+        A job insert failure must not discard a finished answer; it is logged
+        and the durable queue can be backfilled separately.  On success the job
+        row and the assistant message commit atomically.
+        """
+
+        if not execution.conversation_id or not (result.output_text or "").strip():
+            return
+        payload = execution.input_payload if isinstance(execution.input_payload, dict) else {}
+        model_config_id = payload.get("model_config_id") or payload.get(
+            "agent_model_config_id"
+        )
+        try:
+            await enqueue_outbox_job(
+                self.db,
+                user_id=execution.user_id,
+                job_type=MEMORY_EXTRACT_JOB,
+                resource_id=execution.id,
+                payload={
+                    "kind": CONVERSATION_EXTRACT_KIND,
+                    "execution_id": execution.id,
+                    "conversation_id": execution.conversation_id,
+                    "model_config_id": model_config_id,
+                    "attachments_temporary": attachments_are_temporary(payload),
+                    "source_message_ids": (
+                        [payload["user_message_id"]]
+                        if payload.get("user_message_id")
+                        else []
+                    ),
+                    "source_verified": True,
+                },
+                idempotency_key=build_job_key(
+                    MEMORY_EXTRACT_JOB, execution.id, "v1"
+                ),
+                priority=150,
+            )
+        except Exception:  # noqa: BLE001 - the answer commit is authoritative
+            logger.exception(
+                "failed to enqueue conversation memory extract job",
+                extra={"execution_id": execution.id},
+            )
+
     async def _apply_result(
         self, execution_id: str, result: RuntimeResult, sink: ExecutionEventSink
     ) -> None:
@@ -2029,7 +2053,9 @@ class ExecutionService:
                 await self.repo.attach_artifacts_to_message(
                     execution.id, assistant_message.id
                 )
+            await self._enqueue_memory_extract_job(execution, result)
             await self.db.commit()
+            wake_jobs()
             await self._sync_workflow_execution(
                 execution_id,
                 "completed",
@@ -2153,15 +2179,23 @@ async def shutdown_executions(timeout: float = 5.0) -> None:
     _cancel_all_queue_timers()
     best_effort = [
         task
-        for task in (*_TITLE_TASKS, *_MEMORY_TASKS)
-        if not task.done()
+        for task in _TITLE_TASKS
+        if not task.done() and not task.cancelling()
     ]
     for task in best_effort:
         task.cancel()
     if best_effort:
         await asyncio.wait(best_effort, timeout=1.0)
-    tasks = [task for task in _TASKS.values() if not task.done()]
-    tasks.extend(task for task in _RESUME_DRAINS if not task.done())
+    tasks = [
+        task
+        for task in _TASKS.values()
+        if not task.done() and not task.cancelling()
+    ]
+    tasks.extend(
+        task
+        for task in _RESUME_DRAINS
+        if not task.done() and not task.cancelling()
+    )
     for task in tasks:
         task.cancel()
     if tasks:
@@ -2174,7 +2208,6 @@ async def shutdown_executions(timeout: float = 5.0) -> None:
     _TASKS.clear()
     _RESUME_DRAINS.clear()
     _TITLE_TASKS.clear()
-    _MEMORY_TASKS.clear()
     _DEFERRED_RESUMES.clear()
 
 

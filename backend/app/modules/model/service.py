@@ -35,13 +35,20 @@ from app.modules.model.schemas import (
     ModelParams,
     ModelProbeOut,
     ProviderCreate,
+    ProviderModelOut,
     ProviderOut,
+    ProviderProbeIn,
+    ProviderProbeOut,
     ProviderUpdate,
 )
+
+# Both hosted APIs and local servers expose the OpenAI wire protocol.
+OPENAI_STYLE_TYPES = frozenset({"openai_compatible", "local"})
 
 PROVIDERS: dict[str, type[BaseModelProvider]] = {
     "mock": MockModelProvider,
     "openai_compatible": OpenAICompatibleProvider,
+    "local": OpenAICompatibleProvider,
 }
 
 
@@ -360,6 +367,10 @@ class ModelService(ModelGateway):
                 # Never send a stored credential to a newly configured host.
                 provider.api_key_encrypted = ""
             provider.base_url = new_base_url
+            if provider.provider_type != "mock" and not (provider.base_url or "").strip():
+                raise ValidationError(
+                    "base_url is required for openai_compatible and local providers"
+                )
         if payload.api_key is not None:
             provider.api_key_encrypted = encrypt_secret(payload.api_key)
         if payload.enabled is not None:
@@ -469,7 +480,7 @@ class ModelService(ModelGateway):
     ) -> ModelProbeOut | None:
         """Best-effort vLLM metadata; failures never block a config write."""
 
-        if provider.provider_type != "openai_compatible" or not provider.base_url:
+        if provider.provider_type not in OPENAI_STYLE_TYPES or not provider.base_url:
             return None
         try:
             resolved = ModelConfigResolver(
@@ -490,6 +501,76 @@ class ModelService(ModelGateway):
             )
         except Exception as exc:  # noqa: BLE001 - probe is strictly best-effort
             return ModelProbeOut(ok=False, message=str(exc)[:200])
+
+    async def probe_provider(self, payload: ProviderProbeIn) -> ProviderProbeOut:
+        """Test a provider connection and list the models it serves.
+
+        Works for saved providers (values come from the row and the stored
+        credential is reused only while the host stays the same) and for a
+        form that has not been saved yet.
+        """
+
+        provider: ModelProvider | None = None
+        if payload.provider_id:
+            provider = await self.repo.get_provider(payload.provider_id)
+            if provider is None:
+                raise NotFoundError("Provider not found")
+        provider_type = payload.provider_type or (
+            provider.provider_type if provider else None
+        )
+        if provider_type is None:
+            raise ValidationError("provider_id or provider_type is required")
+        if provider_type == "mock":
+            return ProviderProbeOut(
+                ok=True,
+                message="Mock 供应商不发起网络请求",
+                latency_ms=0,
+            )
+        base_url = (
+            payload.base_url
+            if payload.base_url is not None
+            else (provider.base_url if provider else None)
+        )
+        base_url = (base_url or "").rstrip("/")
+        if not base_url:
+            return ProviderProbeOut(ok=False, message="需要填写 Base URL")
+        api_key = payload.api_key or ""
+        if (
+            not api_key
+            and provider is not None
+            and base_url == (provider.base_url or "").rstrip("/")
+        ):
+            api_key = decrypt_secret(provider.api_key_encrypted or "")
+        started = time.perf_counter()
+        try:
+            resolved = ModelConfigResolver(
+                provider_type=provider_type,
+                provider_name=provider.name if provider else base_url,
+                model="",
+                base_url=base_url,
+                extra=dict(provider.extra or {}) if provider else {},
+            )
+            probe = await OpenAICompatibleProvider(resolved, api_key).probe_metadata(
+                timeout=payload.timeout
+            )
+        except Exception as exc:  # noqa: BLE001 - a bad endpoint must not 500
+            return ProviderProbeOut(
+                ok=False,
+                message=str(exc)[:200],
+                latency_ms=round((time.perf_counter() - started) * 1000),
+            )
+        models = [
+            ProviderModelOut(id=str(item["id"]), owned_by=str(item.get("owned_by") or ""))
+            for item in probe.get("models") or []
+            if isinstance(item, dict) and item.get("id")
+        ]
+        return ProviderProbeOut(
+            ok=bool(probe.get("ok")),
+            message=str(probe.get("message") or ""),
+            latency_ms=int(probe.get("latency_ms") or 0),
+            context_window=probe.get("context_window"),
+            models=models,
+        )
 
     async def create_config(self, payload: ModelConfigCreate) -> ModelConfigOut:
         if await self.repo.get_config_by_name(payload.name):

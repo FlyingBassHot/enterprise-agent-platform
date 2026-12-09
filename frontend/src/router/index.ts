@@ -64,6 +64,12 @@ const router = createRouter({
           meta: { title: '上下文检查器' },
         },
         {
+          path: 'settings/rag',
+          name: 'settings-rag',
+          component: () => import('@/views/settings/RagOpsView.vue'),
+          meta: { title: 'RAG 运维' },
+        },
+        {
           path: 'knowledge',
           name: 'knowledge',
           component: () => import('@/views/knowledge/KnowledgeView.vue'),

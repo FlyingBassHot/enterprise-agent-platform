@@ -1,0 +1,61 @@
+{
+  "base": "f387a33",
+  "workers": [
+    {
+      "name": "w41a",
+      "workspace_id": "wQ",
+      "tab_id": "wQ:t3",
+      "pane_id": "wQ:p3",
+      "terminal_id": "term_6621e87ee036441"
+    },
+    {
+      "name": "w41b",
+      "workspace_id": "wQ",
+      "tab_id": "wQ:t3",
+      "pane_id": "wQ:p4",
+      "terminal_id": "term_6621e87ee320942"
+    },
+    {
+      "name": "w42a",
+      "workspace_id": "wQ",
+      "tab_id": "wQ:t4",
+      "pane_id": "wQ:p5",
+      "terminal_id": "term_6621e8a6b356343"
+    },
+    {
+      "name": "w42b",
+      "workspace_id": "wQ",
+      "tab_id": "wQ:t4",
+      "pane_id": "wQ:p6",
+      "terminal_id": "term_6621e8a6b629544"
+    },
+    {
+      "name": "w43a",
+      "workspace_id": "wQ",
+      "tab_id": "wQ:t5",
+      "pane_id": "wQ:p7",
+      "terminal_id": "term_6621e8bc463e745"
+    },
+    {
+      "name": "w43b",
+      "workspace_id": "wQ",
+      "tab_id": "wQ:t5",
+      "pane_id": "wQ:p8",
+      "terminal_id": "term_6621e8bc491be46"
+    },
+    {
+      "name": "w44a",
+      "workspace_id": "wQ",
+      "tab_id": "wQ:t6",
+      "pane_id": "wQ:p9",
+      "terminal_id": "term_6621e8edc34a247"
+    },
+    {
+      "name": "w44b",
+      "workspace_id": "wQ",
+      "tab_id": "wQ:t6",
+      "pane_id": "wQ:pA",
+      "terminal_id": "term_6621e8edc75e748"
+    }
+  ]
+}

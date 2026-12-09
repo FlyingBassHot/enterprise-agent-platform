@@ -47,7 +47,7 @@ Agent 执行链路：
 | 模块 | 能力 |
 |---|---|
 | 认证与权限 | JWT、用户/角色/权限、RBAC、资源级授权、首次初始化令牌 |
-| 模型管理 | Provider / Model Config、健康检查、API Key 加密与掩码、Mock + OpenAI 兼容 |
+| 模型管理 | Provider / Model Config、连接测试与 `/v1/models` 模型发现、健康检查、API Key 加密与掩码、Mock / 云端 OpenAI 兼容 / 本地 vLLM·Ollama |
 | Prompt | 模板版本、变量 Schema、渲染校验、预览、发布 |
 | Agent | CRUD、草稿/发布/停用、版本快照、发布前校验、工具版本固定 |
 | Tool Registry | Native / HTTP / MCP 工具、JSON Schema 校验、权限范围、风险等级、超时、脱敏、执行记录；L1 基线自动注入（计划、附件、HTTP、网页搜索/读取、计算、代码沙箱、浏览器自动化、工具检索、按需能力查询）；扩展工具全局发现、按需延迟注入 schema，无需 Agent 逐个绑定；`platform_capabilities` 惰性解析文档/运行环境/工具/Skill/知识库/模型/记忆能力，不预注入固定清单；工作区文件工具受工作区授权与 ACL 约束；工具管理页只展示扩展工具；聊天内 Canvas 可运行代码/预览 HTML |
@@ -232,7 +232,7 @@ APP_HTTP_TOOL_MAX_RESPONSE_KB=256   # 单次响应截断上限，默认 256 KB
 
 ### 切换到真实模型
 
-在「模型管理」中新建 `openai_compatible` Provider（如 vLLM / LiteLLM 的 `/v1` 地址），再创建模型配置并绑定到 Agent。密钥加密存储，接口只返回掩码。
+在「模型管理」中新建 `openai_compatible`（云端 API）或 `local`（本地 vLLM / Ollama / LM Studio）Provider，填写 `/v1` 根地址；用「测试连接」读取 `/v1/models` 验证地址与密钥，并点击返回的模型直接创建配置，再绑定到 Agent。普通用户只看到模型配置，所以新建供应商后必须至少创建一个启用的配置。密钥加密存储，接口只返回掩码。
 
 ### 切换到 PostgreSQL
 
@@ -305,7 +305,7 @@ python -m app.cli skills migrate
 - `POST /auth/login`、`POST /auth/bootstrap`、`GET /auth/me`
 - `GET/POST /agents`、`POST /agents/{id}/publish`、`GET /agents/{id}/versions`
 - `GET/POST /prompts`、`POST /prompts/{id}/versions`
-- `GET/POST /model-providers`、`GET/POST /model-configs`
+- `GET/POST /model-providers`、`POST /model-providers/probe`、`GET/POST /model-configs`、`GET /model-configs/available`
 - `GET/POST /tools`、`POST /tools/{id}/test`
 - `GET/POST /mcp-servers`、`POST /mcp-servers/{id}/sync`
 - `GET/POST /knowledge-bases`、`POST /knowledge-bases/{id}/documents`、`POST /knowledge-bases/{id}/search`

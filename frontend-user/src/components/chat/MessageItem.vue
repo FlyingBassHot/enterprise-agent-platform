@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 import { Check, CopyDocument } from '@element-plus/icons-vue'
 import MessageBubble from '@shared/components/MessageBubble.vue'
 import ArtifactCard from '@shared/components/artifacts/ArtifactCard.vue'
+import KnowledgeCitations from '@shared/components/KnowledgeCitations.vue'
 import AttachmentPreview from './AttachmentPreview.vue'
 import type { ArtifactInfo, ChatMessage } from '@own/types'
 
@@ -10,6 +11,7 @@ const props = defineProps<{ message: ChatMessage }>()
 const emit = defineEmits<{
   copy: [text: string]
   'open-artifact': [artifact: ArtifactInfo]
+  'open-citation': [documentId: string]
 }>()
 
 const tone = computed(() => {
@@ -98,6 +100,19 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
         </div>
       </template>
     </MessageBubble>
+
+    <div
+      v-if="tone === 'agent' && message.citations?.length"
+      class="message-citations"
+    >
+      <KnowledgeCitations
+        :citations="message.citations"
+        compact
+        selectable
+        title="知识引用"
+        @select="(citation) => citation.document_id && emit('open-citation', citation.document_id)"
+      />
+    </div>
 
     <div v-if="tone === 'agent' && message.content" class="hover-actions">
       <button

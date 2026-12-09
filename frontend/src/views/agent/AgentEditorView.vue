@@ -5,7 +5,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, View } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
-import { agentsApi, capabilitiesApi, knowledgeApi, modelsApi, promptsApi, skillsApi, usersApi, workflowApi } from '@/api/platform'
+import { agentsApi, capabilitiesApi, modelsApi, promptsApi, skillsApi, usersApi, workflowApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
 import type {
   AgentConfig,
@@ -13,7 +13,6 @@ import type {
   AgentSystemPreview,
   AgentValidation,
   CapabilityKernel,
-  KnowledgeBaseInfo,
   ModelConfig,
   PermissionInfo,
   PromptInfo,
@@ -48,8 +47,6 @@ const promptsLoading = ref(false)
 const promptVersions = ref<PromptVersion[]>([])
 const promptVersionsLoading = ref(false)
 const promptVersionsPromptId = ref('')
-const knowledgeBases = ref<KnowledgeBaseInfo[]>([])
-const knowledgeLoading = ref(false)
 const skills = ref<SkillInfo[]>([])
 const skillsLoading = ref(false)
 const workflows = ref<WorkflowInfo[]>([])
@@ -102,12 +99,7 @@ const selectedPromptVersion = computed(() => {
 
 const promptVariables = computed(() => selectedPromptVersion.value?.variables || [])
 
-const selectableKnowledgeBases = computed(() => {
-  const selected = new Set(config.value.knowledge_base_ids)
-  return knowledgeBases.value.filter(
-    (base) => base.status === 'active' || selected.has(base.id),
-  )
-})
+const legacyKnowledgeIds = computed(() => config.value.knowledge_base_ids || [])
 
 const selectableSkills = computed(() => {
   const selected = new Set(config.value.skill_names)
@@ -142,13 +134,9 @@ function onExecutionModeChange(mode: string) {
   }
 }
 
-function scopeLabel(scope: string): string {
-  const map: Record<string, string> = {
-    public: '公开',
-    department: '部门',
-    private: '私有',
-  }
-  return map[scope] || scope
+function clearLegacyKnowledge() {
+  config.value.knowledge_base_ids = []
+  ElMessage.success('已解除旧静态知识库绑定；运行时按认证用户动态选择个人库')
 }
 
 function emptyConfig(): AgentConfig {
@@ -185,15 +173,13 @@ function describeError(value: unknown): string {
 async function loadOptions() {
   modelsLoading.value = true
   promptsLoading.value = true
-  knowledgeLoading.value = true
   skillsLoading.value = true
   workflowsLoading.value = true
 
-  const [modelResult, promptResult, knowledgeResult, skillResult, workflowResult] =
+  const [modelResult, promptResult, skillResult, workflowResult] =
     await Promise.allSettled([
       modelsApi.configs(),
       promptsApi.list(),
-      knowledgeApi.listBases(),
       skillsApi.list(),
       workflowApi.list(),
     ])
@@ -203,9 +189,6 @@ async function loadOptions() {
 
   if (promptResult.status === 'fulfilled') prompts.value = promptResult.value
   promptsLoading.value = false
-
-  if (knowledgeResult.status === 'fulfilled') knowledgeBases.value = knowledgeResult.value
-  knowledgeLoading.value = false
 
   if (skillResult.status === 'fulfilled') skills.value = skillResult.value
   skillsLoading.value = false
@@ -626,36 +609,33 @@ onMounted(async () => {
       <div class="card">
         <div class="section-head">
           <h3>知识与技能</h3>
-          <span class="muted">绑定知识库与 Skill；发布时由服务端校验可用性与权限</span>
+          <span class="muted">检索按认证用户解析个人库；Skill 发布时校验依赖工具</span>
         </div>
-        <el-form-item label="知识库">
-          <el-select
-            v-model="config.knowledge_base_ids"
-            multiple
-            filterable
-            :loading="knowledgeLoading"
-            placeholder="选择知识库（可多选）"
-            class="full"
-          >
-            <el-option
-              v-for="base in selectableKnowledgeBases"
-              :key="base.id"
-              :label="base.name"
-              :value="base.id"
-            >
-              <div class="option-row">
-                <span>{{ base.name }}</span>
-                <span class="muted">{{ base.document_count ?? 0 }} 文档</span>
-                <el-tag size="small" effect="plain">{{ scopeLabel(base.access_scope) }}</el-tag>
-                <el-tag v-if="base.status !== 'active'" size="small" type="info" effect="plain">
-                  已停用
-                </el-tag>
-              </div>
-            </el-option>
-          </el-select>
-          <div v-if="!knowledgeLoading && !knowledgeBases.length" class="inline-hint muted">
-            暂无可用知识库，可先在「知识库」中创建并上传文档。
+        <el-form-item label="知识库范围">
+          <div class="inline-hint muted">
+            检索按<strong>每个认证用户</strong>的个人知识库动态选择，无需绑定静态库；Agent 不持有跨用户数据权限。
           </div>
+          <el-alert
+            v-if="legacyKnowledgeIds.length"
+            type="warning"
+            :closable="false"
+            show-icon
+            class="legacy-knowledge-alert"
+            title="该 Agent 仍保留旧静态知识库 ID（仅历史元数据，运行时不会据此跨用户召回）"
+          >
+            <div class="legacy-ids">
+              <el-tag
+                v-for="id in legacyKnowledgeIds"
+                :key="id"
+                size="small"
+                effect="plain"
+                class="mono"
+              >
+                {{ id }}
+              </el-tag>
+              <el-button link type="primary" @click="clearLegacyKnowledge">解除旧绑定</el-button>
+            </div>
+          </el-alert>
         </el-form-item>
 
         <div class="grid-2">
@@ -1164,6 +1144,23 @@ onMounted(async () => {
   .span-2 {
     grid-column: span 1;
   }
+}
+
+.legacy-knowledge-alert {
+  margin-top: 8px;
+}
+
+.legacy-ids {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.mono {
+  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
+  font-size: 11px;
 }
 
 .full {

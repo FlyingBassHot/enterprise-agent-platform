@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from app.modules.agent.models import Agent, AgentVersion, UserAgentPermission
 from app.modules.audit_log.models import AuditLog
+from app.modules.execution.artifact_ingestion_models import ArtifactIngestion
 from app.modules.execution.models import (
     AgentExecution,
     ApprovalRequest,
@@ -13,15 +14,23 @@ from app.modules.execution.models import (
     Message,
 )
 from app.modules.files.models import DirectoryPermission, FileMetadata
+from app.modules.jobs.models import Job
 from app.modules.knowledge.models import (
     Document,
     DocumentChunk,
     DocumentVersion,
     EmbeddingRecord,
     KnowledgeBase,
+    UserKnowledgeSettings,
+)
+from app.modules.knowledge.storage_models import (
+    KnowledgeOriginal,
+    KnowledgeParsedDocument,
+    UserStoredObject,
 )
 from app.modules.memory.models import UserMemory
 from app.modules.model.models import ModelConfig, ModelProvider
+from app.modules.model.rag_roles import RagModelRole
 from app.modules.permission.models import (
     Permission,
     ResourcePermission,
@@ -31,6 +40,7 @@ from app.modules.permission.models import (
     UserRole,
 )
 from app.modules.prompt.models import Prompt, PromptVersion
+from app.modules.retrieval.models import IndexGeneration, RetrievalMetric
 from app.modules.skill.models import (
     AgentSkillBinding,
     Skill,
@@ -68,7 +78,13 @@ __all__ = [
     "DirectoryPermission",
     "FileMetadata",
     "FileRoot",
+    "ArtifactIngestion",
+    "Job",
     "KnowledgeBase",
+    "KnowledgeOriginal",
+    "KnowledgeParsedDocument",
+    "UserKnowledgeSettings",
+    "UserStoredObject",
     "MCPServer",
     "LLMCall",
     "Message",
@@ -77,6 +93,9 @@ __all__ = [
     "Permission",
     "Prompt",
     "PromptVersion",
+    "RagModelRole",
+    "IndexGeneration",
+    "RetrievalMetric",
     "ResourcePermission",
     "Role",
     "RolePermission",

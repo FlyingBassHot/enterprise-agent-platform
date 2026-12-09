@@ -284,6 +284,24 @@ class AgentLoader(Protocol):
     async def load_published(self, agent_id: str) -> AgentSnapshot: ...
 
 
+def apply_model_override(
+    snapshot: AgentSnapshot, model_config_id: object
+) -> AgentSnapshot:
+    """Return a runtime copy with this execution's model binding applied.
+
+    The published AgentVersion snapshot is immutable; only the in-memory copy
+    handed to the runtime (and capabilities resolved for that execution) uses
+    the per-execution model selection.
+    """
+
+    if not isinstance(model_config_id, str) or not model_config_id:
+        return snapshot
+    if snapshot.model.config_id == model_config_id:
+        return snapshot
+    model = snapshot.model.model_copy(update={"config_id": model_config_id})
+    return snapshot.model_copy(update={"model": model})
+
+
 # ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------

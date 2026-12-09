@@ -63,6 +63,7 @@ from app.modules.runtime.context import (
     enforce_token_budget,
     mask_arguments,
     model_profile_from_resolver,
+    render_knowledge_block,
     render_platform_context,
     sync_plan_message,
     to_chat_messages,
@@ -80,6 +81,7 @@ from app.modules.runtime.execution_phase import (
     phase_allows_tool,
 )
 from app.modules.runtime.file_guard import check_write, record_success
+from app.modules.runtime.retrieval import RetrievalPlanner
 from app.modules.runtime.thinking_policy import resolve_thinking_effort
 from app.modules.runtime.tool_input_repair import repair_tool_arguments
 from app.modules.runtime.tool_results import spill_tool_output
@@ -357,6 +359,7 @@ def build_agent_graph(
     checkpointer: Any = None,
     task_gateway: Any = None,
     verifier_gateway: Any = None,
+    retrieval_planner: RetrievalPlanner | None = None,
 ) -> CompiledStateGraph:
     settings = get_settings()
 
@@ -435,6 +438,93 @@ def build_agent_graph(
         # Keep the plan reminder in place inside the transcript: only its
         # content changes when the plan changes, so the prefix stays cacheable.
         messages = sync_plan_message(messages, render_plan_section(plan))
+
+        retrieval_metrics: dict[str, Any] = dict(
+            state.get("retrieval_metrics") or {}
+        )
+        retrieval_citations: list[dict[str, Any]] = [
+            dict(item) for item in (state.get("knowledge_citations") or [])
+        ]
+        if retrieval_planner is not None and not step_limit_finalizing:
+            decision = retrieval_planner.decide(state, messages)
+            if decision is not None:
+                outcome = await retrieval_planner.retrieve(
+                    decision.query, reason=decision.reason, step=steps
+                )
+                if outcome is not None:
+                    known_chunks = {
+                        str(item.get("chunk_id") or "")
+                        for item in retrieval_citations
+                    }
+                    fresh = [
+                        chunk
+                        for chunk in outcome.chunks
+                        if chunk.chunk_id not in known_chunks
+                    ]
+                    start_label = len(retrieval_citations) + 1
+                    if fresh:
+                        block = render_knowledge_block(
+                            fresh,
+                            min(int(settings.knowledge_context_chars), 4000),
+                            start_index=start_label,
+                            supplemental=True,
+                        )
+                        if block:
+                            messages = [
+                                *messages,
+                                {"role": "system", "content": block},
+                            ]
+                        retrieval_citations.extend(
+                            {
+                                "label": f"K{start_label + index}",
+                                "chunk_id": chunk.chunk_id,
+                                "document_id": chunk.document_id,
+                                "document_title": chunk.document_title,
+                                "knowledge_base_id": chunk.knowledge_base_id,
+                                "score": chunk.score,
+                                "content": chunk.content[:1200],
+                            }
+                            for index, chunk in enumerate(fresh)
+                        )
+                    if outcome.degraded:
+                        await sink.emit(
+                            "knowledge_retrieval_degraded",
+                            {
+                                "phase": "supplemental",
+                                "reason": decision.reason,
+                                "step": steps,
+                                "mode": outcome.mode,
+                                "generation": outcome.generation,
+                                "count": len(fresh),
+                                "error": outcome.error,
+                                "degraded": True,
+                            },
+                        )
+                    if fresh or not outcome.degraded:
+                        await sink.emit(
+                            "knowledge_retrieved",
+                            {
+                                "phase": "supplemental",
+                                "reason": decision.reason,
+                                "step": steps,
+                                "count": len(fresh),
+                                "citations": retrieval_citations[
+                                    start_label - 1 : start_label - 1 + len(fresh)
+                                ],
+                            },
+                        )
+                    elif outcome.degraded:
+                        await sink.emit(
+                            "knowledge_retrieval_failed",
+                            {
+                                "phase": "supplemental",
+                                "reason": decision.reason,
+                                "step": steps,
+                                "error": outcome.error,
+                                "degraded": True,
+                            },
+                        )
+            retrieval_metrics = retrieval_planner.metrics()
 
         resolved: Any | None = None
         provider = ""
@@ -780,9 +870,7 @@ def build_agent_graph(
                 },
             )
         fitted_dicts = hard_fitted
-        bundle = ContextEngine(
-            settings=settings, inspector=get_context_inspector()
-        ).build(
+        bundle = ContextEngine(settings=settings).build(
             ContextRequest(
                 model=profile,
                 mandatory_messages=fitted_dicts,
@@ -790,12 +878,35 @@ def build_agent_graph(
                 execution_id=execution_id,
             )
         )
+        report = bundle.report
+        if retrieval_planner is not None:
+            report = report.model_copy(
+                update={
+                    "retrieval_attempts": int(
+                        retrieval_metrics.get("attempts", 0)
+                    ),
+                    "retrieval_cache_hits": int(
+                        retrieval_metrics.get("cache_hits", 0)
+                    ),
+                    "retrieval_extra_calls": int(
+                        retrieval_metrics.get("extra_calls", 0)
+                    ),
+                    "retrieval_degraded": list(
+                        retrieval_metrics.get("degraded") or []
+                    ),
+                    "retrieval_latency_ms": float(
+                        retrieval_metrics.get("latency_ms", 0.0)
+                    ),
+                }
+            )
+        get_context_inspector().record(execution_id, report)
         await sink.emit(
             "context_budget_report",
             {
                 "phase": "model_call",
                 "step": steps,
-                "report": bundle.report.model_dump(),
+                "report": report.model_dump(),
+                "retrieval": retrieval_metrics,
             },
         )
         chat_messages = to_chat_messages(fitted_dicts)
@@ -1534,6 +1645,8 @@ def build_agent_graph(
                 "reasoning_effort_retry": False,
                 "length_continuations": 0,
                 "step_limit_finalizing": step_limit_finalizing,
+                "knowledge_citations": retrieval_citations,
+                "retrieval_metrics": retrieval_metrics,
             }
         return {
             "messages": messages,
@@ -1547,6 +1660,8 @@ def build_agent_graph(
             "reasoning_effort_retry": False,
             "length_continuations": 0,
             "step_limit_finalizing": step_limit_finalizing,
+            "knowledge_citations": retrieval_citations,
+            "retrieval_metrics": retrieval_metrics,
         }
 
     async def tools_node(state: AgentState) -> dict[str, Any]:

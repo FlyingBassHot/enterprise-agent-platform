@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.dependencies import require_permission, require_superuser
 from app.core.contracts import UserContext
 from app.infrastructure.database.session import get_db
+from app.modules.model.rag_roles import RagRoleService
 from app.modules.model.schemas import (
     AvailableModelOut,
     CatalogEntryOut,
@@ -14,8 +15,13 @@ from app.modules.model.schemas import (
     ModelConfigOut,
     ModelConfigUpdate,
     ModelHealthOut,
+    ModelRoleOut,
+    ModelRoleProbeOut,
+    ModelRoleUpdate,
     ProviderCreate,
     ProviderOut,
+    ProviderProbeIn,
+    ProviderProbeOut,
     ProviderUpdate,
 )
 from app.modules.model.service import ModelService
@@ -38,6 +44,17 @@ async def create_provider(
     db: AsyncSession = Depends(get_db),
 ):
     return await ModelService(db).create_provider(payload)
+
+
+@router.post("/model-providers/probe", response_model=ProviderProbeOut)
+async def probe_provider(
+    payload: ProviderProbeIn,
+    _: UserContext = Depends(require_superuser),
+    db: AsyncSession = Depends(get_db),
+):
+    """Test a provider connection and list the models it serves."""
+
+    return await ModelService(db).probe_provider(payload)
 
 
 @router.patch("/model-providers/{provider_id}", response_model=ProviderOut)
@@ -139,3 +156,53 @@ async def health_check(
     db: AsyncSession = Depends(get_db),
 ):
     return await ModelService(db).health(config_id)
+
+
+# --------------------------------------------------------------- RAG model roles
+
+
+@router.get("/model-roles", response_model=list[ModelRoleOut])
+async def list_model_roles(
+    _: UserContext = Depends(require_permission("models:read")),
+    db: AsyncSession = Depends(get_db),
+):
+    roles = await RagRoleService(db).list_roles()
+    return [role.as_dict() for role in roles]
+
+
+@router.put("/model-roles/{role}", response_model=ModelRoleOut)
+async def set_model_role(
+    role: str,
+    payload: ModelRoleUpdate,
+    actor: UserContext = Depends(require_superuser),
+    db: AsyncSession = Depends(get_db),
+):
+    resolved = await RagRoleService(db).set_role(
+        role,
+        config_id=payload.config_id,
+        enabled=payload.enabled,
+        embedding_dimensions=payload.embedding_dimensions,
+        max_input_tokens=payload.max_input_tokens,
+        batch_size=payload.batch_size,
+        actor_id=actor.user_id,
+    )
+    return resolved.as_dict()
+
+
+@router.delete("/model-roles/{role}", status_code=204)
+async def reset_model_role(
+    role: str,
+    _: UserContext = Depends(require_superuser),
+    db: AsyncSession = Depends(get_db),
+):
+    await RagRoleService(db).reset(role)
+
+
+@router.post("/model-roles/{role}/probe", response_model=ModelRoleProbeOut)
+async def probe_model_role(
+    role: str,
+    timeout: float = 10.0,
+    _: UserContext = Depends(require_superuser),
+    db: AsyncSession = Depends(get_db),
+):
+    return await RagRoleService(db).probe(role, timeout=timeout)

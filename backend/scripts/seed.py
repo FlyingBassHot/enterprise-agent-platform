@@ -25,7 +25,10 @@ from app.infrastructure.database.registry import *  # noqa: E402,F401,F403
 from app.infrastructure.database.session import get_session_factory, init_db  # noqa: E402
 from app.modules.agent.seed import seed_general_assistant  # noqa: E402
 from app.modules.agent.service import AgentService  # noqa: E402
-from app.modules.knowledge.service import KnowledgeService  # noqa: E402
+from app.modules.knowledge.service import (  # noqa: E402
+    KnowledgeService,
+    ensure_personal_base,
+)
 from app.modules.model.schemas import (  # noqa: E402
     ModelCapabilities,
     ModelConfigCreate,
@@ -121,6 +124,13 @@ async def main() -> None:
             permissions, args.admin_username, args.admin_password
         )
         actor = await permissions.load_context(admin.id)
+        for user in await permissions.list_users():
+            await ensure_personal_base(
+                db,
+                user_id=user.id,
+                username=user.username,
+                display_name=user.display_name,
+            )
 
         models = ModelService(db)
         model_config_id = await ensure_mock_model(models)
