@@ -145,12 +145,6 @@ const router = createRouter({
           component: () => import('@/views/users/AdminView.vue'),
           meta: { title: '用户与角色', permission: 'users:manage' },
         },
-        {
-          path: 'audit',
-          name: 'audit',
-          component: () => import('@/views/audit/AuditDemoView.vue'),
-          meta: { title: '审计演示', permission: 'audit:read' },
-        },
       ],
     },
     {

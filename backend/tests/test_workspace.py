@@ -780,6 +780,86 @@ async def test_file_root_administration_requires_agents_write(
     assert any(row["kind"] == "personal" for row in all_roots.json())
 
 
+async def test_admin_can_view_another_user_workspace(
+    client: AsyncClient, admin: dict[str, str]
+) -> None:
+    _, member_headers, member_id = await create_user(client, admin)
+
+    created = await client.post(
+        f"{API}/file-roots",
+        headers=admin,
+        json={
+            "name": unique_name("member-root"),
+            "description": "member workspace",
+            "owner_id": member_id,
+        },
+    )
+    assert created.status_code == 201, created.text
+    root = created.json()
+    assert root["owner_id"] == member_id
+
+    user_roots = await client.get(
+        f"{API}/file-roots", headers=admin, params={"owner_id": member_id}
+    )
+    assert user_roots.status_code == 200, user_roots.text
+    assert root["id"] in {row["id"] for row in user_roots.json()}
+    assert {row["owner_id"] for row in user_roots.json()} == {member_id}
+
+    # Plain users cannot enumerate or browse another account's workspace.
+    denied_list = await client.get(
+        f"{API}/file-roots", headers=member_headers, params={"owner_id": member_id}
+    )
+    assert denied_list.status_code == 403, denied_list.text
+    denied_entries = await client.get(
+        f"{API}/file-roots/{root['id']}/entries", headers=member_headers
+    )
+    assert denied_entries.status_code == 403, denied_entries.text
+
+    missing = await client.get(
+        f"{API}/file-roots", headers=admin, params={"owner_id": "no-such-user"}
+    )
+    assert missing.status_code == 404, missing.text
+
+    target = (
+        Path(get_settings().storage_dir) / "file_roots" / root["id"] / "docs"
+    )
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "note.txt").write_text("member note", encoding="utf-8")
+
+    entries = await client.get(
+        f"{API}/file-roots/{root['id']}/entries", headers=admin
+    )
+    assert entries.status_code == 200, entries.text
+    assert [(row["name"], row["type"]) for row in entries.json()] == [
+        ("docs", "directory")
+    ]
+
+    nested = await client.get(
+        f"{API}/file-roots/{root['id']}/entries",
+        headers=admin,
+        params={"path": "docs"},
+    )
+    assert nested.status_code == 200, nested.text
+    assert [(row["name"], row["type"]) for row in nested.json()] == [
+        ("note.txt", "file")
+    ]
+
+    content = await client.get(
+        f"{API}/file-roots/{root['id']}/content",
+        headers=admin,
+        params={"path": "docs/note.txt"},
+    )
+    assert content.status_code == 200, content.text
+    assert content.content == b"member note"
+
+    escape = await client.get(
+        f"{API}/file-roots/{root['id']}/content",
+        headers=admin,
+        params={"path": "../escape.txt"},
+    )
+    assert escape.status_code in {400, 404, 422}, escape.text
+
+
 async def test_deleting_a_symlink_keeps_the_target(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:

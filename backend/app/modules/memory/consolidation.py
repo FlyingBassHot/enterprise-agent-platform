@@ -191,7 +191,7 @@ class MemoryConsolidationService:
         db: AsyncSession | None = None,
     ) -> MemoryConsolidationRun:
         if scope not in (None, "user", "workspace", "agent"):
-            raise ValueError("invalid consolidation scope")
+            raise ValueError("无效的整合范围")
         if db is not None:
             run = await self._create_run(
                 db, user_id, scope, agent_id, workspace_id, trigger
@@ -272,7 +272,7 @@ class MemoryConsolidationService:
                 )
             )
             if run is None:
-                return {"status": "failed", "error": "run not found"}
+                return {"status": "failed", "error": "运行记录不存在"}
             if run.status != "pending":
                 return {"status": "skipped", "reason": f"status={run.status}"}
             claimed = await db.execute(
@@ -287,7 +287,7 @@ class MemoryConsolidationService:
             )
             await db.commit()
             if not claimed.rowcount:
-                return {"status": "skipped", "reason": "claimed by another worker"}
+                return {"status": "skipped", "reason": "已被其他工作进程处理"}
             await db.refresh(run)
 
         counts = {
@@ -333,11 +333,11 @@ class MemoryConsolidationService:
                         user_id,
                         status="pending",
                         counts=counts,
-                        error="relation planner unavailable; retry later",
+                        error="关系规划器不可用，请稍后重试",
                     )
                     return {
                         "status": "deferred",
-                        "reason": "relation planner unavailable",
+                        "reason": "关系规划器不可用",
                         "counts": counts,
                     }
                 plan_results.append(

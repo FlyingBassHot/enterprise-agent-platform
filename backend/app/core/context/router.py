@@ -40,7 +40,7 @@ async def context_report(
 ) -> BudgetReport:
     report = get_context_inspector().get(execution_id)
     if report is None:
-        raise NotFoundError(f"no context report for execution {execution_id}")
+        raise NotFoundError(f"执行 {execution_id} 的上下文报告不存在")
     return report
 
 

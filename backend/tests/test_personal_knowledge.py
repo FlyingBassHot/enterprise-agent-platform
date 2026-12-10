@@ -118,6 +118,7 @@ async def bind_mock_embedding_role(
             "name": unique("embedding-config"),
             "provider_id": provider.json()["id"],
             "model_name": model_name,
+            "roles": ["embedding"],
             "extra": {"embedding_dimensions": dimension},
         },
     )

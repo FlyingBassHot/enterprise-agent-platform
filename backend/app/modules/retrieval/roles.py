@@ -84,7 +84,7 @@ class EmbeddingBinding:
             )
         if not self.base_url:
             raise ValidationError(
-                "Embedding role provider has no base_url; fix the model provider config"
+                "嵌入角色的服务商缺少 base_url；请修正模型服务商配置"
             )
         return OpenAICompatibleEmbeddingProvider(
             base_url=self.base_url,
@@ -112,7 +112,7 @@ async def _load_role_config(
     repo = ModelRepository(db)
     config = await repo.get_config(config_id)
     if config is None:
-        raise ValidationError("Bound embedding model config no longer exists")
+        raise ValidationError("绑定的嵌入模型配置已不存在")
     provider = await repo.get_provider(config.provider_id)
     api_key = ""
     if provider is not None and provider.api_key_encrypted:
@@ -141,8 +141,8 @@ async def resolve_embedding_binding(
     dimension = int(resolved.embedding_dimensions or 0)
     if dimension <= 0:
         raise ValidationError(
-            "Embedding role has no embedding_dimensions; set it on the role or "
-            "model config extra before indexing"
+            "嵌入角色没有 embedding_dimensions；请在索引前于角色或"
+            "模型配置 extra 中设置"
         )
     return EmbeddingBinding(
         role_configured=True,
@@ -198,14 +198,14 @@ class RoleReranker:
                 response = await client.post(url, headers=headers, json=body)
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise ModelError(
-                f"Reranker transport failed ({type(exc).__name__})"
+                f"重排序器传输失败（{type(exc).__name__}）"
             ) from exc
         if response.status_code >= 400:
-            raise ModelError(f"Reranker returned HTTP {response.status_code}")
+            raise ModelError(f"重排序器返回 HTTP {response.status_code}")
         payload = response.json()
         results = extract_rerank_results(self.style, payload)
         if results is None:
-            raise ModelError("Reranker returned an unexpected payload")
+            raise ModelError("重排序器返回了无法识别的响应内容")
         ranked: list[tuple[float, RetrievalChunk]] = []
         for item in results:
             if not isinstance(item, dict):
@@ -237,14 +237,14 @@ async def resolve_reranker(
         return None
     config, provider, api_key = await _load_role_config(db, resolved.config_id)
     if provider is None:
-        raise ValidationError("Reranker provider no longer exists")
+        raise ValidationError("重排序器服务商已不存在")
     if provider.provider_type == "mock":
         return HeuristicReranker(
             vector_weight=settings.knowledge_vector_weight,
             keyword_weight=settings.knowledge_keyword_weight,
         )
     if not provider.base_url:
-        raise ValidationError("Reranker provider has no base_url")
+        raise ValidationError("重排序器服务商缺少 base_url")
     extra = config.extra or {}
     return RoleReranker(
         base_url=provider.base_url,

@@ -159,7 +159,7 @@ async def test_workspace_enforces_read_cap(
     execution_id = await _execution_row(db, actor, [artifact_id])
 
     monkeypatch.setattr(get_settings(), "environment_max_resource_bytes", 100)
-    with pytest.raises(ValidationError, match="read limit"):
+    with pytest.raises(ValidationError, match="读取限制"):
         await ArtifactWorkspace(db).read(
             execution_id=execution_id, user=actor, resource_id=artifact_id
         )

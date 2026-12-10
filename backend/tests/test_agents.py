@@ -338,7 +338,7 @@ async def test_agent_validation_rejects_invalid_configuration(
     )
     assert validation.status_code == 200
     assert validation.json()["valid"] is False
-    assert any("Missing required prompt variables" in e for e in validation.json()["errors"])
+    assert any("缺少必填的提示词变量" in e for e in validation.json()["errors"])
     publish = await client.post(f"{AGENTS}/{missing_variable['id']}/publish", headers=admin)
     assert publish.status_code == 422, publish.text
 
@@ -397,7 +397,7 @@ async def test_agent_validation_rejects_invalid_configuration(
     )
     validation = await client.post(f"{AGENTS}/{unknown_model['id']}/validate", headers=admin)
     assert validation.json()["valid"] is False
-    assert any("Model configuration" in e for e in validation.json()["errors"])
+    assert any("模型配置" in e for e in validation.json()["errors"])
 
     legacy_roles = await create_agent(
         client, admin, config_id=config_id, prompt_id=prompt_id,
@@ -409,7 +409,7 @@ async def test_agent_validation_rejects_invalid_configuration(
     assert validation.status_code == 200, validation.text
     assert validation.json()["valid"] is False
     assert any(
-        "allowed_roles only supports admin/user" in error
+        "allowed_roles 仅支持 admin/user" in error
         for error in validation.json()["errors"]
     )
     publish = await client.post(
@@ -598,7 +598,7 @@ async def test_system_preview_handles_missing_or_unpublished_prompt(
     assert missing.status_code == 200, missing.text
     missing_body = missing.json()
     assert missing_body["prompt_available"] is False
-    assert "Prompt not found" in (missing_body["prompt_error"] or "")
+    assert "提示词不存在" in (missing_body["prompt_error"] or "")
     assert missing_body["system_prompt"] == ""
     assert missing_body["compiled_preview"] == PLATFORM_KERNEL_PROMPT
 
@@ -615,7 +615,7 @@ async def test_system_preview_handles_missing_or_unpublished_prompt(
     assert unpublished.status_code == 200, unpublished.text
     unpublished_body = unpublished.json()
     assert unpublished_body["prompt_available"] is False
-    assert "no published version" in (unpublished_body["prompt_error"] or "")
+    assert "没有已发布的版本" in (unpublished_body["prompt_error"] or "")
     assert unpublished_body["compiled_preview"] == PLATFORM_KERNEL_PROMPT
 
 
@@ -642,7 +642,7 @@ async def test_agent_can_publish_without_model_binding(
     validation = await client.post(f"{AGENTS}/{agent_id}/validate", headers=admin)
     assert validation.status_code == 200, validation.text
     assert validation.json()["valid"] is True, validation.json()
-    assert any("no model binding" in warning for warning in validation.json()["warnings"])
+    assert any("未绑定模型" in warning for warning in validation.json()["warnings"])
 
     published = await client.post(f"{AGENTS}/{agent_id}/publish", headers=admin)
     assert published.status_code == 200, published.text

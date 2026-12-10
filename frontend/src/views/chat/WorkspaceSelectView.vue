@@ -79,7 +79,7 @@ function describeError(value: unknown): string {
     if (response?.status === 403) return '当前账号无权访问 Agent 工作中心'
     if (response?.data?.message) return response.data.message
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 function isForbidden(value: unknown): boolean {

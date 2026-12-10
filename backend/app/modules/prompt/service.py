@@ -33,7 +33,7 @@ class PromptService:
 
     async def create_prompt(self, payload: PromptCreate) -> PromptOut:
         if await self.repo.get_prompt_by_name(payload.name):
-            raise ConflictError("Prompt name already exists")
+            raise ConflictError("提示词名称已存在")
         prompt = Prompt(
             name=payload.name,
             description=payload.description,
@@ -48,10 +48,10 @@ class PromptService:
     async def update_prompt(self, prompt_id: str, payload: PromptUpdate) -> PromptOut:
         prompt = await self._get_prompt_or_404(prompt_id)
         if prompt.status != "draft":
-            raise ConflictError("Published prompts are immutable; create a new version instead")
+            raise ConflictError("已发布的提示词不可修改，请创建新版本")
         if payload.name is not None and payload.name != prompt.name:
             if await self.repo.get_prompt_by_name(payload.name):
-                raise ConflictError("Prompt name already exists")
+                raise ConflictError("提示词名称已存在")
             prompt.name = payload.name
         if payload.description is not None:
             prompt.description = payload.description
@@ -83,7 +83,7 @@ class PromptService:
         unknown = sorted(used - declared)
         if unknown:
             raise ValidationError(
-                f"Prompt uses undeclared placeholders: {', '.join(unknown)}",
+                f"提示词使用了未声明的占位符：{', '.join(unknown)}",
                 details={"unknown_placeholders": unknown},
             )
         version_number = await self.repo.next_version_number(prompt_id)
@@ -116,20 +116,20 @@ class PromptService:
         if version_id:
             version = await self.repo.get_version(version_id)
             if version is None or version.prompt_id != prompt_id:
-                raise NotFoundError("Prompt version not found")
+                raise NotFoundError("提示词版本不存在")
         else:
             if prompt.current_version == 0:
-                raise ValidationError("Prompt has no published version")
+                raise ValidationError("提示词没有已发布的版本")
             version = await self.repo.get_version_by_number(prompt_id, prompt.current_version)
             if version is None:
-                raise ValidationError("Prompt has no published version")
+                raise ValidationError("提示词没有已发布的版本")
         definition = [PromptVariable.model_validate(item) for item in (version.variables or [])]
         provided = dict(variables or {})
         declared = {variable.name: variable for variable in definition}
         unknown = sorted(set(provided) - set(declared))
         if unknown:
             raise ValidationError(
-                f"Unknown prompt variables: {', '.join(unknown)}",
+                f"未知的提示词变量：{', '.join(unknown)}",
                 details={"unknown_variables": unknown},
             )
         used = extract_placeholders(
@@ -142,7 +142,7 @@ class PromptService:
         )
         if missing:
             raise ValidationError(
-                f"Missing required prompt variables: {', '.join(missing)}",
+                f"缺少必填的提示词变量：{', '.join(missing)}",
                 details={"missing_variables": missing},
             )
         values: dict[str, str] = {}
@@ -165,7 +165,7 @@ class PromptService:
     async def _get_prompt_or_404(self, prompt_id: str) -> Prompt:
         prompt = await self.repo.get_prompt(prompt_id)
         if prompt is None:
-            raise NotFoundError("Prompt not found")
+            raise NotFoundError("提示词不存在")
         return prompt
 
     def _version_out(self, version: PromptVersion) -> PromptVersionOut:

@@ -263,10 +263,34 @@ async def create_file_root(
 
 @file_roots_router.get("/file-roots", response_model=list[FileRootOut])
 async def list_file_roots(
+    owner_id: str | None = Query(default=None),
     user: UserContext = Depends(require_permission("agents:write")),
     service: WorkspaceService = Depends(get_workspace_service),
 ):
-    return await service.list_roots(user)
+    return await service.list_roots(user, owner_id=owner_id)
+
+
+@file_roots_router.get(
+    "/file-roots/{root_id}/entries", response_model=list[FileRootEntryOut]
+)
+async def list_root_entries(
+    root_id: str,
+    path: str | None = Query(default=None),
+    user: UserContext = Depends(require_permission("agents:write")),
+    service: WorkspaceService = Depends(get_workspace_service),
+):
+    return await service.list_root_entries(user, root_id, path=path)
+
+
+@file_roots_router.get("/file-roots/{root_id}/content")
+async def root_file_content(
+    root_id: str,
+    path: str = Query(...),
+    user: UserContext = Depends(require_permission("agents:write")),
+    service: WorkspaceService = Depends(get_workspace_service),
+):
+    target = await service.root_file_path(user, root_id, path=path)
+    return FileResponse(target, filename=target.name)
 
 
 @file_roots_router.post(

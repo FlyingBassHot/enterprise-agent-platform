@@ -36,8 +36,6 @@ import type {
   ApprovalInfo,
   ArtifactInfo,
   AuditLogInfo,
-  AuditRulesResponse,
-  AuditReportResponse,
   KnowledgeBaseInfo,
   KnowledgeDocumentInfo,
   KnowledgeDocumentChunk,
@@ -103,8 +101,6 @@ export const agentsApi = {
     client.post<AgentValidation>(`/agents/${id}/validate`).then((r) => r.data),
   publish: (id: string, payload?: AgentPublishOptions) =>
     client.post<AgentInfo>(`/agents/${id}/publish`, payload || {}).then((r) => r.data),
-  unpublish: (id: string) =>
-    client.post<AgentInfo>(`/agents/${id}/unpublish`).then((r) => r.data),
   disable: (id: string) => client.post<AgentInfo>(`/agents/${id}/disable`).then((r) => r.data),
   access: (id: string) =>
     client.get<AgentAccessInfo[]>(`/agents/${id}/access`).then((r) => r.data),
@@ -375,15 +371,31 @@ export const workspaceApi = {
 }
 
 export const fileRootsApi = {
-  list: () => client.get<FileRootInfo[]>('/file-roots').then((r) => r.data),
+  list: (ownerId?: string) =>
+    client
+      .get<FileRootInfo[]>('/file-roots', {
+        params: ownerId ? { owner_id: ownerId } : undefined,
+      })
+      .then((r) => r.data),
   browse: (path?: string) =>
     client
       .get<DirectoryListing>('/file-system/directories', { params: { path } })
       .then((r) => r.data),
-  registerPath: (payload: { path: string; name?: string }) =>
+  registerPath: (payload: { path: string; name?: string; owner_id?: string }) =>
     client.post<FileRootInfo>('/file-roots/register', payload).then((r) => r.data),
-  create: (payload: { name: string; description?: string }) =>
+  create: (payload: { name: string; description?: string; owner_id?: string }) =>
     client.post<FileRootInfo>('/file-roots', payload).then((r) => r.data),
+  entries: (rootId: string, path = '') =>
+    client
+      .get<FileRootEntry[]>(`/file-roots/${rootId}/entries`, { params: { path } })
+      .then((r) => r.data),
+  downloadFile: (rootId: string, path: string) =>
+    client
+      .get<Blob>(`/file-roots/${rootId}/content`, {
+        params: { path },
+        responseType: 'blob',
+      })
+      .then((r) => r.data),
   grants: (rootId: string) =>
     client.get<FileRootGrant[]>(`/file-roots/${rootId}/permissions`).then((r) => r.data),
   grant: (rootId: string, payload: { agent_id: string; permission: FileRootPermission }) =>
@@ -426,16 +438,6 @@ export const artifactsApi = {
       .get<ArtifactInfo[]>(`/conversations/${conversationId}/artifacts`)
       .then((r) => r.data),
   downloadUrl: (id: string) => `/api/v1/artifacts/${id}/download`,
-}
-
-export const auditApi = {
-  rules: () => client.get<AuditRulesResponse>('/audit/rules').then((r) => r.data),
-  report: (payload: {
-    artifact_id: string
-    options?: Record<string, unknown>
-    max_anomalies?: number
-  }) => client.post<AuditReportResponse>('/audit/report', payload).then((r) => r.data),
-  sampleUrl: '/api/v1/audit/sample-file',
 }
 
 export const knowledgeApi = {

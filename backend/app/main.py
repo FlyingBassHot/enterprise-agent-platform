@@ -12,7 +12,6 @@ from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import RequestContextMiddleware, configure_logging, get_logger
 from app.core.rate_limit import RateLimitMiddleware
-from app.domain_plugins.audit import register as register_audit_plugin
 from app.infrastructure.database.session import check_database, get_session_factory, init_db
 from app.modules.execution.service import (
     ExecutionService,
@@ -46,7 +45,6 @@ async def lifespan(app: FastAPI):
         service = PermissionService(db)
         await service.ensure_seed()
         register_builtin_tools()
-        register_audit_plugin()
         await ToolService(db).sync_native()
         seeded_workflow = await seed_deep_research_template(WorkflowService(db))
         if seeded_workflow:
@@ -61,7 +59,7 @@ async def lifespan(app: FastAPI):
                 await service.bootstrap_admin(
                     settings.bootstrap_admin_username,
                     settings.bootstrap_admin_password,
-                    display_name="Administrator",
+                    display_name="管理员",
                 )
                 logger.info("bootstrap admin created")
         recovered = await ExecutionService(db).recover_stale_executions()

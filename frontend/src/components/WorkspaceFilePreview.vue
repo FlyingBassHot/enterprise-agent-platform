@@ -73,7 +73,7 @@ function describeError(value: unknown): string {
     const detail = payload.response?.data?.detail
     if (typeof detail === 'string' && detail) return detail
   }
-  if (value instanceof Error && value.message) return value.message
+  if (value instanceof Error && /[\u4e00-\u9fff]/.test(value.message)) return value.message
   return '请求失败'
 }
 

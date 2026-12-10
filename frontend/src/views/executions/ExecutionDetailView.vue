@@ -282,7 +282,7 @@ function describeError(value: unknown): string {
     const response = (value as { response?: { data?: { message?: string } } }).response
     if (response?.data?.message) return response.data.message
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 function delay(ms: number): Promise<void> {
@@ -762,7 +762,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div v-if="detail.workflow_id" class="meta-item">
-            <span class="meta-label">Workflow ID</span>
+            <span class="meta-label">工作流 ID</span>
             <div class="meta-value mono">
               {{ detail.workflow_id }}
               <el-button link size="small" @click="copyText(detail.workflow_id)">
@@ -783,7 +783,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="meta-item">
-            <span class="meta-label">Trace ID</span>
+            <span class="meta-label">追踪 ID</span>
             <div class="meta-value mono">
               {{ detail.trace_id || '-' }}
               <el-button

@@ -58,7 +58,6 @@ COPY backend/app ./app
 COPY backend/migrations ./migrations
 COPY backend/alembic.ini ./
 COPY backend/scripts ./scripts
-COPY backend/seed ./seed
 COPY backend/entrypoint.sh ./
 COPY builtin_skills ./builtin_skills
 

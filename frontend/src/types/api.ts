@@ -141,6 +141,7 @@ export interface ModelConfig {
   model_name: string
   params: ModelParams
   capabilities: ModelCapabilities
+  roles: RagModelRoleName[]
   enabled: boolean
   is_default: boolean
   description: string
@@ -322,6 +323,7 @@ export interface FileRootInfo {
   name: string
   description: string
   owner_id: string
+  kind?: 'shared' | 'personal'
   created_at: string
   updated_at: string
 }
@@ -576,21 +578,6 @@ export interface ArtifactInfo {
   created_at: string
 }
 
-export interface AuditRuleInfo {
-  rule: string
-  name: string
-  description: string
-  severity: string
-  default_options: Record<string, unknown>
-}
-
-export interface AuditRulesResponse {
-  total: number
-  rules: AuditRuleInfo[]
-  sample_file_available: boolean
-  sample_labels_available: boolean
-}
-
 export interface ToolCallRecord {
   id: string
   tool_id: string | null
@@ -604,13 +591,6 @@ export interface ToolCallRecord {
   error: string | null
   duration_ms: number
   created_at: string
-}
-
-export interface AuditReportResponse {
-  format: string
-  markdown: string
-  truncated: boolean
-  summary: Record<string, unknown>
 }
 
 export interface KnowledgeBaseInfo {

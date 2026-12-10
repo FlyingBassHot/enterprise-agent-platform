@@ -93,7 +93,7 @@ def _validate_selected(values: list[str] | tuple[str, ...] | None) -> tuple[str,
     for value in values:
         name = (value or "").strip()
         if not name or not SKILL_NAME_PATTERN.match(name):
-            raise SourceParseError(f"Invalid skill name for --skill: {value!r}")
+            raise SourceParseError(f"--skill 的技能名称无效：{value!r}")
         if name not in result:
             result.append(name)
     return tuple(result)
@@ -102,23 +102,23 @@ def _validate_selected(values: list[str] | tuple[str, ...] | None) -> tuple[str,
 def parse_command(command: str) -> SourceSpec:
     raw = (command or "").strip()
     if not raw:
-        raise SourceParseError("Command is empty")
+        raise SourceParseError("命令不能为空")
     if any(char in raw for char in SHELL_META):
-        raise SourceParseError("Shell operators and control characters are not allowed")
+        raise SourceParseError("不允许使用 Shell 运算符和控制字符")
     try:
         tokens = shlex.split(raw, posix=True)
     except ValueError as exc:
-        raise SourceParseError(f"Invalid command quoting: {exc}") from exc
+        raise SourceParseError(f"命令引号无效：{exc}") from exc
     prefix = None
     for candidate in ALLOWED_COMMAND_PREFIXES:
         if tuple(tokens[: len(candidate)]) == candidate:
             prefix = candidate
             break
     if prefix is None:
-        raise SourceParseError("Only 'npx skills add ...' commands are accepted")
+        raise SourceParseError("仅接受 'npx skills add ...' 命令")
     rest = tokens[len(prefix) :]
     if not rest:
-        raise SourceParseError("Command is missing a repository target")
+        raise SourceParseError("命令缺少仓库目标")
     target: str | None = None
     selected: list[str] = []
     ref: str | None = None
@@ -128,7 +128,7 @@ def parse_command(command: str) -> SourceSpec:
         token = rest[index]
         if token in {"--skill", "--ref", "--subpath"}:
             if index + 1 >= len(rest):
-                raise SourceParseError(f"{token} requires a value")
+                raise SourceParseError(f"{token} 需要一个值")
             value = rest[index + 1]
             if token == "--skill":
                 selected.append(value)
@@ -141,7 +141,7 @@ def parse_command(command: str) -> SourceSpec:
         if token.startswith("--skill=") or token.startswith("--ref=") or token.startswith("--subpath="):
             key, _, value = token.partition("=")
             if not value:
-                raise SourceParseError(f"{key} requires a value")
+                raise SourceParseError(f"{key} 需要一个值")
             if key == "--skill":
                 selected.append(value)
             elif key == "--ref":
@@ -151,13 +151,13 @@ def parse_command(command: str) -> SourceSpec:
             index += 1
             continue
         if token.startswith("-"):
-            raise SourceParseError(f"Unknown option: {token}")
+            raise SourceParseError(f"未知选项：{token}")
         if target is not None:
-            raise SourceParseError("Command contains more than one target")
+            raise SourceParseError("命令包含多个目标")
         target = token
         index += 1
     if target is None:
-        raise SourceParseError("Command is missing a repository target")
+        raise SourceParseError("命令缺少仓库目标")
     spec = parse_address(target, ref=ref, subpath=subpath, selected=selected)
     return SourceSpec(**{**spec.__dict__, "command": raw})
 
@@ -173,7 +173,7 @@ def parse_address(
 ) -> SourceSpec:
     raw = (address or "").strip()
     if not raw:
-        raise SourceParseError("Source address is empty")
+        raise SourceParseError("来源地址不能为空")
     if source_type == "zip":
         return SourceSpec(
             source_type="zip",
@@ -182,9 +182,9 @@ def parse_address(
             filename=filename,
         )
     if source_type != "github":
-        raise SourceParseError(f"Unsupported source type: {source_type}")
+        raise SourceParseError(f"不支持的来源类型：{source_type}")
     if ref is not None and ref and not REF_PATTERN.match(ref):
-        raise SourceParseError(f"Invalid git ref: {ref!r}")
+        raise SourceParseError(f"无效的 git ref：{ref!r}")
     if subpath is not None and subpath:
         subpath = validate_relative_path(subpath)
     parsed = urllib.parse.urlparse(raw)
@@ -192,15 +192,15 @@ def parse_address(
     tree_kind = None
     if parsed.scheme or parsed.netloc:
         if parsed.scheme != "https" or (parsed.hostname or "").lower() not in GITHUB_HOSTS:
-            raise SourceParseError("Only public https://github.com URLs are supported")
+            raise SourceParseError("仅支持公开的 https://github.com URL")
         parts = [part for part in parsed.path.split("/") if part]
         if len(parts) < 2:
-            raise SourceParseError("GitHub URL must contain owner and repository")
+            raise SourceParseError("GitHub URL 必须包含所有者和仓库")
         owner, repo = parts[0], parts[1].removesuffix(".git")
         if len(parts) > 2:
             kind = parts[2]
             if kind not in {"tree", "blob"} or len(parts) < 4:
-                raise SourceParseError("Unsupported GitHub URL path")
+                raise SourceParseError("不支持的 GitHub URL 路径")
             tree_kind = kind
             tree_path = "/".join(parts[3:])
             origin = f"https://github.com/{owner}/{repo}"
@@ -208,11 +208,11 @@ def parse_address(
             origin = f"https://github.com/{owner}/{repo}"
     else:
         if not REPO_PATTERN.match(raw):
-            raise SourceParseError("Repository must look like owner/repo")
+            raise SourceParseError("仓库必须形如 owner/repo")
         owner, repo = raw.split("/", 1)
         origin = f"https://github.com/{owner}/{repo}"
     if tree_kind == "blob" and not (tree_path or "").endswith("SKILL.md"):
-        raise SourceParseError("GitHub blob URLs must point at a SKILL.md file")
+        raise SourceParseError("GitHub blob URL 必须指向 SKILL.md 文件")
     return SourceSpec(
         source_type="github",
         repository=f"{owner}/{repo}",
@@ -245,13 +245,13 @@ def assert_public_host(host: str, *, allow_benchmark: bool = False) -> None:
 
     host = (host or "").strip().lower()
     if not host:
-        raise SourceParseError("Source host is empty")
+        raise SourceParseError("来源主机不能为空")
     try:
         infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     except OSError as exc:
-        raise SourceParseError(f"Cannot resolve source host {host!r}: {exc}") from exc
+        raise SourceParseError(f"无法解析来源主机 {host!r}：{exc}") from exc
     if not infos:
-        raise SourceParseError(f"Cannot resolve source host {host!r}")
+        raise SourceParseError(f"无法解析来源主机 {host!r}")
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
         if allow_benchmark and ip in BENCHMARK_NET:
@@ -264,14 +264,14 @@ def assert_public_host(host: str, *, allow_benchmark: bool = False) -> None:
             or ip.is_reserved
             or ip.is_unspecified
         ):
-            raise SourceParseError(f"Source host {host!r} resolves to a non-public address")
+            raise SourceParseError(f"来源主机 {host!r} 解析为非公网地址")
 
 
 def assert_provider_host(host: str) -> None:
     """Fixed GitHub provider hosts only; tolerates fake-IP proxy DNS."""
 
     if (host or "").lower() not in GITHUB_HOSTS | {"api.github.com", "codeload.github.com"}:
-        raise SourceParseError(f"Blocked provider host: {host!r}")
+        raise SourceParseError(f"已阻止的服务商主机：{host!r}")
     assert_public_host(host, allow_benchmark=True)
 
 
@@ -286,10 +286,10 @@ class GitHubProvider:
 
     async def resolve(self, spec: SourceSpec) -> ResolvedSource:
         if spec.source_type != "github":
-            raise SourceParseError("GitHubProvider only accepts github sources")
+            raise SourceParseError("GitHubProvider 仅接受 github 来源")
         repository = spec.repository
         if not REPO_PATTERN.match(repository):
-            raise SourceParseError("Invalid GitHub repository")
+            raise SourceParseError("无效的 GitHub 仓库")
         ref = spec.ref
         subpath = spec.subpath
         if spec.tree_path:
@@ -326,14 +326,14 @@ class GitHubProvider:
         repository = resolved.spec.repository
         sha = resolved.commit_sha
         if not SHA_PATTERN.match(sha):
-            raise SourceParseError("Resolved commit SHA is invalid")
+            raise SourceParseError("解析出的提交 SHA 无效")
         owner, repo = repository.split("/", 1)
         cache_dir = (
             self.store.root
             / "cache"
             / "github"
-            / safe_component(owner, what="owner")
-            / safe_component(repo, what="repository")
+            / safe_component(owner, what="所有者")
+            / safe_component(repo, what="仓库")
         )
         cache_dir.mkdir(parents=True, exist_ok=True)
         archive_path = cache_dir / f"{sha}.tar.gz"
@@ -365,7 +365,7 @@ class GitHubProvider:
     async def _resolve_tree_ref(self, repository: str, tree_path: str) -> tuple[str, str]:
         segments = [segment for segment in tree_path.strip("/").split("/") if segment]
         if not segments:
-            raise SourceParseError("GitHub tree URL is missing a ref")
+            raise SourceParseError("GitHub tree URL 缺少 ref")
         # Branch names may contain slashes: try the longest valid ref first and
         # let the remainder become the subpath.
         for index in range(len(segments), 0, -1):
@@ -376,8 +376,7 @@ class GitHubProvider:
                 continue
             return candidate, "/".join(segments[index:])
         raise SourceParseError(
-            "Cannot resolve the tree/blob URL ref; pass ref and subpath explicitly "
-            "when a branch name contains '/'"
+            "无法解析 tree/blob URL 的 ref；当分支名包含 '/' 时，请显式传入 ref 和子路径"
         )
 
     async def _get_json(self, url: str) -> dict[str, Any]:
@@ -386,7 +385,7 @@ class GitHubProvider:
             "api.github.com",
             "codeload.github.com",
         }:
-            raise SourceParseError("Blocked non-GitHub provider URL")
+            raise SourceParseError("已阻止非 GitHub 服务商 URL")
         assert_provider_host(parsed.hostname or "")
         async with httpx.AsyncClient(
             timeout=get_settings().skill_download_timeout_seconds,
@@ -399,20 +398,20 @@ class GitHubProvider:
             response = await client.get(url)
         if response.status_code != 200:
             raise SourceParseError(
-                f"GitHub API request failed ({response.status_code}) for {parsed.path}"
+                f"GitHub API 请求失败（{response.status_code}）：{parsed.path}"
             )
         try:
             payload = response.json()
         except ValueError as exc:
-            raise SourceParseError("GitHub API returned invalid JSON") from exc
+            raise SourceParseError("GitHub API 返回了无效的 JSON") from exc
         if not isinstance(payload, dict) or not payload.get("sha"):
-            raise SourceParseError("GitHub API response is missing a commit SHA")
+            raise SourceParseError("GitHub API 响应缺少提交 SHA")
         return payload
 
     async def _download_bytes(self, url: str, max_bytes: int) -> bytes:
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme != "https" or (parsed.hostname or "").lower() != "codeload.github.com":
-            raise SourceParseError("Blocked non-GitHub archive URL")
+            raise SourceParseError("已阻止非 GitHub 归档 URL")
         assert_provider_host(parsed.hostname or "")
         chunks: list[bytes] = []
         size = 0
@@ -424,17 +423,17 @@ class GitHubProvider:
             async with client.stream("GET", url) as response:
                 if response.status_code != 200:
                     raise SourceParseError(
-                        f"GitHub archive download failed ({response.status_code})"
+                        f"GitHub 归档下载失败（{response.status_code}）"
                     )
                 async for chunk in response.aiter_bytes():
                     size += len(chunk)
                     if size > max_bytes:
                         raise SourceParseError(
-                            f"Skill archive exceeds the {max_bytes // (1024 * 1024)} MB limit"
+                            f"技能归档超过 {max_bytes // (1024 * 1024)} MB 限制"
                         )
                     chunks.append(chunk)
         if not chunks:
-            raise SourceParseError("GitHub archive is empty")
+            raise SourceParseError("GitHub 归档为空")
         return b"".join(chunks)
 
 
@@ -448,7 +447,7 @@ def detect_risks(files: list[tuple[str, bytes]], instructions: str) -> list[dict
             {
                 "code": "contains_scripts",
                 "level": "medium",
-                "message": f"Package contains scripts ({len(scripts)}); scripts are never executed automatically",
+                "message": f"技能包包含脚本（{len(scripts)} 个）；脚本不会被自动执行",
             }
         )
     lowered = instructions.casefold()
@@ -464,6 +463,13 @@ def detect_risks(files: list[tuple[str, bytes]], instructions: str) -> list[dict
         "secrets": ("openai_api_key", "aws_secret", "anthropic_api_key", "private key"),
         "network_access": ("http://", "https://"),
     }
+    labels = {
+        "shell_commands": "Shell 命令",
+        "code_execution": "代码执行",
+        "prompt_injection": "提示词注入",
+        "secrets": "敏感凭据",
+        "network_access": "网络访问",
+    }
     for code, needles in patterns.items():
         if any(needle in lowered for needle in needles):
             level = "high" if code in {"code_execution", "prompt_injection", "secrets"} else "medium"
@@ -471,7 +477,7 @@ def detect_risks(files: list[tuple[str, bytes]], instructions: str) -> list[dict
                 {
                     "code": code,
                     "level": level,
-                    "message": f"Instructions mention {code.replace('_', ' ')}; review before enabling",
+                    "message": f"指令中提到了{labels[code]}相关内容；启用前请先审查",
                 }
             )
     return risks

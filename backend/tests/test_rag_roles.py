@@ -77,6 +77,7 @@ async def _config(
     model_name: str = "mock-agent",
     capabilities: dict | None = None,
     extra: dict | None = None,
+    roles: list[str] | None = None,
     is_default: bool = False,
 ) -> str:
     response = await client.post(
@@ -88,6 +89,7 @@ async def _config(
             "model_name": model_name,
             "capabilities": capabilities or {},
             "extra": extra or {},
+            "roles": roles or ["chat"],
             "is_default": is_default,
         },
     )
@@ -133,7 +135,11 @@ async def test_vision_requires_vision_capability(
     assert rejected.status_code == 422, rejected.text
 
     vision_config = await _config(
-        client, admin, provider_id, capabilities={"supports_vision": True}
+        client,
+        admin,
+        provider_id,
+        capabilities={"supports_vision": True},
+        roles=["vision"],
     )
     accepted = await client.put(
         f"{ROLES_API}/{ROLE_VISION}", headers=admin, json={"config_id": vision_config}
@@ -153,8 +159,20 @@ async def test_embedding_dimensions_and_unknown_bindings(
 ) -> None:
     provider_id = await _provider(client, admin)
     config_id = await _config(
-        client, admin, provider_id, extra={"embedding_dimensions": 8}
+        client,
+        admin,
+        provider_id,
+        extra={"embedding_dimensions": 8},
+        roles=["embedding"],
     )
+    not_declared = await _config(client, admin, provider_id)
+    rejected = await client.put(
+        f"{ROLES_API}/{ROLE_EMBEDDING}",
+        headers=admin,
+        json={"config_id": not_declared},
+    )
+    assert rejected.status_code == 422, rejected.text
+
     bound = await client.put(
         f"{ROLES_API}/{ROLE_EMBEDDING}", headers=admin, json={"config_id": config_id}
     )
@@ -208,7 +226,9 @@ async def test_probes_use_synthetic_input_and_never_leak_keys(
     assert chat_probe.status_code == 200, chat_probe.text
     assert chat_probe.json()["ok"] is True
 
-    rerank_config = await _config(client, admin, provider_id)
+    rerank_config = await _config(
+        client, admin, provider_id, roles=["reranker"]
+    )
     await client.put(
         f"{ROLES_API}/{ROLE_RERANKER}", headers=admin, json={"config_id": rerank_config}
     )
@@ -228,6 +248,7 @@ async def test_probes_use_synthetic_input_and_never_leak_keys(
         embedding_provider,
         model_name="text-embedding-test",
         extra={"embedding_dimensions": 4},
+        roles=["embedding"],
     )
     await client.put(
         f"{ROLES_API}/{ROLE_EMBEDDING}",
@@ -262,7 +283,7 @@ async def test_probes_use_synthetic_input_and_never_leak_keys(
         )
         mismatch = await service.probe(ROLE_EMBEDDING)
     assert mismatch["ok"] is False
-    assert "dimension mismatch" in mismatch["message"]
+    assert "维度不一致" in mismatch["message"]
 
     roles_payload = await client.get(ROLES_API, headers=admin)
     assert secret not in roles_payload.text
@@ -284,6 +305,7 @@ async def test_rerank_probe_speaks_dashscope_when_configured(
         provider_id,
         model_name="qwen3.7-text-rerank",
         extra={"rerank_style": "dashscope"},
+        roles=["reranker"],
     )
     bound = await client.put(
         f"{ROLES_API}/{ROLE_RERANKER}", headers=admin, json={"config_id": config_id}

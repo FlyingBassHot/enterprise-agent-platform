@@ -196,7 +196,7 @@ async def test_disabled_model_config_override_is_rejected(
         json={"agent_id": agent_id, "input": "hello", "model_config_id": override_id},
     )
     assert response.status_code == 422, response.text
-    assert "disabled" in response.text
+    assert "已停用" in response.text
     assert model.stream_config_ids == []
 
 
@@ -216,7 +216,7 @@ async def test_nonexistent_model_config_override_is_rejected(
         },
     )
     assert response.status_code == 404, response.text
-    assert "not found" in response.text.lower()
+    assert "不存在" in response.text
     assert model.stream_config_ids == []
 
 
@@ -234,7 +234,7 @@ async def test_workflow_only_execution_rejects_override(
         },
     )
     assert response.status_code == 422, response.text
-    assert "only allowed for agent executions" in response.text
+    assert "仅允许用于 Agent 执行" in response.text
 
 
 @pytest.mark.parametrize("mode", ["workflow", "hybrid"])
@@ -257,4 +257,4 @@ async def test_non_agent_mode_snapshot_rejects_override(
         },
     )
     assert response.status_code == 422, response.text
-    assert "agent-mode executions" in response.text
+    assert "仅允许用于 Agent 模式执行" in response.text

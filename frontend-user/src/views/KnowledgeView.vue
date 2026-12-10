@@ -149,12 +149,16 @@ const editDocument = ref<KnowledgeDocument | null>(null)
 const editContent = ref('')
 const editSaving = ref(false)
 
+const PREVIEW_WARNING_LABELS: Record<string, string> = {
+  parsed_preview_missing: '未找到已解析的预览内容，请重新解析文档。',
+  preview_generated_from_chunks: '解析 Markdown 缺失，当前预览由切片拼接生成。',
+  preview_unavailable: '预览暂不可用，请稍后重试。',
+}
+
 const previewWarning = computed(() => {
   const warning = preview.value?.warnings[0]
   if (!warning) return ''
-  return warning === 'preview_generated_from_chunks'
-    ? '解析 Markdown 缺失，当前预览由切片拼接生成。'
-    : warning
+  return PREVIEW_WARNING_LABELS[warning] || '预览存在异常。'
 })
 
 const tags = computed(() => {

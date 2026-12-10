@@ -226,7 +226,7 @@ def parse_query_plan(raw: str, *, question: str, maximum: int) -> list[str]:
 
     text = (raw or "").strip()
     if not text:
-        raise ValueError("the planner returned an empty response")
+        raise ValueError("规划器返回了空响应")
 
     queries: list[str] = []
     payload = _load_json_payload(text)
@@ -259,7 +259,7 @@ def parse_query_plan(raw: str, *, question: str, maximum: int) -> list[str]:
         cleaned.append(question.strip()[:_MAX_QUERY_CHARS])
     if len(cleaned) < MIN_QUERIES:
         raise ValueError(
-            f"could not plan at least {MIN_QUERIES} distinct search queries"
+            f"无法规划出至少 {MIN_QUERIES} 条不同的检索查询"
         )
     return cleaned[:maximum]
 

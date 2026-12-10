@@ -39,7 +39,7 @@ def safe_segment(value: str, *, fallback: str = "file", max_length: int = _MAX_S
 def safe_owner(owner_id: str) -> str:
     value = (owner_id or "").strip()
     if not _USER_SEGMENT.fullmatch(value):
-        raise ValueError("invalid owner_id for storage layout")
+        raise ValueError("存储布局中的 owner_id 无效")
     return value
 
 
@@ -47,14 +47,14 @@ def validate_key(key: str) -> str:
     """Validate a storage key and return its normalized POSIX form."""
 
     if not isinstance(key, str) or not key or "\x00" in key:
-        raise ValueError("invalid storage key")
+        raise ValueError("存储键无效")
     if len(key) > _MAX_KEY:
-        raise ValueError("storage key is too long")
+        raise ValueError("存储键过长")
     if "\\" in key or key.startswith("/") or re.match(r"^[A-Za-z]:", key):
-        raise ValueError("storage key must be a relative POSIX path")
+        raise ValueError("存储键必须是相对 POSIX 路径")
     parts = PurePosixPath(key).parts
     if not parts or any(part in {"", ".", ".."} for part in parts):
-        raise ValueError("storage key contains an unsafe path segment")
+        raise ValueError("存储键包含不安全的路径片段")
     return PurePosixPath(*parts).as_posix()
 
 
@@ -77,7 +77,7 @@ def user_profile_key(owner_id: str) -> str:
 def object_key(owner_id: str, sha256: str, extension: str = "") -> str:
     digest = (sha256 or "").lower()
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
-        raise ValueError("invalid content digest")
+        raise ValueError("内容摘要无效")
     raw_suffix = (extension or "").lstrip(".").lower()
     suffix = f".{_UNSAFE.sub('', raw_suffix)[:16]}" if raw_suffix else ""
     return _join(
@@ -177,7 +177,7 @@ def assert_no_symlink(root: Path, key: str, *, owner_id: str | None = None) -> P
     for part in PurePosixPath(normalized).parts:
         current = current / part
         if current.is_symlink():
-            raise ValueError("storage path traverses a symlink")
+            raise ValueError("存储路径经过符号链接")
         if not current.exists():
             # Later components do not exist yet; they will be created by the
             # storage backend and cannot already be symlinks.
@@ -187,11 +187,11 @@ def assert_no_symlink(root: Path, key: str, *, owner_id: str | None = None) -> P
     try:
         relative = path.relative_to(root)
     except ValueError as exc:
-        raise ValueError("storage key escapes the storage root") from exc
+        raise ValueError("存储键逃逸出存储根目录") from exc
     if expected_owner is not None:
         parts = relative.parts
         if len(parts) < 3 or parts[0] != "users" or parts[1] != expected_owner:
-            raise ValueError("storage key crosses a user boundary")
+            raise ValueError("存储键跨越了用户边界")
     return path
 
 

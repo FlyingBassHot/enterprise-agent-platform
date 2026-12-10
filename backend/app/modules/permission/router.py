@@ -44,10 +44,10 @@ async def bootstrap(
     if settings.bootstrap_token:
         supplied = payload.token or ""
         if not hmac.compare_digest(supplied, settings.bootstrap_token):
-            raise PermissionDeniedError("Invalid bootstrap token")
+            raise PermissionDeniedError("引导令牌无效")
     elif settings.env not in {"dev", "test"}:
         raise PermissionDeniedError(
-            "Bootstrap requires APP_BOOTSTRAP_TOKEN outside dev/test"
+            "非 dev/test 环境下引导需要配置 APP_BOOTSTRAP_TOKEN"
         )
     service = PermissionService(db)
     user = await service.bootstrap_admin(
@@ -116,7 +116,7 @@ async def me(user: UserContext = Depends(get_current_user), db: AsyncSession = D
     if row is None:
         from app.core.exceptions import NotFoundError
 
-        raise NotFoundError("User not found")
+        raise NotFoundError("用户不存在")
     return await service.user_out(row)
 
 

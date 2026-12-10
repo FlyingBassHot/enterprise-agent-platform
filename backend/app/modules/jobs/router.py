@@ -80,7 +80,7 @@ async def retry_job(
 def _purpose(value: str) -> str:
     reason = value.strip()
     if not reason:
-        raise ValidationError("purpose is required for admin job access")
+        raise ValidationError("管理员访问作业时必须填写 purpose")
     return reason
 
 

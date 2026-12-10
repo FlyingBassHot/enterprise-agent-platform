@@ -99,7 +99,7 @@ async def read_artifact_tool(arguments: dict[str, Any], ctx: ToolContext) -> dic
                 parse_document, filename, data, info.content_type
             )
         except DocumentParseError as exc:
-            raise ToolError(f"Failed to parse {filename}: {exc}") from exc
+            raise ToolError(f"解析 {filename} 失败：{exc}") from exc
         text = parsed.text
         result.update(
             content=text[:limit],

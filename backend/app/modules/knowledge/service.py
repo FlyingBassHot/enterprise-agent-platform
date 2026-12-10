@@ -85,9 +85,9 @@ def _parse_metadata(raw: str | dict[str, Any] | None) -> dict[str, Any]:
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise ValidationError("metadata must be valid JSON") from exc
+            raise ValidationError("metadata 必须是合法的 JSON") from exc
     if not isinstance(payload, dict):
-        raise ValidationError("metadata must be a JSON object")
+        raise ValidationError("metadata 必须是 JSON 对象")
     return {str(key): value for key, value in payload.items()}
 
 
@@ -218,12 +218,12 @@ class KnowledgeService(KnowledgeGateway):
         if base_id:
             base = await self.repo.get_base(base_id)
             if base is None:
-                raise NotFoundError("Knowledge base not found")
+                raise NotFoundError("知识库不存在")
         else:
             base = await self.personal_base(actor)
         if not self._is_personal_owner(actor, base):
             raise PermissionDeniedError(
-                "Only your personal knowledge base is available"
+                "只能访问你的个人知识库"
             )
         if base.status != "active":
             base.status = "active"
@@ -234,7 +234,7 @@ class KnowledgeService(KnowledgeGateway):
     async def _load_document(self, document_id: str) -> Document:
         document = await self.repo.get_document(document_id)
         if document is None or document.status == "deleted":
-            raise NotFoundError("Document not found")
+            raise NotFoundError("文档不存在")
         return document
 
     async def _require_document_read(
@@ -243,9 +243,9 @@ class KnowledgeService(KnowledgeGateway):
         document = await self._load_document(document_id)
         base = await self.repo.get_base(document.knowledge_base_id)
         if base is None:
-            raise NotFoundError("Knowledge base not found")
+            raise NotFoundError("知识库不存在")
         if not self._is_personal_owner(actor, base) or document.owner_id != actor.user_id:
-            raise PermissionDeniedError("You cannot access this document")
+            raise PermissionDeniedError("不能访问该文档")
         return document, base
 
     async def _require_document_write(
@@ -379,7 +379,7 @@ class KnowledgeService(KnowledgeGateway):
         data = payload.model_dump(exclude_unset=True)
         if "name" in data and data["name"] and data["name"] != base.name:
             if await self.repo.get_base_by_name_for_owner(actor.user_id, data["name"]):
-                raise ConflictError("Knowledge base name already exists")
+                raise ConflictError("知识库名称已存在")
             base.name = str(data["name"])[:120]
         if "description" in data and data["description"] is not None:
             base.description = str(data["description"])
@@ -388,7 +388,7 @@ class KnowledgeService(KnowledgeGateway):
         if "chunk_overlap" in data and data["chunk_overlap"] is not None:
             base.chunk_overlap = int(data["chunk_overlap"])
         if base.chunk_overlap >= base.chunk_size:
-            raise ValidationError("chunk_overlap must be smaller than chunk_size")
+            raise ValidationError("chunk_overlap 必须小于 chunk_size")
         base.access_scope = "private"
         base.department_id = None
         await self.db.commit()
@@ -398,7 +398,7 @@ class KnowledgeService(KnowledgeGateway):
     async def delete_base(self, actor: UserContext, base_id: str) -> None:
         base = await self._require_personal(actor, base_id)
         if base.is_personal:
-            raise ConflictError("The personal knowledge base cannot be deleted")
+            raise ConflictError("个人知识库不能删除")
 
     # ------------------------------------------------------------------- documents
 
@@ -447,20 +447,20 @@ class KnowledgeService(KnowledgeGateway):
     ) -> DocumentOut:
         filename = Path(upload.filename or "").name
         if not filename:
-            raise ValidationError("Uploaded file must have a filename")
+            raise ValidationError("上传的文件必须有文件名")
         content_type = upload.content_type or mimetypes.guess_type(filename)[0] or ""
         detect_kind(filename, content_type)
         max_bytes = self.settings.max_upload_mb * 1024 * 1024
         if upload.size is not None and upload.size > max_bytes:
             raise DocumentTooLargeError(
-                f"File exceeds the {self.settings.max_upload_mb} MB upload limit"
+                f"文件超出上传大小上限 {self.settings.max_upload_mb} MB"
             )
         data = await upload.read()
         if not data:
-            raise ValidationError("Uploaded file is empty")
+            raise ValidationError("上传的文件为空")
         if len(data) > max_bytes:
             raise DocumentTooLargeError(
-                f"File exceeds the {self.settings.max_upload_mb} MB upload limit"
+                f"文件超出上传大小上限 {self.settings.max_upload_mb} MB"
             )
         document_metadata = _parse_metadata(metadata)
         document_id = new_id()
@@ -606,13 +606,13 @@ class KnowledgeService(KnowledgeGateway):
         async with _document_lock(document.id):
             document = await self.repo.get_document(document.id)
             if document is None:
-                raise NotFoundError("Document not found")
+                raise NotFoundError("文档不存在")
             meta = dict(document.doc_metadata or {})
             self._assert_no_active_pending(meta)
             try:
                 data = await self.storage.get(document.storage_key)
             except FileNotFoundError as exc:
-                raise KnowledgeError("Stored document file is missing") from exc
+                raise KnowledgeError("存储的文档文件不存在") from exc
             target = await self._next_version(document)
             storage_key = await self._save_original(
                 owner_id=document.owner_id,
@@ -646,7 +646,7 @@ class KnowledgeService(KnowledgeGateway):
             )
             document = await self.repo.get_document(document.id)
             if document is None:
-                raise NotFoundError("Document not found")
+                raise NotFoundError("文档不存在")
             meta = dict(document.doc_metadata or {})
             document.parsed_storage_key = old_parsed
             document.parser_version = old_parser
@@ -719,17 +719,17 @@ class KnowledgeService(KnowledgeGateway):
     ) -> DocumentOut:
         text = (content or "").strip()
         if not text:
-            raise ValidationError("content_markdown must not be empty")
+            raise ValidationError("content_markdown 不能为空")
         async with _document_lock(document.id):
             document = await self.repo.get_document(document.id)
             if document is None:
-                raise NotFoundError("Document not found")
+                raise NotFoundError("文档不存在")
             meta = dict(document.doc_metadata or {})
             self._assert_no_active_pending(meta)
             current = int(meta.get("pending_version") or document.version)
             if expected_version is not None and expected_version != current:
                 raise ConflictError(
-                    "Document changed since it was loaded; refresh and retry",
+                    "文档在加载后已被修改；请刷新后重试",
                     details={
                         "expected_version": expected_version,
                         "current_version": current,
@@ -813,7 +813,7 @@ class KnowledgeService(KnowledgeGateway):
     @staticmethod
     def _assert_no_active_pending(meta: dict[str, Any]) -> None:
         if meta.get("pending_version") and meta.get("pending_status") in _ACTIVE_PENDING:
-            raise ConflictError("A new document version is already being processed")
+            raise ConflictError("新文档版本正在处理中")
 
     async def _delete_document_row(self, document: Document) -> str:
         owner_id = document.owner_id
@@ -894,7 +894,7 @@ class KnowledgeService(KnowledgeGateway):
         try:
             data = await self.storage.get(document.storage_key)
         except FileNotFoundError as exc:
-            raise KnowledgeError("Stored document file is missing") from exc
+            raise KnowledgeError("存储的文档文件不存在") from exc
         return data, document.filename, document.content_type or "application/octet-stream"
 
     async def _build_preview(self, document: Document) -> DocumentPreviewOut:
@@ -1029,7 +1029,7 @@ class KnowledgeService(KnowledgeGateway):
                 repo = KnowledgeRepository(session)
                 document = await repo.get_document(document_id)
                 if document is None or document.status == "deleted":
-                    raise NotFoundError("Document not found")
+                    raise NotFoundError("文档不存在")
                 status = document.status
                 meta = document.doc_metadata or {}
                 pending_active = meta.get("pending_status") in _ACTIVE_PENDING
@@ -1039,7 +1039,7 @@ class KnowledgeService(KnowledgeGateway):
                 return result
             if loop.time() >= deadline:
                 raise KnowledgeError(
-                    f"Document {document_id} did not finish processing within {timeout}s"
+                    f"文档 {document_id} 未在 {timeout} 秒内处理完成"
                 )
             await asyncio.sleep(0.05)
 
@@ -1132,8 +1132,8 @@ class KnowledgeService(KnowledgeGateway):
         invalid = [base_id for base_id in base_ids if base_id != personal.id]
         if invalid:
             raise ValidationError(
-                "Only your personal knowledge base can be bound "
-                f"(invalid: {', '.join(invalid)})",
+                "只能绑定你的个人知识库"
+                f"（无效：{', '.join(invalid)}）",
                 details={"invalid": invalid, "personal_base_id": personal.id},
             )
         return [await self._base_out(personal)]
@@ -1190,14 +1190,14 @@ class KnowledgeService(KnowledgeGateway):
     def _require_admin_read(actor: UserContext) -> None:
         if not actor.has(_ADMIN_READ_PERMISSION):
             raise PermissionDeniedError(
-                f"Missing permission: {_ADMIN_READ_PERMISSION}"
+                f"缺少权限：{_ADMIN_READ_PERMISSION}"
             )
 
     @staticmethod
     def _require_admin_write(actor: UserContext) -> None:
         if not actor.has(_ADMIN_WRITE_PERMISSION):
             raise PermissionDeniedError(
-                f"Missing permission: {_ADMIN_WRITE_PERMISSION}"
+                f"缺少权限：{_ADMIN_WRITE_PERMISSION}"
             )
 
     async def _audit_admin(
@@ -1301,7 +1301,7 @@ class KnowledgeService(KnowledgeGateway):
         self._require_admin_read(actor)
         base = await self.repo.get_base(base_id)
         if base is None:
-            raise NotFoundError("Knowledge base not found")
+            raise NotFoundError("知识库不存在")
         documents, total = await self.repo.list_documents_page(
             base_id=base_id, limit=limit, offset=offset
         )
@@ -1330,7 +1330,7 @@ class KnowledgeService(KnowledgeGateway):
     async def _admin_document(self, document_id: str) -> Document:
         document = await self.repo.get_document(document_id)
         if document is None or document.status == "deleted":
-            raise NotFoundError("Document not found")
+            raise NotFoundError("文档不存在")
         return document
 
     async def admin_get_document(
@@ -1519,5 +1519,5 @@ class KnowledgeService(KnowledgeGateway):
             source=source,
         )
         if stored is None or not stored.storage_key:
-            raise KnowledgeError("DocumentIngestor.save_upload returned no storage_key")
+            raise KnowledgeError("DocumentIngestor.save_upload 未返回 storage_key")
         return str(stored.storage_key)

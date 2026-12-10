@@ -84,15 +84,15 @@ def split_front_matter(text: str, *, source: str = "") -> tuple[str | None, str]
             limit = get_settings().skill_front_matter_max_kb * 1024
             if len(front.encode("utf-8")) > limit:
                 raise SkillDefinitionError(
-                    f"YAML front matter in {source or SKILL_FILENAME} exceeds {limit // 1024} KB"
+                    f"YAML front matter 超过 {limit // 1024} KB：{source or SKILL_FILENAME}"
                 )
             if front.count("*") > 50:
                 raise SkillDefinitionError(
-                    f"YAML front matter in {source or SKILL_FILENAME} has too many aliases"
+                    f"YAML front matter 别名过多：{source or SKILL_FILENAME}"
                 )
             return front, "".join(lines[index + 1 :]).lstrip("\r\n")
     raise SkillDefinitionError(
-        f"Unterminated YAML front matter in {source or SKILL_FILENAME}"
+        f"YAML front matter 未闭合：{source or SKILL_FILENAME}"
     )
 
 
@@ -100,11 +100,11 @@ def _parse_yaml_block(raw: str, *, source: str) -> dict[str, Any]:
     try:
         parsed = yaml.safe_load(raw)
     except yaml.YAMLError as exc:
-        raise SkillDefinitionError(f"Invalid YAML in {source}: {exc}") from exc
+        raise SkillDefinitionError(f"YAML 无效（{source}）：{exc}") from exc
     if parsed is None:
         return {}
     if not isinstance(parsed, dict):
-        raise SkillDefinitionError(f"Metadata in {source} must be a YAML mapping")
+        raise SkillDefinitionError(f"{source} 中的元数据必须是 YAML 映射")
     return {str(key): value for key, value in parsed.items()}
 
 
@@ -115,7 +115,7 @@ def _as_text(value: Any, *, key: str, source: str) -> str:
         return value.strip()
     if isinstance(value, int | float) and not isinstance(value, bool):
         return str(value)
-    raise SkillDefinitionError(f"Field '{key}' in {source} must be a string")
+    raise SkillDefinitionError(f"{source} 中的字段 '{key}' 必须是字符串")
 
 
 def _as_list(value: Any, *, key: str, source: str) -> list[str]:
@@ -124,14 +124,14 @@ def _as_list(value: Any, *, key: str, source: str) -> list[str]:
     items = [value] if isinstance(value, str) else value
     if not isinstance(items, list | tuple):
         raise SkillDefinitionError(
-            f"Field '{key}' in {source} must be a list of strings"
+            f"{source} 中的字段 '{key}' 必须是字符串列表"
         )
     seen: list[str] = []
     for item in items:
         text = _as_text(item, key=key, source=source)
         if not text:
             raise SkillDefinitionError(
-                f"Field '{key}' in {source} contains an empty entry"
+                f"{source} 中的字段 '{key}' 包含空项"
             )
         if text not in seen:
             seen.append(text)
@@ -151,12 +151,12 @@ def _json_safe(value: Any) -> Any:
 def _validate_name(name: str, *, source: str) -> str:
     if not name or not NAME_PATTERN.match(name):
         raise SkillDefinitionError(
-            f"Invalid skill name {name!r} in {source}; use letters, digits, '_', "
-            "'-', '.' or ':' (max 120 chars)"
+            f"{source} 中的技能名称 {name!r} 无效；请使用字母、数字、'_'、"
+            "'-'、'.' 或 ':'（最多 120 个字符）"
         )
     if name in {".", ".."} or ".." in name or "/" in name or "\\" in name:
         raise SkillDefinitionError(
-            f"Skill name {name!r} in {source} is not allowed (path traversal)"
+            f"{source} 中的技能名称 {name!r} 不允许（路径穿越）"
         )
     return name
 
@@ -165,11 +165,11 @@ def _validate_version(value: Any, *, source: str) -> str:
     if value is None:
         return "1"
     if isinstance(value, bool) or not isinstance(value, str | int | float):
-        raise SkillDefinitionError(f"Invalid skill version in {source}")
+        raise SkillDefinitionError(f"{source} 中的技能版本无效")
     version = str(value).strip()
     if not VERSION_PATTERN.match(version):
         raise SkillDefinitionError(
-            f"Invalid skill version {version!r} in {source}; expect e.g. 1, 1.0 or 1.0.0"
+            f"{source} 中的技能版本 {version!r} 无效；应形如 1、1.0 或 1.0.0"
         )
     return version
 
@@ -179,11 +179,11 @@ def load_skill(skill_file: Path, *, base: Path | None = None) -> SkillDefinition
 
     skill_file = Path(skill_file)
     if skill_file.name != SKILL_FILENAME:
-        raise SkillDefinitionError(f"Expected a {SKILL_FILENAME} file: {skill_file}")
+        raise SkillDefinitionError(f"期望 {SKILL_FILENAME} 文件：{skill_file}")
     try:
         text = skill_file.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        raise SkillDefinitionError(f"Cannot read skill file {skill_file}: {exc}") from exc
+        raise SkillDefinitionError(f"无法读取技能文件 {skill_file}：{exc}") from exc
 
     front_matter, body = split_front_matter(text, source=str(skill_file))
     raw: dict[str, Any] = {}
@@ -196,7 +196,7 @@ def load_skill(skill_file: Path, *, base: Path | None = None) -> SkillDefinition
             fallback_raw = metadata_file.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             raise SkillDefinitionError(
-                f"Cannot read skill metadata {metadata_file}: {exc}"
+                f"无法读取技能元数据 {metadata_file}：{exc}"
             ) from exc
         for key, value in _parse_yaml_block(fallback_raw, source=str(metadata_file)).items():
             if raw.get(key) is None:
@@ -206,7 +206,7 @@ def load_skill(skill_file: Path, *, base: Path | None = None) -> SkillDefinition
     name = _as_text(raw.get("name"), key="name", source=source)
     if not name:
         raise SkillDefinitionError(
-            f"Skill at {source} is missing the required 'name' field"
+            f"{source} 处的技能缺少必填的 'name' 字段"
         )
     name = _validate_name(name, source=source)
     version = _validate_version(raw.get("version"), source=source)
@@ -214,7 +214,7 @@ def load_skill(skill_file: Path, *, base: Path | None = None) -> SkillDefinition
     if metadata is None:
         metadata = {}
     if not isinstance(metadata, dict):
-        raise SkillDefinitionError(f"Field 'metadata' in {source} must be a mapping")
+        raise SkillDefinitionError(f"{source} 中的字段 'metadata' 必须是映射")
 
     relative_source = source
     if base is not None:
@@ -248,7 +248,7 @@ def scan_skills(scan_root: Path | None = None) -> list[SkillDefinition]:
     if not root.exists():
         return []
     if not root.is_dir():
-        raise SkillDefinitionError(f"Skill scan root is not a directory: {root}")
+        raise SkillDefinitionError(f"技能扫描根目录不是目录：{root}")
 
     candidates = {
         path for path in root.glob("**/skills/*/SKILL.md") if path.is_file()
@@ -262,8 +262,8 @@ def scan_skills(scan_root: Path | None = None) -> list[SkillDefinition]:
         definition = load_skill(skill_file, base=root)
         if definition.name in seen:
             raise SkillDefinitionError(
-                f"Duplicate skill name {definition.name!r}: "
-                f"{seen[definition.name]} and {skill_file}"
+                f"技能名称重复：{definition.name!r}（"
+                f"{seen[definition.name]} 和 {skill_file}）"
             )
         seen[definition.name] = skill_file
         definitions.append(definition)

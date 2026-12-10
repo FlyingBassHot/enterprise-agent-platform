@@ -93,33 +93,33 @@ async def _require_image(image: str, *, setting_name: str) -> None:
         )
     except FileNotFoundError as exc:
         raise ToolError(
-            "Docker is not installed or not on PATH. Install Docker and pull the "
-            f"sandbox image '{image}', or set APP_SANDBOX_ENABLED=false. "
-            "The sandbox never falls back to host execution."
+            "未安装 Docker 或 Docker 不在 PATH 中。请安装 Docker 并拉取"
+            f"沙箱镜像 '{image}'，或设置 APP_SANDBOX_ENABLED=false。"
+            "沙箱绝不会回退到宿主机执行。"
         ) from exc
     except OSError as exc:
         raise ToolError(
-            f"Could not start Docker while checking sandbox image '{image}': {exc}. "
-            "Ensure the Docker daemon is reachable; the sandbox never falls back "
-            "to host execution."
+            f"检查沙箱镜像 '{image}' 时无法启动 Docker：{exc}。"
+            "请确认 Docker 守护进程可访问；沙箱绝不会回退到宿主机执行。"
         ) from exc
     if result.timed_out:
         raise ToolError(
-            f"Docker did not respond within {IMAGE_INSPECT_TIMEOUT_SECONDS:g}s while "
-            f"checking sandbox image '{image}'. Ensure the Docker daemon is healthy."
+            f"检查沙箱镜像 '{image}' 时 Docker 在 "
+            f"{IMAGE_INSPECT_TIMEOUT_SECONDS:g} 秒内未响应。"
+            "请确认 Docker 守护进程状态正常。"
         )
     if result.exit_code != 0:
         detail = _detail(result.stderr)
         hint = (
-            f" Pull it with `docker pull {image}` or update {setting_name}."
+            f" 请使用 `docker pull {image}` 拉取，或更新 {setting_name}。"
             if detail
-            else f" Ensure {setting_name} names an image available to Docker."
+            else f" 请确认 {setting_name} 指定的镜像在 Docker 中可用。"
         )
         raise ToolError(
-            f"Docker sandbox image '{image}' is not available"
-            + (f": {detail}" if detail else ".")
+            f"沙箱镜像 '{image}' 不可用"
+            + (f"：{detail}" if detail else "。")
             + hint
-            + " The sandbox never falls back to host execution."
+            + " 沙箱绝不会回退到宿主机执行。"
         )
 
 
@@ -143,10 +143,10 @@ def _resolve_timeout(raw: Any, configured: int) -> float:
         value = int(raw)
     except (TypeError, ValueError) as exc:
         raise ToolError(
-            "timeout_seconds must be an integer between 1 and 30"
+            "timeout_seconds 必须是 1 到 30 之间的整数"
         ) from exc
     if value < 1 or value > MAX_TIMEOUT_SECONDS:
-        raise ToolError("timeout_seconds must be between 1 and 30")
+        raise ToolError("timeout_seconds 必须在 1 到 30 之间")
     return float(min(value, limit))
 
 
@@ -210,28 +210,28 @@ async def run_code_tool(
     settings = get_settings()
     if not settings.sandbox_enabled:
         raise ToolError(
-            "Code sandbox is disabled (APP_SANDBOX_ENABLED=false). Re-enable it "
-            "or use a non-code approach."
+            "代码沙箱已禁用（APP_SANDBOX_ENABLED=false）。请重新启用，"
+            "或改用不执行代码的方案。"
         )
 
     code = arguments.get("code")
     if not isinstance(code, str) or not code.strip():
-        raise ToolError("code is required and must be a non-empty string")
+        raise ToolError("code 不能为空，且必须是非空字符串")
 
     language = str(arguments.get("language") or "python").strip().lower()
     if language not in {"python", "javascript"}:
         raise ToolError(
-            f"Unsupported language '{language}'; use 'python' or 'javascript' "
-            "(JavaScript requires APP_SANDBOX_NODE_IMAGE)."
+            f"不支持的语言 '{language}'；请使用 'python' 或 'javascript'"
+            "（JavaScript 需要 APP_SANDBOX_NODE_IMAGE）。"
         )
 
     if language == "javascript":
         image = (settings.sandbox_node_image or "").strip()
         if not image:
             raise ToolError(
-                "JavaScript sandbox is not configured. Set APP_SANDBOX_NODE_IMAGE "
-                "to an available Node image (for example node:20-slim), or use "
-                "language='python'."
+                "JavaScript 沙箱未配置。请将 APP_SANDBOX_NODE_IMAGE "
+                "设置为可用的 Node 镜像（例如 node:20-slim），或改用 "
+                "language='python'。"
             )
         setting_name = "APP_SANDBOX_NODE_IMAGE"
         filename = "main.js"
@@ -272,14 +272,14 @@ async def run_code_tool(
             run = await _docker(args, timeout=timeout)
         except FileNotFoundError as exc:
             raise ToolError(
-                "Docker is not installed or not on PATH. Install Docker and pull "
-                f"the sandbox image '{image}', or set APP_SANDBOX_ENABLED=false. "
-                "The sandbox never falls back to host execution."
+                "未安装 Docker 或 Docker 不在 PATH 中。请安装 Docker 并拉取"
+                f"沙箱镜像 '{image}'，或设置 APP_SANDBOX_ENABLED=false。"
+                "沙箱绝不会回退到宿主机执行。"
             ) from exc
         except OSError as exc:
             raise ToolError(
-                f"Could not start the Docker sandbox: {exc}. Ensure the Docker "
-                "daemon is reachable; no host fallback is used."
+                f"无法启动 Docker 沙箱：{exc}。请确认 Docker "
+                "守护进程可访问；不会回退到宿主机执行。"
             ) from exc
         duration_ms = int((time.perf_counter() - started) * 1000)
 
@@ -291,10 +291,10 @@ async def run_code_tool(
         truncated = len(stdout) > max_output or len(stderr) > max_output
 
         if not run.timed_out and run.exit_code == 125:
-            detail = _detail(run.stderr) or "Docker could not start the container"
+            detail = _detail(run.stderr) or "Docker 无法启动容器"
             raise ToolError(
-                f"Docker sandbox failed to start: {detail}. Ensure the Docker "
-                "daemon is running and the image is present; no host fallback is used."
+                f"无法启动 Docker 沙箱：{detail}。请确认 Docker "
+                "守护进程正在运行且镜像已存在；不会回退到宿主机执行。"
             )
 
         return {

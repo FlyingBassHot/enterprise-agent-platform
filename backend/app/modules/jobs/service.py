@@ -77,7 +77,7 @@ class JobService:
         validate_job_type(job_type)
         key = idempotency_key or None
         if key is not None and len(key) > 200:
-            raise ValidationError("idempotency_key must be at most 200 characters")
+            raise ValidationError("idempotency_key 长度不能超过 200 个字符")
         attempts_limit = max(1, int(max_attempts or self.settings.max_attempts))
         now = utcnow()
 
@@ -153,11 +153,11 @@ class JobService:
         if inserted is None:
             existing = await self._by_key(user_id, idempotency_key or "")
             if existing is None:
-                raise ConflictError("Job enqueue conflicted without a visible existing row")
+                raise ConflictError("作业入队发生冲突，但未找到可见的现有记录")
             return existing
         job = await self.db.get(Job, inserted)
         if job is None:  # pragma: no cover - the row was just written
-            raise ConflictError("Job insert did not return a readable row")
+            raise ConflictError("作业插入后未能返回可读取的记录")
         return job
 
     async def _by_key(self, user_id: str, key: str) -> Job | None:
@@ -178,13 +178,13 @@ class JobService:
 
         job = await self.get(job_id)
         if job is None or not job.user_id or job.user_id != actor.user_id:
-            raise NotFoundError(f"Job {job_id} not found")
+            raise NotFoundError(f"作业 {job_id} 不存在")
         return job
 
     async def admin_get(self, job_id: str) -> Job:
         job = await self.get(job_id)
         if job is None:
-            raise NotFoundError(f"Job {job_id} not found")
+            raise NotFoundError(f"作业 {job_id} 不存在")
         return job
 
     async def list_own(
@@ -516,7 +516,7 @@ class JobService:
                 lease_until=None,
                 lease_token=None,
                 error_code=reason[:64],
-                error_message="requeued after worker shutdown",
+                error_message="工作进程关闭后重新入队",
                 updated_at=now,
             )
         )
@@ -546,7 +546,7 @@ class JobService:
                 lease_until=None,
                 lease_token=None,
                 error_code="cancelled",
-                error_message="cancelled by user",
+                error_message="用户已取消",
                 updated_at=now,
             )
         )
@@ -566,7 +566,7 @@ class JobService:
 
         if job.status not in {"failed", "cancelled"}:
             raise ConflictError(
-                f"Job {job.id} is {job.status}; only failed or cancelled jobs can be retried"
+                f"作业 {job.id} 当前状态为 {job.status}，只有失败或已取消的作业才能重试"
             )
         now = utcnow()
         outcome = await self.db.execute(
@@ -588,7 +588,7 @@ class JobService:
             )
         )
         if outcome.rowcount != 1:
-            raise ConflictError(f"Job {job.id} changed while retrying")
+            raise ConflictError(f"重试过程中作业 {job.id} 已被修改")
         await self.db.commit()
         wake_jobs()
         await self.db.refresh(job)
@@ -622,7 +622,7 @@ class JobService:
                 "lease_until": None,
                 "lease_token": None,
                 "error_code": "lease_expired",
-                "error_message": "lease expired; recovered by worker",
+                "error_message": "租约已过期，已由工作进程恢复",
                 "updated_at": now,
             }
             if final:

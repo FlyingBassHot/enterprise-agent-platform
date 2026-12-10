@@ -102,7 +102,7 @@ async def ensure_quota(
     used = await storage_usage_bytes(db, owner_id)
     if used + incoming_bytes > limit:
         raise PayloadTooLargeError(
-            f"Storage quota exceeded ({limit / _MB:.1f} MB used {used / _MB:.1f} MB)"
+            f"存储配额已超限（上限 {limit / _MB:.1f} MB，已用 {used / _MB:.1f} MB）"
         )
     return limit
 
@@ -136,7 +136,7 @@ class UserObjectStore:
     ) -> StoredBlob:
         owner = safe_owner(owner_id)
         if not data:
-            raise ValidationError("Cannot store an empty file")
+            raise ValidationError("无法存储空文件")
         sha256 = hashlib.sha256(data).hexdigest()
         existing = await self._find(owner, sha256)
         if existing is not None:

@@ -32,7 +32,13 @@ client.interceptors.response.use(
         ? '后端服务不可用（HTTP 502）：后端可能正在重启，或反向代理无法连接上游。请稍后重试。'
         : status === 504
           ? '后端响应超时（HTTP 504），请稍后重试。'
-          : error.message || '请求失败')
+          : status === 500
+            ? '服务器内部错误（HTTP 500），请稍后重试。'
+            : !error.response
+              ? error.code === 'ECONNABORTED'
+                ? '请求超时，请稍后重试。'
+                : '网络请求失败，请检查网络连接或后端服务。'
+              : '请求失败')
     if (status === 401) {
       localStorage.removeItem('access_token')
       if (!window.location.pathname.startsWith('/login')) {

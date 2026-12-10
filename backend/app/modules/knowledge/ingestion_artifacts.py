@@ -68,12 +68,12 @@ async def resolve_personal_base(
     if knowledge_base_id:
         base = await db.get(KnowledgeBase, knowledge_base_id)
         if base is None or base.status == "deleted":
-            raise NotFoundError("Knowledge base not found")
+            raise NotFoundError("知识库不存在")
         if base.owner_id != actor.user_id:
             # Personal-library writes never inherit admin cross-user power.
-            raise PermissionDeniedError("You cannot write to another user's knowledge base")
+            raise PermissionDeniedError("不能写入其他用户的知识库")
         if base.status != "active":
-            raise ValidationError("Knowledge base is disabled")
+            raise ValidationError("知识库已禁用")
         return base
     base = await db.scalar(
         select(KnowledgeBase)
@@ -89,7 +89,7 @@ async def resolve_personal_base(
         .limit(1)
     )
     if base is None:
-        raise ValidationError("Personal knowledge base is not provisioned")
+        raise ValidationError("个人知识库尚未初始化")
     return base
 
 
@@ -120,7 +120,7 @@ class ArtifactKnowledgeIngestor:
         knowledge_base_id: str | None = None,
     ) -> ArtifactIngestion:
         if artifact.owner_id != actor.user_id:
-            raise PermissionDeniedError("Only the attachment owner can add it to a personal library")
+            raise PermissionDeniedError("只有附件所有者才能将其添加到个人知识库")
         existing = await self.link_for(artifact.id)
         if existing is not None and existing.status in _ACTIVE_STATUSES:
             return existing
@@ -128,10 +128,10 @@ class ArtifactKnowledgeIngestor:
         try:
             data = await self.storage.get(artifact.storage_key)
         except FileNotFoundError as exc:
-            raise NotFoundError("Attachment content is missing") from exc
+            raise NotFoundError("附件内容不存在") from exc
         digest = hashlib.sha256(data).hexdigest()
         if artifact.checksum and artifact.checksum != digest:
-            raise ValidationError("Attachment content does not match its checksum")
+            raise ValidationError("附件内容与其校验和不一致")
 
         document = None
         if existing is not None and existing.document_id:

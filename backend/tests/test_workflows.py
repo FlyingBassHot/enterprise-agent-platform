@@ -326,7 +326,7 @@ async def test_workflow_crud_and_graph_validation(
     )
     broken_validation = await validate(client, admin, broken["id"])
     assert broken_validation["valid"] is False
-    assert any("unreachable" in error for error in broken_validation["errors"])
+    assert any("无法从开始节点到达" in error for error in broken_validation["errors"])
     broken_publish = await client.post(
         f"{WORKFLOWS}/{broken['id']}/publish", headers=admin
     )
@@ -444,7 +444,7 @@ async def test_validation_resolves_tool_knowledge_and_llm_bindings(
 ) -> None:
     admin_me = (await client.get("/api/v1/auth/me", headers=admin)).json()
     tool_workflow = await create_workflow(
-        client, admin, definition=tool_definition("analyze_transactions")
+        client, admin, definition=tool_definition("platform_current_time")
     )
     assert (await validate(client, admin, tool_workflow["id"]))["valid"] is True
 
@@ -563,7 +563,7 @@ async def test_validation_resolves_agent_bindings(
     )
     result = await validate(client, admin, risky_workflow["id"])
     assert result["valid"] is False
-    assert any("approval" in error for error in result["errors"])
+    assert any("审批" in error for error in result["errors"])
     assert any(high_risk_tool in error for error in result["errors"])
 
     # Workflow-mode agents are rejected to avoid workflow recursion.
@@ -585,7 +585,7 @@ async def test_validation_resolves_agent_bindings(
     )
     result = await validate(client, admin, recursive["id"])
     assert result["valid"] is False
-    assert any("only plain agents" in error for error in result["errors"])
+    assert any("只有普通 Agent" in error for error in result["errors"])
 
     publish = await client.post(
         f"{WORKFLOWS}/{recursive['id']}/publish", headers=admin
@@ -631,7 +631,7 @@ async def test_disabled_and_draft_workflows_cannot_bind(
     )
     publish = await client.post(f"{AGENTS}/{agent['id']}/publish", headers=admin)
     assert publish.status_code == 422, publish.text
-    assert "disabled" in publish.text
+    assert "已停用" in publish.text
 
 
 async def test_workflow_permissions_and_ownership(

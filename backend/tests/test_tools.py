@@ -395,7 +395,7 @@ async def test_timeout_and_failure_records(service: ToolService, clean_db) -> No
         actor,
     )
     assert timed_out.status == "timeout"
-    assert timed_out.error is not None and "timed out" in timed_out.error
+    assert timed_out.error is not None and "超时" in timed_out.error
 
     failed = await service.execute(
         ToolInvocation(

@@ -184,28 +184,28 @@ async def handle_memory_index_job(
     user_id = str(payload.get("user_id") or ctx.user_id or "")
     expected_version = int(payload.get("content_version") or 0)
     if not memory_id or not user_id:
-        return {"status": "failed", "error": "memory_id and user_id are required"}
+        return {"status": "failed", "error": "memory_id 和 user_id 不能为空"}
     if user_id != ctx.user_id:
-        return {"status": "skipped", "reason": "payload user mismatch"}
+        return {"status": "skipped", "reason": "载荷用户不匹配"}
     resolved_index = index if index is not None else get_default_memory_index()
     if resolved_index is None:
         raise JobError(
             "memory_index_unavailable",
-            "semantic index is not configured",
+            "语义索引未配置",
             retryable=True,
         )
 
     async with ctx.session_factory() as db:
         memory = await db.get(UserMemory, memory_id)
         if memory is None or memory.user_id != user_id:
-            return {"status": "stale", "reason": "memory not found"}
+            return {"status": "stale", "reason": "记忆不存在"}
         if memory.status == "deleted":
             await resolved_index.delete(memory_id=memory.id, user_id=user_id)
             return {"status": "deleted", "memory_id": memory_id}
         if memory.status != "active":
             return {"status": "stale", "reason": f"status={memory.status}"}
         if int(memory.content_version or 0) != expected_version:
-            return {"status": "stale", "reason": "content version changed"}
+            return {"status": "stale", "reason": "内容版本已变更"}
         await resolved_index.upsert(
             memory_id=memory.id,
             user_id=memory.user_id,
@@ -227,7 +227,7 @@ async def handle_memory_index_job(
         )
         await db.commit()
         if not result.rowcount:
-            return {"status": "stale", "reason": "deleted during indexing"}
+            return {"status": "stale", "reason": "索引期间已被删除"}
     return {"status": "succeeded", "memory_id": memory_id}
 
 
@@ -254,9 +254,9 @@ async def handle_memory_consolidate_job(
     run_id = str(payload.get("run_id") or "")
     user_id = str(payload.get("user_id") or ctx.user_id or "")
     if not run_id or not user_id:
-        return {"status": "failed", "error": "run_id and user_id are required"}
+        return {"status": "failed", "error": "run_id 和 user_id 不能为空"}
     if user_id != ctx.user_id:
-        return {"status": "skipped", "reason": "payload user mismatch"}
+        return {"status": "skipped", "reason": "载荷用户不匹配"}
     from app.modules.memory.consolidation import MemoryConsolidationService
 
     gateway = model_gateway
@@ -267,7 +267,7 @@ async def handle_memory_consolidate_job(
         if resolved is None:
             raise JobError(
                 "memory_role_unavailable",
-                "memory model role is unavailable",
+                "记忆模型角色不可用",
                 retryable=True,
             )
         role_gateway, role_config_id = resolved
@@ -284,7 +284,7 @@ async def handle_memory_consolidate_job(
     if outcome.get("status") == "deferred":
         raise JobError(
             "memory_consolidation_deferred",
-            str(outcome.get("reason") or "consolidation deferred"),
+            str(outcome.get("reason") or "整合已推迟"),
             retryable=True,
         )
     return outcome
@@ -302,7 +302,7 @@ async def handle_memory_relation_retry_job(
     payload = dict(ctx.payload or {})
     fact = payload.get("fact")
     if not isinstance(fact, dict) or not str(fact.get("content") or "").strip():
-        return {"status": "failed", "error": "fact is required"}
+        return {"status": "failed", "error": "fact 不能为空"}
     scope = str(payload.get("scope") or "agent")
     agent_id = payload.get("agent_id")
     workspace_id = payload.get("workspace_id")
@@ -317,7 +317,7 @@ async def handle_memory_relation_retry_job(
         if resolved is None:
             raise JobError(
                 "memory_role_unavailable",
-                "memory model role is unavailable",
+                "记忆模型角色不可用",
                 retryable=True,
             )
         role_gateway, role_config_id = resolved
@@ -343,7 +343,7 @@ async def handle_memory_relation_retry_job(
     if outcome.deferred:
         raise JobError(
             "memory_relation_deferred",
-            ",".join(outcome.reasons) or "relation plan unavailable",
+            ",".join(outcome.reasons) or "关系计划不可用",
             retryable=True,
         )
     return {

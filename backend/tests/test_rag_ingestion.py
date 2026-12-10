@@ -775,6 +775,7 @@ async def test_worker_ingestor_uses_explicit_vision_role(
         params={},
         capabilities={"supports_vision": True},
         extra={},
+        roles=["vision"],
         enabled=True,
         is_default=False,
     )

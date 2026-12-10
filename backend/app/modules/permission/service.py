@@ -47,7 +47,6 @@ SYSTEM_PERMISSIONS: list[tuple[str, str, str]] = [
     ("users:manage", "用户管理", "user"),
     ("roles:manage", "角色管理", "role"),
     ("dashboard:read", "查看仪表盘", "platform"),
-    ("audit:read", "访问审计演示", "audit"),
     ("knowledge:read", "查看知识库", "knowledge"),
     ("knowledge:write", "管理知识库与文档", "knowledge"),
     ("knowledge:read_all", "管理员读取他人知识库正文", "knowledge"),
@@ -168,7 +167,7 @@ class PermissionService:
         async with _bootstrap_lock():
             await self.db.rollback()
             if await self.repo.count_users() > 0:
-                raise ConflictError("Platform already initialized")
+                raise ConflictError("平台已完成初始化")
             await self.ensure_seed()
             user = User(
                 username=username,
@@ -188,9 +187,9 @@ class PermissionService:
     async def authenticate(self, username: str, password: str) -> User:
         user = await self.repo.get_user_by_username(username)
         if user is None or not verify_password(password, user.password_hash):
-            raise AuthenticationError("Invalid username or password")
+            raise AuthenticationError("用户名或密码无效")
         if not user.is_active:
-            raise AuthenticationError("User is disabled")
+            raise AuthenticationError("用户已被禁用")
         user.last_login_at = datetime.now(UTC)
         await self.db.commit()
         return user
@@ -219,7 +218,7 @@ class PermissionService:
     async def load_context(self, user_id: str) -> UserContext:
         user = await self.repo.get_user(user_id)
         if user is None or not user.is_active:
-            raise AuthenticationError("User not found or disabled")
+            raise AuthenticationError("用户不存在或已被禁用")
         role = effective_role(user)
         permissions = role_permissions(role) | await self._explicit_cross_user_grants(
             role
@@ -262,7 +261,7 @@ class PermissionService:
     async def get_user(self, user_id: str) -> UserOut:
         user = await self.repo.get_user(user_id)
         if user is None:
-            raise NotFoundError("User not found")
+            raise NotFoundError("用户不存在")
         return await self._user_out(user)
 
     async def list_users(self) -> list[UserOut]:
@@ -283,14 +282,14 @@ class PermissionService:
         )
         if payload.is_superuser:
             if (explicit_role or payload.role_names is not None) and role != "admin":
-                raise ValidationError("is_superuser conflicts with role=user")
+                raise ValidationError("is_superuser 与 role=user 冲突")
             role = "admin"
         if role == "admin" and not actor_admin:
-            raise PermissionDeniedError("Only an administrator can create an administrator")
+            raise PermissionDeniedError("只有管理员才能创建管理员")
         if payload.storage_quota_bytes is not None and not actor_admin:
-            raise PermissionDeniedError("Only an administrator can set a storage quota")
+            raise PermissionDeniedError("只有管理员才能设置存储配额")
         if await self.repo.get_user_by_username(payload.username):
-            raise ConflictError("Username already exists")
+            raise ConflictError("用户名已存在")
         user = User(
             username=payload.username,
             password_hash=hash_password(payload.password),
@@ -346,15 +345,15 @@ class PermissionService:
         alias: str | None = None
         if role_names is not None:
             if len(role_names) != 1:
-                raise ValidationError("Exactly one role is allowed: admin or user")
+                raise ValidationError("只允许一个角色：admin 或 user")
             alias = role_names[0]
             if alias not in ROLE_PERMISSIONS:
-                raise ValidationError(f"Unknown role: {alias}")
+                raise ValidationError(f"未知角色：{alias}")
         if explicit_role:
             if role not in ROLE_PERMISSIONS:
-                raise ValidationError(f"Unknown role: {role}")
+                raise ValidationError(f"未知角色：{role}")
             if alias is not None and alias != role:
-                raise ValidationError("role and role_names conflict")
+                raise ValidationError("role 与 role_names 冲突")
             return role
         if alias is not None:
             return alias
@@ -365,22 +364,22 @@ class PermissionService:
     ) -> UserOut:
         user = await self.repo.get_user(user_id)
         if user is None:
-            raise NotFoundError("User not found")
+            raise NotFoundError("用户不存在")
         if actor is not None:
             await self.require_permission(actor, "users:manage")
         actor_admin = self._actor_is_admin(actor)
         is_self = actor is not None and actor.user_id == user_id
         if effective_role(user) == "admin" and not actor_admin:
-            raise PermissionDeniedError("Only an administrator can modify an administrator")
+            raise PermissionDeniedError("只有管理员才能修改管理员")
         if payload.role_names is not None or "role" in payload.model_fields_set:
             if not actor_admin:
-                raise PermissionDeniedError("Only an administrator can change roles")
+                raise PermissionDeniedError("只有管理员才能变更角色")
         if payload.is_superuser is not None and not actor_admin:
-            raise PermissionDeniedError("Only an administrator can change superuser status")
+            raise PermissionDeniedError("只有管理员才能变更超级用户状态")
         if payload.storage_quota_bytes is not None and not actor_admin:
-            raise PermissionDeniedError("Only an administrator can change a storage quota")
+            raise PermissionDeniedError("只有管理员才能变更存储配额")
         if payload.is_active is not None and not actor_admin:
-            raise PermissionDeniedError("Only an administrator can change account status")
+            raise PermissionDeniedError("只有管理员才能变更账户状态")
 
         explicit_role = "role" in payload.model_fields_set and payload.role is not None
         current_role = effective_role(user)
@@ -395,7 +394,7 @@ class PermissionService:
             if payload.is_superuser is not None:
                 implied = "admin" if payload.is_superuser else "user"
                 if selected is not None and selected != implied:
-                    raise ValidationError("is_superuser conflicts with role")
+                    raise ValidationError("is_superuser 与 role 冲突")
                 selected = selected or implied
             if selected is not None:
                 new_role = selected
@@ -405,9 +404,9 @@ class PermissionService:
             new_role != "admin" or not new_active
         ):
             if await self.repo.count_active_admins() <= 1:
-                raise ValidationError("The last active administrator cannot be demoted or disabled")
+                raise ValidationError("最后一个启用中的管理员不能被降级或禁用")
         if is_self and payload.is_active is False:
-            raise PermissionDeniedError("You cannot deactivate your own account")
+            raise PermissionDeniedError("不能停用自己的账户")
 
         if payload.display_name is not None:
             user.display_name = payload.display_name
@@ -453,7 +452,7 @@ class PermissionService:
 
     async def require_permission(self, user: UserContext, code: str) -> None:
         if not user.has(code):
-            raise PermissionDeniedError(f"Missing permission: {code}")
+            raise PermissionDeniedError(f"缺少权限：{code}")
 
     async def policy_effect(
         self,
@@ -545,7 +544,7 @@ class PermissionService:
             return allow(f"{action} {resource_type} {resource_id}")
         return deny(
             "permission_denied",
-            f"No {action} access to {resource_type} {resource_id}",
+            f"没有对 {resource_type} {resource_id} 执行 {action} 的权限",
         )
 
     async def require_resource_access(
@@ -579,7 +578,7 @@ class PermissionService:
     ) -> AccessPolicyOut:
         await self.require_permission(actor, "roles:manage")
         if await self.repo.get_policy_by_name(payload.name):
-            raise ConflictError("Access policy name already exists")
+            raise ConflictError("访问策略名称已存在")
         policy = AccessPolicy(**payload.model_dump())
         self.db.add(policy)
         await self.db.commit()
@@ -592,7 +591,7 @@ class PermissionService:
         await self.require_permission(actor, "roles:manage")
         policy = await self.repo.get_policy(policy_id)
         if policy is None:
-            raise NotFoundError("Access policy not found")
+            raise NotFoundError("访问策略不存在")
         for key, value in payload.model_dump(exclude_unset=True).items():
             if value is not None:
                 setattr(policy, key, value)
@@ -603,7 +602,7 @@ class PermissionService:
         await self.require_permission(actor, "roles:manage")
         policy = await self.repo.get_policy(policy_id)
         if policy is None:
-            raise NotFoundError("Access policy not found")
+            raise NotFoundError("访问策略不存在")
         await self.db.delete(policy)
         await self.db.commit()
 

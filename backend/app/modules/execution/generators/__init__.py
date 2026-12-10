@@ -40,7 +40,7 @@ _GENERATORS: dict[str, Callable[[dict[str, Any]], GeneratedArtifact]] = {
 def generate_artifact(format: str, content: Any) -> GeneratedArtifact:
     generator = _GENERATORS.get(format)
     if generator is None:
-        raise ArtifactValidationError(f"Unsupported artifact format: {format}")
+        raise ArtifactValidationError(f"不支持的产物格式：{format}")
     return generator(validate_content(format, content))
 
 

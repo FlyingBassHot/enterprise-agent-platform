@@ -115,7 +115,7 @@ def normalize_filename(filename: str) -> str:
 
     value = (filename or "").replace("\\", "/").split("/")[-1].replace("\x00", "").strip()
     if not value or value in {".", ".."}:
-        raise DocumentParseError("Uploaded file must have a valid filename")
+        raise DocumentParseError("上传的文件必须有合法的文件名")
     return value[:255]
 
 
@@ -137,13 +137,13 @@ def _check_magic(kind: str, data: bytes) -> None:
     expected = MAGIC_BY_KIND.get(kind)
     if expected:
         if not any(data.startswith(item) for item in expected):
-            raise DocumentParseError(f"File content does not match {kind.upper()} signature")
+            raise DocumentParseError(f"文件内容与 {kind.upper()} 的文件头不匹配")
         if kind == "webp" and data[8:12] != b"WEBP":
-            raise DocumentParseError("File content is not a valid WEBP image")
+            raise DocumentParseError("文件内容不是有效的 WEBP 图片")
         return
     if kind in ARCHIVE_KINDS:
         if not data.startswith(_ZIP_MAGIC):
-            raise DocumentParseError(f"File content is not a valid {kind.upper()} archive")
+            raise DocumentParseError(f"文件内容不是有效的 {kind.upper()} 压缩包")
         _check_zip_safety(data)
         return
     if kind in OLE2_KINDS:
@@ -154,18 +154,18 @@ def _check_magic(kind: str, data: bytes) -> None:
             return
         if data.lstrip(b" \t\r\n").startswith(_RTF_HEAD):
             return
-        raise DocumentParseError(f"File content is not a valid {kind.upper()} document")
+        raise DocumentParseError(f"文件内容不是有效的 {kind.upper()} 文档")
     if kind == "rtf":
         head = data[:8]
         if head.startswith(b"\xef\xbb\xbf"):
             head = head[3:]
         if not head.lstrip(b" \t\r\n").startswith(_RTF_HEAD):
-            raise DocumentParseError("File content is not valid RTF")
+            raise DocumentParseError("文件内容不是有效的 RTF")
         return
     if kind in TEXT_KINDS:
         if not _looks_textual(data):
             raise DocumentParseError(
-                f"File content is not valid text for {kind.upper()}; binary files are rejected"
+                f"文件内容不是 {kind.upper()} 可用的有效文本；二进制文件不被接受"
             )
 
 
@@ -175,8 +175,8 @@ def _check_zip_safety(data: bytes) -> None:
             entries = archive.infolist()
             if len(entries) > _MAX_ARCHIVE_ENTRIES:
                 raise DocumentParseError(
-                    f"Archive has {len(entries)} entries, above the "
-                    f"{_MAX_ARCHIVE_ENTRIES} limit"
+                    f"压缩包包含 {len(entries)} 个条目，超过 "
+                    f"{_MAX_ARCHIVE_ENTRIES} 个的上限"
                 )
             total_uncompressed = 0
             for entry in entries:
@@ -187,17 +187,17 @@ def _check_zip_safety(data: bytes) -> None:
                     or ".." in Path(name).parts
                     or (len(name) > 1 and name[1] == ":")
                 ):
-                    raise DocumentParseError("Archive contains an unsafe entry path")
+                    raise DocumentParseError("压缩包包含不安全的条目路径")
                 if entry.flag_bits & 0x1:
-                    raise DocumentParseError("Encrypted archives are not supported")
+                    raise DocumentParseError("不支持加密的压缩包")
                 total_uncompressed += max(0, int(entry.file_size))
                 if total_uncompressed > _MAX_ARCHIVE_UNCOMPRESSED:
-                    raise DocumentParseError("Archive expands beyond the safety limit")
+                    raise DocumentParseError("压缩包解压后超出安全上限")
                 compressed = max(1, int(entry.compress_size))
                 if entry.file_size > 1024 * 1024 and entry.file_size / compressed > _MAX_ARCHIVE_RATIO:
-                    raise DocumentParseError("Archive compression ratio is suspicious (zip bomb)")
+                    raise DocumentParseError("压缩包的压缩比异常（疑似 zip 炸弹）")
     except zipfile.BadZipFile as exc:
-        raise DocumentParseError("File is not a valid ZIP container") from exc
+        raise DocumentParseError("文件不是有效的 ZIP 容器") from exc
 
 
 def validate_upload(
@@ -212,16 +212,16 @@ def validate_upload(
 
     display_name = normalize_filename(filename)
     if not data:
-        raise DocumentParseError("Uploaded file is empty")
+        raise DocumentParseError("上传的文件为空")
     if max_bytes and len(data) > max_bytes:
-        raise DocumentParseError(f"File exceeds the {max_bytes // (1024 * 1024)} MB limit")
+        raise DocumentParseError(f"文件超出 {max_bytes // (1024 * 1024)} MB 的上限")
     try:
         kind = detect_kind(display_name, content_type)
     except UnsupportedDocumentTypeError:
         raise
     if allowed_kinds is not None and kind not in allowed_kinds:
         raise UnsupportedDocumentTypeError(
-            f"Unsupported document type: {Path(display_name).suffix or kind}"
+            f"不支持的文档类型：{Path(display_name).suffix or kind}"
         )
     _check_magic(kind, data)
     extension = Path(display_name).suffix.lower()

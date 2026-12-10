@@ -45,12 +45,12 @@ _JOB_TYPE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
 def validate_job_type(value: str) -> str:
     if not isinstance(value, str) or not _JOB_TYPE.match(value):
         raise ValidationError(
-            "job_type must be snake_case, 2-48 characters, starting with a letter"
+            "job_type 必须为 snake_case 格式，长度 2-48 个字符，且以字母开头"
         )
     return value
 
 
 def validate_status(value: str) -> str:
     if value not in JOB_STATUSES:
-        raise ValidationError(f"Unknown job status: {value}")
+        raise ValidationError(f"未知的作业状态：{value}")
     return value

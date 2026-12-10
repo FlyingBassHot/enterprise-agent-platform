@@ -44,7 +44,7 @@ async def require_memory_admin_read(
 ) -> UserContext:
     if user.is_superuser or "admin" in user.roles or user.has(MEMORY_ADMIN_READ):
         return user
-    raise PermissionDeniedError("Memory administration read access is required")
+    raise PermissionDeniedError("需要记忆管理读取权限")
 
 
 async def require_memory_admin_write(
@@ -55,7 +55,7 @@ async def require_memory_admin_write(
     if user.has(MEMORY_ADMIN_WRITE):
         return user
     raise PermissionDeniedError(
-        "Cross-user memory writes require the memory:write_all permission"
+        "跨用户写入记忆需要 memory:write_all 权限"
     )
 
 
@@ -336,7 +336,7 @@ async def admin_read_memories(
 ):
     reason = purpose.strip()
     if not reason:
-        raise ValidationError("purpose is required for admin memory reads")
+        raise ValidationError("管理端读取记忆时必须提供 purpose")
     memories = await MemoryManagementService(db).admin_list(user_id)
     await AuditService(db).record(
         actor_id=user.user_id,
@@ -364,7 +364,7 @@ async def admin_update_memory(
 ):
     reason = purpose.strip()
     if not reason:
-        raise ValidationError("purpose is required for admin memory writes")
+        raise ValidationError("管理端写入记忆时必须提供 purpose")
     memory = await MemoryManagementService(db).admin_update_memory(
         user_id,
         memory_id,

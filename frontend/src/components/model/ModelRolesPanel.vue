@@ -107,7 +107,18 @@ const sortedRoles = computed(() =>
   ),
 )
 
-const enabledConfigs = computed(() => configs.value.filter((config) => config.enabled))
+function configsForRole(role: ModelRoleInfo): ModelConfig[] {
+  return configs.value.filter(
+    (config) =>
+      config.enabled && (config.roles || []).includes(role.role as RagModelRoleName),
+  )
+}
+
+function configMismatch(role: ModelRoleInfo): boolean {
+  const bound = role.direct_config_id
+  if (!bound) return false
+  return !configsForRole(role).some((config) => config.id === bound)
+}
 
 function configLabel(config: ModelConfig): string {
   const provider = config.provider_name || config.provider_type
@@ -198,7 +209,7 @@ async function load() {
     configs.value = configList
     for (const role of roleList) initDraft(role)
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载模型角色失败'
+    error.value = err instanceof Error && /[\u4e00-\u9fff]/.test(err.message) ? err.message : '加载模型角色失败'
   } finally {
     loading.value = false
   }
@@ -206,6 +217,15 @@ async function load() {
 
 async function save(role: ModelRoleInfo) {
   const draft = draftFor(role)
+  if (
+    draft.configId &&
+    !configsForRole(role).some((config) => config.id === draft.configId)
+  ) {
+    ElMessage.warning(
+      `所选模型配置未在“模型配置”中勾选 ${roleLabel(role)} 类别，或已停用`,
+    )
+    return
+  }
   if (role.role === 'embedding' && !draft.configId) {
     ElMessage.warning('Embedding 必须显式绑定模型配置')
     return
@@ -313,6 +333,7 @@ onMounted(load)
         <h3>RAG 模型角色</h3>
         <p class="muted">
           将 Chat、Vision、Embedding、Memory、Reranker 绑定到已有模型配置；凭据仍由供应商统一加密保存。
+          每个角色只列出在“模型配置”中勾选了对应类别的启用配置。
           未绑定 Chat 时使用默认启用模型；Memory 默认继承 Chat；Reranker 可选。
         </p>
       </div>
@@ -359,13 +380,19 @@ onMounted(load)
                 value=""
               />
               <el-option
-                v-for="config in enabledConfigs"
+                v-for="config in configsForRole(row)"
                 :key="config.id"
                 :label="configLabel(config)"
                 :value="config.id"
               />
             </el-select>
             <div class="muted role-hint">{{ roleHint(row) }}</div>
+            <div v-if="configMismatch(row)" class="issue">
+              当前绑定的配置未勾选 {{ roleLabel(row) }} 类别或已停用；请重新选择，或在“模型配置”中补充该类别。
+            </div>
+            <div v-else-if="!configsForRole(row).length" class="muted role-hint">
+              没有已启用且勾选 {{ roleLabel(row) }} 类别的模型配置。
+            </div>
             <div v-if="row.inherited_from" class="muted inherited">
               继承自 {{ row.inherited_from }}：{{ row.config_name || '-' }}
             </div>

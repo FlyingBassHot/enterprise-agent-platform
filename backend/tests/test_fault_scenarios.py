@@ -166,7 +166,7 @@ async def test_stale_execution_is_marked_resumable(client, db) -> None:  # noqa:
     stored = await repo.get_execution(execution.id)
     assert stored is not None
     assert stored.status == ExecutionStatus.FAILED.value
-    assert "resumable" in (stored.error or "")
+    assert "可恢复" in (stored.error or "")
 
     events = await repo.list_events(execution.id)
     assert any(
@@ -399,7 +399,7 @@ async def test_replaying_a_failed_call_does_not_break_uniqueness(client, db) -> 
         mismatched = invocation.model_copy(update={"arguments": {"value": 1}})
         third = await ToolService(db).execute(mismatched, actor)
         assert third.ok is False
-        assert "reused" in (third.error or "")
+        assert "复用" in (third.error or "")
         assert calls == ["run"]
 
         # The session stays usable after these paths.

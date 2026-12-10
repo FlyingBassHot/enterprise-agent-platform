@@ -252,7 +252,7 @@ class DurableJobWorker:
                 await self._fail_claimed(
                     job,
                     "handler_unavailable",
-                    f"No handler registered for {job.job_type}",
+                    f"未注册 {job.job_type} 的处理程序",
                     retryable=False,
                 )
                 continue

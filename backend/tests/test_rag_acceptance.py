@@ -311,7 +311,9 @@ async def test_model_role_bindings_read_back_and_probe(
     assert provider.status_code == 201, provider.text
     provider_id = provider.json()["id"]
 
-    async def create_config(name: str, extra: dict | None = None) -> str:
+    async def create_config(
+        name: str, extra: dict | None = None, roles: list[str] | None = None
+    ) -> str:
         response = await client.post(
             f"{API}/model-configs",
             headers=admin,
@@ -319,6 +321,7 @@ async def test_model_role_bindings_read_back_and_probe(
                 "name": f"{name}-{suffix}",
                 "provider_id": provider_id,
                 "model_name": "mock-agent",
+                "roles": roles or [name],
                 "is_default": name == "chat",
                 "extra": extra or {},
             },
@@ -328,7 +331,9 @@ async def test_model_role_bindings_read_back_and_probe(
 
     chat_config = await create_config("chat")
     memory_config = await create_config("memory")
-    embedding_config = await create_config("embedding", {"embedding_dimensions": 8})
+    embedding_config = await create_config(
+        "embedding", {"embedding_dimensions": 8}, ["embedding"]
+    )
 
     bound = await client.put(
         f"{API}/model-roles/chat", headers=admin, json={"config_id": chat_config}

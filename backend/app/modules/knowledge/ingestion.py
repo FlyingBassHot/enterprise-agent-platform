@@ -168,7 +168,7 @@ class DocumentIngestor:
             try:
                 data = await self.storage.get(original.storage_key)
             except FileNotFoundError as exc:
-                raise KnowledgeError("Stored original file is missing") from exc
+                raise KnowledgeError("存储的原始文件不存在") from exc
             return original, data
 
         # Backward compatibility: documents uploaded before per-user originals
@@ -183,16 +183,16 @@ class DocumentIngestor:
             document.storage_key if target_version == document.version else ""
         )
         if not key:
-            raise KnowledgeError("Original file record is missing for this version")
+            raise KnowledgeError("该版本缺少原始文件记录")
         try:
             data = await self.storage.get(key)
         except FileNotFoundError as exc:
-            raise KnowledgeError("Stored document file is missing") from exc
+            raise KnowledgeError("存储的文档文件不存在") from exc
         if version_row is not None and version_row.checksum:
             import hashlib
 
             if hashlib.sha256(data).hexdigest() != version_row.checksum:
-                raise KnowledgeError("Stored document checksum does not match its version")
+                raise KnowledgeError("存储的文档校验和与对应版本不一致")
         original = await save_original(
             self.db,
             self.storage,
@@ -244,7 +244,7 @@ class DocumentIngestor:
 
             parsed = await self._parse(document, data, original)
             if not (parsed.text or "").strip():
-                raise DocumentParseError("Document contains no extractable text")
+                raise DocumentParseError("文档没有可提取的文本")
             markdown, section_payload = _markdown_with_sections(
                 document, target_version, parsed
             )
@@ -458,7 +458,7 @@ class DocumentIngestor:
                 document_id,
                 target_version,
                 "failed",
-                error="Document contains no extractable text",
+                error="文档没有可提取的文本",
                 error_code="document_parse_error",
             )
         provenance = {
@@ -477,7 +477,7 @@ class DocumentIngestor:
             vectors = await provider.embed([draft.content for draft in drafts])
             if len(vectors) != len(drafts):
                 raise DocumentParseError(
-                    "Embedding provider returned an unexpected vector count"
+                    "嵌入服务商返回的向量数量不符合预期"
                 )
         except Exception as exc:  # noqa: BLE001 - keep the old version searchable
             await self._record_failure(

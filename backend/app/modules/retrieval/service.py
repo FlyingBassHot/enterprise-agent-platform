@@ -292,21 +292,21 @@ class RetrievalService:
         provider = await self._embeddings()
         if generation.model and provider.name != generation.model:
             raise ValidationError(
-                "Embedding model differs from the active index generation "
-                f"({provider.name} != {generation.model})",
+                "嵌入模型与活动索引代不一致"
+                f"（{provider.name} != {generation.model}）",
                 details={"generation": generation.generation},
             )
         if generation.index_version and provider.index_version != generation.index_version:
             raise ValidationError(
-                "Embedding index version differs from the active generation "
-                f"({provider.index_version} != {generation.index_version})",
+                "嵌入索引版本与活动索引代不一致"
+                f"（{provider.index_version} != {generation.index_version}）",
                 details={"generation": generation.generation},
             )
         vector = (await provider.embed([query]))[0]
         if generation.dimension and len(vector) != generation.dimension:
             raise ValidationError(
-                "Query embedding dimension does not match the active generation "
-                f"({len(vector)} != {generation.dimension})",
+                "查询嵌入维度与活动索引代不一致"
+                f"（{len(vector)} != {generation.dimension}）",
                 details={"generation": generation.generation},
             )
         return vector

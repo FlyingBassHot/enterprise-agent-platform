@@ -3,7 +3,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Collection, Delete, Refresh, Search } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
-import { adminMemoriesApi, memoriesApi } from '@/api/platform'
+import { adminMemoriesApi, memoriesApi, usersApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
 import type {
   AdminMemoryStats,
@@ -12,11 +12,41 @@ import type {
   MemoryInfo,
   MemoryScope,
   MemoryStats,
+  UserInfo,
 } from '@/types/api'
 import { formatDate } from '@/utils/format'
 
 const auth = useAuthStore()
 const isAdmin = computed(() => auth.user?.is_superuser === true)
+const currentUserId = computed(() => auth.user?.id || '')
+const viewingSelf = computed(
+  () => !selectedUserId.value || selectedUserId.value === currentUserId.value,
+)
+const viewingOther = computed(
+  () => isAdmin.value && Boolean(selectedUserId.value) && !viewingSelf.value,
+)
+const selectedUserStats = computed<AdminMemoryUser | null>(
+  () => adminUsers.value.find((user) => user.user_id === selectedUserId.value) || null,
+)
+const selectedUserLabel = computed(() => userLabelFor(selectedUserId.value))
+const userOptions = computed(() => {
+  const options: Array<{ value: string; label: string }> = []
+  const seen = new Set<string>()
+  const push = (userId: string) => {
+    if (!userId || seen.has(userId)) return
+    seen.add(userId)
+    const label = userLabelFor(userId)
+    options.push({
+      value: userId,
+      label: userId === currentUserId.value ? `${label}（本人）` : label,
+    })
+  }
+  if (currentUserId.value) push(currentUserId.value)
+  for (const user of allUsers.value) push(user.id)
+  for (const user of adminUsers.value) push(user.user_id)
+  if (selectedUserId.value) push(selectedUserId.value)
+  return options
+})
 
 const memories = ref<MemoryInfo[]>([])
 const loading = ref(false)
@@ -36,11 +66,12 @@ const filters = reactive({
 
 const adminStats = ref<AdminMemoryStats | null>(null)
 const adminUsers = ref<AdminMemoryUser[]>([])
+const allUsers = ref<UserInfo[]>([])
 const adminLoading = ref(false)
 const adminError = ref('')
 
-const adminDrawerVisible = ref(false)
-const adminSelectedUser = ref<AdminMemoryUser | null>(null)
+const selectedUserId = ref('')
+const userPickerValue = ref('')
 const adminPurpose = ref('')
 const adminMemories = ref<MemoryInfo[]>([])
 const adminRuns = ref<MemoryConsolidationRun[]>([])
@@ -99,11 +130,17 @@ const kindOptions = computed(() => {
   return Array.from(kinds)
 })
 
-const adminDrawerTitle = computed(() => {
-  const user = adminSelectedUser.value
-  if (!user) return '用户长期记忆'
-  return `用户长期记忆 · ${adminUserLabel(user)}`
-})
+function userLabelFor(userId: string): string {
+  if (!userId) return ''
+  const known = allUsers.value.find((user) => user.id === userId)
+  if (known) return known.display_name || known.username || userId
+  const aggregate = adminUsers.value.find((user) => user.user_id === userId)
+  if (aggregate) return adminUserLabel(aggregate)
+  if (userId === currentUserId.value) {
+    return auth.user?.display_name || auth.user?.username || userId
+  }
+  return userId
+}
 
 function describeError(value: unknown): string {
   if (typeof value === 'object' && value !== null && 'response' in value) {
@@ -115,7 +152,7 @@ function describeError(value: unknown): string {
     if (data?.detail) return data.detail
     if (data?.error) return data.error
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 function kindLabel(kind: string): string {
@@ -240,9 +277,10 @@ async function loadAdmin() {
   if (!isAdmin.value) return
   adminLoading.value = true
   adminError.value = ''
-  const [statsResult, usersResult] = await Promise.allSettled([
+  const [statsResult, usersResult, allUsersResult] = await Promise.allSettled([
     adminMemoriesApi.stats(),
     adminMemoriesApi.users(200),
+    usersApi.list(),
   ])
   if (statsResult.status === 'fulfilled') {
     adminStats.value = statsResult.value
@@ -256,6 +294,7 @@ async function loadAdmin() {
     adminUsers.value = []
     if (!adminError.value) adminError.value = describeError(usersResult.reason)
   }
+  allUsers.value = allUsersResult.status === 'fulfilled' ? allUsersResult.value : []
   adminLoading.value = false
 }
 
@@ -318,40 +357,61 @@ async function clearMemories() {
   }
 }
 
-async function inspectUser(user: AdminMemoryUser) {
+async function changeUser(userId: string) {
+  if (!isAdmin.value) return
+  if (!userId || userId === currentUserId.value) {
+    const resolved = userId || currentUserId.value
+    selectedUserId.value = resolved
+    userPickerValue.value = resolved
+    adminPurpose.value = ''
+    adminMemories.value = []
+    adminMemoriesError.value = ''
+    adminMemoriesLoading.value = false
+    return
+  }
+  const previous = selectedUserId.value
   let purpose = ''
   try {
     const { value } = await ElMessageBox.prompt(
-      `查看用户「${adminUserLabel(user)}」的长期记忆正文需要填写审计用途，该用途会随访问写入审计日志。`,
-      '查看用户记忆',
+      `查看用户「${userLabelFor(userId)}」的长期记忆正文需要填写审计用途，该用途会随访问写入审计日志。`,
+      '切换查看用户',
       {
         confirmButtonText: '继续查看',
         cancelButtonText: '取消',
         inputPlaceholder: '例如：工单 #123 用户数据排查',
-        inputValidator: (input) =>
-          input && input.trim() ? true : '请填写审计用途',
+        inputValidator: (input) => (input && input.trim() ? true : '请填写审计用途'),
       },
     )
     purpose = value.trim()
   } catch {
+    userPickerValue.value = previous
     return
   }
-  adminSelectedUser.value = user
+  selectedUserId.value = userId
   adminPurpose.value = purpose
   adminMemories.value = []
   adminMemoriesError.value = ''
-  adminDrawerVisible.value = true
   await loadAdminUserMemories()
 }
 
+function selectAdminUser(user: AdminMemoryUser) {
+  userPickerValue.value = user.user_id
+  void changeUser(user.user_id)
+}
+
+function refreshCurrent() {
+  if (viewingOther.value) void loadAdminUserMemories()
+  else void load()
+}
+
 async function openAdminRuns() {
-  const user = adminSelectedUser.value
-  if (!user) return
+  const userId = selectedUserId.value
+  if (!userId) return
   adminRunsVisible.value = true
   adminRunsLoading.value = true
   adminRunsError.value = ''
   try {
-    adminRuns.value = await adminMemoriesApi.consolidationRuns(user.user_id, 100)
+    adminRuns.value = await adminMemoriesApi.consolidationRuns(userId, 100)
   } catch (err) {
     adminRuns.value = []
     adminRunsError.value = describeError(err)
@@ -361,26 +421,34 @@ async function openAdminRuns() {
 }
 
 async function loadAdminUserMemories() {
-  const user = adminSelectedUser.value
-  if (!user || !adminPurpose.value) return
+  const userId = selectedUserId.value
+  const purpose = adminPurpose.value
+  if (!userId || !purpose) return
   adminMemoriesLoading.value = true
   adminMemoriesError.value = ''
   try {
-    adminMemories.value = await adminMemoriesApi.list(user.user_id, adminPurpose.value)
+    const rows = await adminMemoriesApi.list(userId, purpose)
+    if (selectedUserId.value === userId && adminPurpose.value === purpose) {
+      adminMemories.value = rows
+    }
   } catch (err) {
-    adminMemories.value = []
-    adminMemoriesError.value = describeError(err)
+    if (selectedUserId.value === userId && adminPurpose.value === purpose) {
+      adminMemories.value = []
+      adminMemoriesError.value = describeError(err)
+    }
   } finally {
-    adminMemoriesLoading.value = false
+    if (selectedUserId.value === userId && adminPurpose.value === purpose) {
+      adminMemoriesLoading.value = false
+    }
   }
 }
 
 async function removeAdminMemory(memory: MemoryInfo) {
-  const user = adminSelectedUser.value
-  if (!user) return
+  const userId = selectedUserId.value
+  if (!userId) return
   try {
     await ElMessageBox.confirm(
-      `确定删除用户「${adminUserLabel(user)}」的这条记忆吗？\n\n「${memory.content}」\n\n删除后该记忆将不再用于该用户后续对话。`,
+      `确定删除用户「${userLabelFor(userId)}」的这条记忆吗？\n\n「${memory.content}」\n\n删除后该记忆将不再用于该用户后续对话。`,
       '删除用户记忆',
       {
         confirmButtonText: '删除',
@@ -393,7 +461,7 @@ async function removeAdminMemory(memory: MemoryInfo) {
   }
   adminDeletingId.value = memory.id
   try {
-    await adminMemoriesApi.remove(user.user_id, memory.id)
+    await adminMemoriesApi.remove(userId, memory.id)
     adminMemories.value = adminMemories.value.filter((item) => item.id !== memory.id)
     void loadAdmin()
     ElMessage.success('记忆已删除')
@@ -404,14 +472,11 @@ async function removeAdminMemory(memory: MemoryInfo) {
   }
 }
 
-function resetAdminDrawer() {
-  adminSelectedUser.value = null
-  adminPurpose.value = ''
-  adminMemories.value = []
-  adminMemoriesError.value = ''
-}
-
 onMounted(() => {
+  if (isAdmin.value && currentUserId.value) {
+    selectedUserId.value = currentUserId.value
+    userPickerValue.value = currentUserId.value
+  }
   void load()
   void loadStats()
   void loadAdmin()
@@ -425,12 +490,16 @@ onMounted(() => {
       subtitle="查看个人长期记忆与读写状态，并提供管理员侧的全局统计和用户记忆审计入口"
     >
       <template #actions>
-        <span v-if="summary" class="muted summary">{{ summary }}</span>
-        <el-button :loading="loading" @click="load">
+        <span v-if="summary && (!isAdmin || viewingSelf)" class="muted summary">{{ summary }}</span>
+        <el-button
+          :loading="viewingOther ? adminMemoriesLoading : loading"
+          @click="refreshCurrent"
+        >
           <el-icon><Refresh /></el-icon>
           刷新
         </el-button>
         <el-button
+          v-if="!isAdmin || viewingSelf"
           type="danger"
           plain
           :icon="Delete"
@@ -443,14 +512,36 @@ onMounted(() => {
       </template>
     </PageHeader>
 
-    <el-alert
-      type="info"
-      :closable="false"
-      show-icon
-      title="个人记忆仅对你本人可见；管理员只有填写审计用途后才能查看指定用户的记忆正文。"
-    />
+    <div v-if="isAdmin" class="card filter-card user-picker-card">
+      <span class="picker-label">查看用户</span>
+      <el-select
+        v-model="userPickerValue"
+        filterable
+        class="user-picker-select"
+        placeholder="选择要查看的用户"
+        @change="changeUser"
+      >
+        <el-option
+          v-for="option in userOptions"
+          :key="option.value"
+          :label="option.label"
+          :value="option.value"
+        />
+      </el-select>
+      <small class="muted">
+        选择其他用户需填写审计用途；页面只展示所选用户的长期记忆。
+      </small>
+    </div>
 
-    <div class="stat-grid">
+    <template v-if="!isAdmin || viewingSelf">
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        title="个人记忆仅对你本人可见；管理员只有填写审计用途后才能查看指定用户的记忆正文。"
+      />
+
+      <div class="stat-grid">
       <div class="card stat-card">
         <span class="stat-label">记忆总数</span>
         <strong class="stat-value">{{ stats?.total ?? memories.length }}</strong>
@@ -626,13 +717,163 @@ onMounted(() => {
         </template>
       </el-table>
     </div>
+    </template>
+
+    <template v-else>
+      <el-alert
+        type="warning"
+        :closable="false"
+        show-icon
+        :title="`正在查看用户「${selectedUserLabel}」的长期记忆`"
+        :description="`审计用途：${adminPurpose}；本次读取已写入审计日志。`"
+      />
+
+      <div class="stat-grid">
+        <div class="card stat-card">
+          <span class="stat-label">记忆总数</span>
+          <strong class="stat-value">
+            {{ selectedUserStats?.total ?? adminMemories.length }}
+          </strong>
+          <small class="muted">当前用户仅统计 active 记忆</small>
+        </div>
+        <div class="card stat-card stat-card-wide">
+          <span class="stat-label">类型分布</span>
+          <div class="kind-chips">
+            <el-tag
+              v-for="[kind, count] in kindEntries(selectedUserStats?.by_kind)"
+              :key="kind"
+              size="small"
+              effect="light"
+              round
+              :type="kindTagType(kind)"
+            >
+              {{ kindLabel(kind) }} {{ count }}
+            </el-tag>
+            <span v-if="!kindEntries(selectedUserStats?.by_kind).length" class="muted">
+              暂无数据
+            </span>
+          </div>
+          <small class="muted">最近更新 {{ formatDate(selectedUserStats?.updated_at) }}</small>
+        </div>
+        <div class="card stat-card stat-card-wide">
+          <span class="stat-label">作用域分布</span>
+          <div v-if="selectedUserStats" class="kind-chips">
+            <el-tag
+              v-for="[scope, count] in scopeBreakdown(selectedUserStats.by_scope)"
+              :key="scope"
+              size="small"
+              effect="plain"
+              round
+              :type="scopeTagType(scope)"
+            >
+              {{ scopeLabel(scope) }} {{ count }}
+            </el-tag>
+          </div>
+          <span v-else class="muted">暂无数据</span>
+          <small class="muted">按用户级 / 工作区级 / Agent 级统计</small>
+        </div>
+      </div>
+
+      <el-alert
+        v-if="adminMemoriesError"
+        type="error"
+        :closable="false"
+        show-icon
+        :title="adminMemoriesError"
+      >
+        <el-button link type="primary" @click="loadAdminUserMemories">重试</el-button>
+      </el-alert>
+
+      <div class="card table-card">
+        <div class="user-view-toolbar">
+          <span class="muted">{{ adminMemories.length }} 条记忆</span>
+          <div class="drawer-toolbar-actions">
+            <el-button @click="openAdminRuns">整理记录</el-button>
+            <el-button :loading="adminMemoriesLoading" @click="loadAdminUserMemories">
+              <el-icon><Refresh /></el-icon>
+              重新加载
+            </el-button>
+          </div>
+        </div>
+        <el-table
+          v-loading="adminMemoriesLoading"
+          :data="adminMemories"
+          row-key="id"
+          empty-text="该用户暂无长期记忆"
+        >
+          <el-table-column label="类型" width="90">
+            <template #default="{ row }">
+              <el-tag size="small" effect="light" round :type="kindTagType(row.kind)">
+                {{ kindLabel(row.kind) }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="作用域" width="104">
+            <template #default="{ row }">
+              <el-tag size="small" effect="plain" round :type="scopeTagType(row.scope)">
+                {{ scopeLabel(row.scope) }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="状态" width="100">
+            <template #default="{ row }">
+              <el-tag
+                size="small"
+                effect="light"
+                round
+                :type="
+                  row.status === 'active'
+                    ? 'success'
+                    : row.status === 'conflicted'
+                      ? 'warning'
+                      : row.status === 'deleted'
+                        ? 'danger'
+                        : 'info'
+                "
+              >
+                {{ row.status || 'active' }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="记忆内容" min-width="300">
+            <template #default="{ row }">
+              <div class="memory-content">{{ row.content }}</div>
+              <div v-if="memorySource(row)" class="muted mono memory-source">
+                {{ memorySource(row) }}
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="置信度" width="90">
+            <template #default="{ row }">{{ confidencePercent(row.confidence) }}%</template>
+          </el-table-column>
+          <el-table-column label="更新时间" width="160">
+            <template #default="{ row }">{{ formatDate(row.updated_at) }}</template>
+          </el-table-column>
+          <el-table-column label="操作" width="80" fixed="right">
+            <template #default="{ row }">
+              <el-button
+                link
+                type="danger"
+                :loading="adminDeletingId === row.id"
+                @click="removeAdminMemory(row)"
+              >
+                删除
+              </el-button>
+            </template>
+          </el-table-column>
+          <template #empty>
+            <el-empty :image-size="90" description="该用户暂无长期记忆" />
+          </template>
+        </el-table>
+      </div>
+    </template>
 
     <template v-if="isAdmin">
       <div class="section-heading">
         <div>
-          <h3>管理员统计</h3>
+          <h3>全局统计</h3>
           <p class="muted">
-            全局记忆概况与用户分布。默认只展示统计，查看某个用户的正文需要填写审计用途。
+            全局记忆概况与用户分布。点击用户或在页面顶部选择用户后，只展示该用户的记忆正文；查看他人正文需填写审计用途。
           </p>
         </div>
         <el-button :loading="adminLoading" @click="loadAdmin">
@@ -704,7 +945,7 @@ onMounted(() => {
           row-key="user_id"
           class="admin-table"
           empty-text="暂无用户记忆数据"
-          @row-click="inspectUser"
+          @row-click="selectAdminUser"
         >
           <el-table-column label="用户" min-width="240">
             <template #default="{ row }">
@@ -756,7 +997,7 @@ onMounted(() => {
           </el-table-column>
           <el-table-column label="操作" width="110" fixed="right">
             <template #default="{ row }">
-              <el-button link type="primary" @click.stop="inspectUser(row)">
+              <el-button link type="primary" @click.stop="selectAdminUser(row)">
                 查看正文
               </el-button>
             </template>
@@ -779,115 +1020,6 @@ onMounted(() => {
         </p>
       </div>
     </div>
-
-    <el-drawer
-      v-model="adminDrawerVisible"
-      :title="adminDrawerTitle"
-      size="720px"
-      @closed="resetAdminDrawer"
-    >
-      <div class="drawer-stack">
-        <el-alert
-          type="warning"
-          :closable="false"
-          show-icon
-          :title="`审计用途：${adminPurpose}`"
-          description="本次查看会写入审计日志；关闭抽屉后正文不会被前端缓存。"
-        />
-        <div class="drawer-toolbar">
-          <span class="muted">{{ adminMemories.length }} 条记忆</span>
-          <div class="drawer-toolbar-actions">
-            <el-button @click="openAdminRuns">整理记录</el-button>
-            <el-button
-              :loading="adminMemoriesLoading"
-              @click="loadAdminUserMemories"
-            >
-              <el-icon><Refresh /></el-icon>
-              重新加载
-            </el-button>
-          </div>
-        </div>
-        <el-alert
-          v-if="adminMemoriesError"
-          type="error"
-          :closable="false"
-          show-icon
-          :title="adminMemoriesError"
-        >
-          <el-button link type="primary" @click="loadAdminUserMemories">重试</el-button>
-        </el-alert>
-        <el-table
-          v-loading="adminMemoriesLoading"
-          :data="adminMemories"
-          row-key="id"
-          empty-text="该用户暂无长期记忆"
-        >
-          <el-table-column label="类型" width="90">
-            <template #default="{ row }">
-              <el-tag size="small" effect="light" round :type="kindTagType(row.kind)">
-                {{ kindLabel(row.kind) }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="作用域" width="100">
-            <template #default="{ row }">
-              <el-tag size="small" effect="plain" round :type="scopeTagType(row.scope)">
-                {{ scopeLabel(row.scope) }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="状态" width="110">
-            <template #default="{ row }">
-              <el-tag
-                size="small"
-                effect="light"
-                round
-                :type="
-                  row.status === 'active'
-                    ? 'success'
-                    : row.status === 'conflicted'
-                      ? 'warning'
-                      : row.status === 'deleted'
-                        ? 'danger'
-                        : 'info'
-                "
-              >
-                {{ row.status || 'active' }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="记忆内容" min-width="300">
-            <template #default="{ row }">
-              <div class="memory-content">{{ row.content }}</div>
-              <div v-if="memorySource(row)" class="muted mono memory-source">
-                {{ memorySource(row) }}
-              </div>
-            </template>
-          </el-table-column>
-          <el-table-column label="置信度" width="90">
-            <template #default="{ row }">{{ confidencePercent(row.confidence) }}%</template>
-          </el-table-column>
-          <el-table-column label="更新时间" width="160">
-            <template #default="{ row }">{{ formatDate(row.updated_at) }}</template>
-          </el-table-column>
-          <el-table-column label="操作" width="80" fixed="right">
-            <template #default="{ row }">
-              <el-button
-                link
-                type="danger"
-                :loading="adminDeletingId === row.id"
-                @click="removeAdminMemory(row)"
-              >
-                删除
-              </el-button>
-            </template>
-          </el-table-column>
-          <template #empty>
-            <el-empty :image-size="90" description="该用户暂无长期记忆" />
-          </template>
-        </el-table>
-      </div>
-    </el-drawer>
 
     <el-dialog v-model="adminRunsVisible" title="用户记忆整理记录" width="860px" top="6vh">
       <el-alert
@@ -1000,6 +1132,27 @@ onMounted(() => {
   width: 130px;
 }
 
+.user-picker-card {
+  gap: 12px;
+}
+
+.picker-label {
+  font-size: 12px;
+  color: var(--app-muted);
+}
+
+.user-picker-select {
+  width: 320px;
+  max-width: 100%;
+}
+
+.user-view-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+}
+
 .table-card {
   padding: 4px 4px 8px;
 }
@@ -1056,21 +1209,9 @@ onMounted(() => {
   margin-top: 3px;
 }
 
-.drawer-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
 .drawer-toolbar-actions {
   display: flex;
   gap: 6px;
-}
-
-.drawer-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
 }
 
 .hint-card {

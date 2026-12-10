@@ -131,14 +131,14 @@ async def test_personal_quota_rejects_oversized_agent_write(
     (service.owner_root(actor.user_id) / "big.bin").write_bytes(b"x" * (900 * 1024))
     await FilesService.note_workspace_write(actor)
 
-    with pytest.raises(PayloadTooLargeError, match="Storage quota exceeded"):
+    with pytest.raises(PayloadTooLargeError, match="存储配额已超出"):
         await write_file_tool(
             {"path": "more.bin", "content": "y" * (200 * 1024)}, context
         )
     assert not (service.owner_root(actor.user_id) / "more.bin").exists()
 
     await write_file_tool({"path": "small.txt", "content": "seed"}, context)
-    with pytest.raises(PayloadTooLargeError, match="Storage quota exceeded"):
+    with pytest.raises(PayloadTooLargeError, match="存储配额已超出"):
         await write_file_tool(
             {"path": "small.txt", "content": "z" * (200 * 1024), "append": True},
             context,

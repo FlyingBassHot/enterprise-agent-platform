@@ -17,7 +17,7 @@ async def search_tools_tool(
     arguments: dict[str, Any], ctx: ToolContext
 ) -> dict[str, Any]:
     raise ToolError(
-        "platform_search_tools must be executed by the platform tool service"
+        "platform_search_tools 必须由平台工具服务执行"
     )
 
 

@@ -21,6 +21,16 @@ import { formatBytes, formatDate, shortId } from '@/utils/format'
 const auth = useAuthStore()
 const canWrite = computed(() => auth.has('knowledge:write_all'))
 
+const PREVIEW_WARNING_LABELS: Record<string, string> = {
+  parsed_preview_missing: '未找到已解析的预览内容，请重新解析文档。',
+  preview_generated_from_chunks: '解析 Markdown 缺失，当前预览由切片拼接生成。',
+  preview_unavailable: '预览暂不可用，请稍后重试。',
+}
+
+function previewWarningLabel(warning: string): string {
+  return PREVIEW_WARNING_LABELS[warning] || '预览存在异常。'
+}
+
 const stats = ref<AdminKnowledgeStats | null>(null)
 const users = ref<AdminKnowledgeUser[]>([])
 const usersLoading = ref(false)
@@ -91,7 +101,7 @@ function errorText(error: unknown): string {
       }
     }
   }
-  return error instanceof Error ? error.message : '请求失败'
+  return error instanceof Error && /[\u4e00-\u9fff]/.test(error.message) ? error.message : '请求失败'
 }
 
 function documentStatus(status: string): 'success' | 'warning' | 'danger' | 'info' | 'primary' {
@@ -615,7 +625,7 @@ onBeforeUnmount(clearOriginal)
             type="info"
             :closable="false"
             show-icon
-            :title="warning"
+            :title="previewWarningLabel(warning)"
           />
           <markdown-renderer v-if="preview?.markdown" :content="preview.markdown" />
           <el-empty v-else-if="!previewLoading && !previewError" description="暂无解析正文" />

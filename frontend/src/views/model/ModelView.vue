@@ -13,10 +13,23 @@ import type {
   ModelConfig,
   ModelProvider,
   ProviderProbe,
+  RagModelRoleName,
 } from '@/types/api'
 import { formatDate } from '@/utils/format'
 
 const auth = useAuthStore()
+
+const MODEL_ROLE_OPTIONS: Array<{
+  value: RagModelRoleName
+  label: string
+  hint: string
+}> = [
+  { value: 'chat', label: 'Chat', hint: '普通对话与 Agent 执行' },
+  { value: 'vision', label: 'Vision', hint: '图片/扫描件解析' },
+  { value: 'embedding', label: 'Embedding', hint: '知识与记忆向量化' },
+  { value: 'memory', label: 'Memory', hint: '长期记忆抽取' },
+  { value: 'reranker', label: 'Reranker', hint: '检索结果重排' },
+]
 
 const activeTab = ref<'providers' | 'configs' | 'roles'>('providers')
 const providers = ref<ModelProvider[]>([])
@@ -89,6 +102,7 @@ const configForm = ref({
   display_name: '',
   provider_id: '',
   model_name: '',
+  roles: ['chat'] as RagModelRoleName[],
   temperature: 0.2,
   max_tokens: 8192,
   top_p: 1,
@@ -121,7 +135,7 @@ function describeError(value: unknown): string {
     const response = (value as { response?: { data?: { message?: string } } }).response
     if (response?.data?.message) return response.data.message
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 function providerTypeLabel(type: string): string {
@@ -129,6 +143,14 @@ function providerTypeLabel(type: string): string {
   if (type === 'local') return '本地（OpenAI 兼容）'
   if (type === 'openai_compatible') return 'OpenAI 兼容'
   return type
+}
+
+function modelRoleLabel(role: RagModelRoleName): string {
+  return MODEL_ROLE_OPTIONS.find((item) => item.value === role)?.label || role
+}
+
+function onRolesChange(value: Array<string | number | boolean>): void {
+  if (value.includes('vision')) configForm.value.supports_vision = true
 }
 
 function capabilityLabels(config: ModelConfig): string[] {
@@ -498,6 +520,9 @@ function openConfigDialog(config?: ModelConfig) {
       display_name: config.display_name,
       provider_id: config.provider_id,
       model_name: config.model_name,
+      roles: config.roles?.length
+        ? [...config.roles]
+        : (['chat'] as RagModelRoleName[]),
       temperature: config.params.temperature,
       max_tokens: config.params.max_tokens,
       top_p: config.params.top_p,
@@ -527,6 +552,7 @@ function openConfigDialog(config?: ModelConfig) {
       display_name: '',
       provider_id: preferred?.id || '',
       model_name: '',
+      roles: ['chat'],
       temperature: 0.2,
       max_tokens: 8192,
       top_p: 1,
@@ -572,7 +598,8 @@ function applyCatalogValues(lookup: ModelCatalogLookup): void {
   configForm.value.supports_streaming = entry.supports_streaming
   configForm.value.supports_json = entry.supports_json
   configForm.value.supports_reasoning = entry.supports_reasoning
-  configForm.value.supports_vision = entry.supports_vision
+  configForm.value.supports_vision =
+    entry.supports_vision || configForm.value.roles.includes('vision')
   configForm.value.reasoning_field = entry.reasoning_field
   configForm.value.thinking_format = entry.thinking_format
 }
@@ -674,6 +701,14 @@ async function saveConfig() {
     ElMessage.warning('请填写模型名称')
     return
   }
+  if (!configForm.value.roles.length) {
+    ElMessage.warning('请至少选择一个模型类别')
+    return
+  }
+  if (configForm.value.is_default && !configForm.value.roles.includes('chat')) {
+    ElMessage.warning('默认模型必须勾选 Chat 类别')
+    return
+  }
   if (!advancedOverride.value) {
     // A click can reach Save before the input blur handler finishes; make sure
     // the detected catalog values are applied before validating the budget.
@@ -696,6 +731,7 @@ async function saveConfig() {
     display_name: configForm.value.display_name,
     provider_id: configForm.value.provider_id,
     model_name: configForm.value.model_name.trim(),
+    roles: [...configForm.value.roles],
     params: {
       temperature: configForm.value.temperature,
       max_tokens: configForm.value.max_tokens,
@@ -808,6 +844,11 @@ onMounted(load)
           <strong>模型配置</strong>引用供应商，定义模型名、采样参数与能力。一个供应商可被多个模型配置复用。
         </li>
         <li>
+          每个模型配置需要勾选<strong>模型类别</strong>（Chat / Vision / Embedding / Memory / Reranker，可多选）：
+          RAG 角色下拉只显示勾选对应类别的配置，普通用户的模型选择只显示 Chat 类别；
+          默认模型也必须包含 Chat。
+        </li>
+        <li>
           推荐流程：<strong>供应商先“测试连接”</strong>，成功后点“选择模型”，勾选该连接下要开放的模型；
           每个勾选的模型都会生成一条启用中的模型配置，<strong>普通用户只能使用这里勾选的模型</strong>。
           取消勾选只会停用对应配置，不会删除，避免影响已绑定的 Agent。
@@ -913,6 +954,19 @@ onMounted(load)
                   </el-tag>
                 </div>
                 <div class="record-attrs">
+                  <span class="record-attr">
+                    <span class="muted">类别</span>
+                    <el-tag
+                      v-for="role in row.roles"
+                      :key="role"
+                      size="small"
+                      type="warning"
+                      effect="plain"
+                    >
+                      {{ modelRoleLabel(role) }}
+                    </el-tag>
+                    <span v-if="!row.roles?.length" class="muted">未声明</span>
+                  </span>
                   <span class="record-attr">
                     <span class="muted">供应商</span>
                     <span>{{ row.provider_name }}</span>
@@ -1060,6 +1114,26 @@ onMounted(load)
       width="640px"
     >
       <el-form label-position="top" @submit.prevent="saveConfig">
+        <el-form-item label="模型类别（可多选）" required>
+          <el-checkbox-group
+            v-model="configForm.roles"
+            class="role-options"
+            @change="onRolesChange"
+          >
+            <el-checkbox
+              v-for="option in MODEL_ROLE_OPTIONS"
+              :key="option.value"
+              :value="option.value"
+            >
+              <span class="role-option-label">{{ option.label }}</span>
+              <span class="muted role-option-hint">{{ option.hint }}</span>
+            </el-checkbox>
+          </el-checkbox-group>
+          <div class="inline-hint muted">
+            只有勾选对应类别的模型配置，才会出现在 RAG 角色的模型列表和普通用户的模型选择中；
+            Vision 会自动开启“支持图片输入”，Embedding 仍需在 RAG 角色里填写向量维度。
+          </div>
+        </el-form-item>
         <div class="grid-2">
           <el-form-item label="配置名称" required>
             <el-input
@@ -1384,6 +1458,20 @@ onMounted(load)
             默认
           </el-tag>
         </el-descriptions-item>
+        <el-descriptions-item label="模型类别" :span="2">
+          <div class="cap-tags">
+            <el-tag
+              v-for="role in detailConfig.roles"
+              :key="role"
+              size="small"
+              type="warning"
+              effect="plain"
+            >
+              {{ modelRoleLabel(role) }}
+            </el-tag>
+            <span v-if="!detailConfig.roles?.length" class="muted">未声明</span>
+          </div>
+        </el-descriptions-item>
         <el-descriptions-item label="能力" :span="2">
           <div class="cap-tags">
             <el-tag v-if="detailConfig.capabilities.supports_tools" size="small" effect="plain">工具</el-tag>
@@ -1685,6 +1773,33 @@ onMounted(load)
 
 .detail-tag {
   margin-left: 8px;
+}
+
+.role-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  width: 100%;
+}
+
+.role-options :deep(.el-checkbox) {
+  height: auto;
+  margin-right: 0;
+}
+
+.role-options :deep(.el-checkbox__label) {
+  display: inline-flex;
+  flex-direction: column;
+  line-height: 1.35;
+}
+
+.role-option-label {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.role-option-hint {
+  font-size: 10.5px;
 }
 
 .grid-2 {

@@ -38,20 +38,20 @@ async def _validate_url(url: str) -> str:
     settings = get_settings()
     parts = urlsplit(url)
     if parts.scheme not in {"http", "https"}:
-        raise ToolError("Only http and https URLs are allowed")
+        raise ToolError("只允许 http 和 https URL")
     host = (parts.hostname or "").lower()
     if not host:
-        raise ToolError("URL must include a host")
+        raise ToolError("URL 必须包含主机名")
     if parts.username or parts.password:
-        raise ToolError("URL credentials are not allowed")
+        raise ToolError("不允许在 URL 中嵌入凭据")
     allowlist = list(settings.web_fetch_allowed_hosts)
     if allowlist and not _host_allowed(host, allowlist):
-        raise ToolError(f"Host '{host}' is not in APP_WEB_FETCH_ALLOWED_HOSTS")
+        raise ToolError(f"主机 '{host}' 不在 APP_WEB_FETCH_ALLOWED_HOSTS 中")
     port = parts.port or (443 if parts.scheme == "https" else 80)
     try:
         addresses = await _resolve_addresses(host, port)
     except OSError as exc:
-        raise ToolError(f"Could not resolve host '{host}': {exc}") from exc
+        raise ToolError(f"无法解析主机 '{host}'：{exc}") from exc
     benchmark = ipaddress.ip_network("198.18.0.0/15")
     blocked = sorted(
         {
@@ -65,7 +65,7 @@ async def _validate_url(url: str) -> str:
         }
     )
     if blocked:
-        raise ToolError(f"Refusing non-public address(es) for '{host}': {', '.join(blocked)}")
+        raise ToolError(f"拒绝为 '{host}' 使用非公网地址：{', '.join(blocked)}")
     return url
 
 
@@ -91,7 +91,7 @@ async def web_fetch_tool(arguments: dict[str, Any], ctx: ToolContext) -> dict[st
     settings = get_settings()
     url = str(arguments.get("url") or "").strip()
     if not url:
-        raise ToolError("url is required")
+        raise ToolError("url 不能为空")
     max_chars = int(arguments.get("max_chars") or settings.web_fetch_max_chars)
     max_chars = max(500, min(30000, max_chars))
     byte_limit = max(1, int(settings.web_fetch_max_kb)) * 1024
@@ -110,12 +110,12 @@ async def web_fetch_tool(arguments: dict[str, Any], ctx: ToolContext) -> dict[st
                 if response.status_code in {301, 302, 303, 307, 308}:
                     location = response.headers.get("location")
                     if not location:
-                        raise ToolError("Redirect response had no Location header")
+                        raise ToolError("重定向响应缺少 Location 头")
                     current = urljoin(current, location)
                     continue
                 if response.status_code >= 400:
                     raise ToolError(
-                        f"Web page returned {response.status_code}: {current}"
+                        f"网页返回 {response.status_code}：{current}"
                     )
                 async for chunk in response.aiter_bytes():
                     room = byte_limit - len(payload)
@@ -127,16 +127,16 @@ async def web_fetch_tool(arguments: dict[str, Any], ctx: ToolContext) -> dict[st
                 final_url = str(response.url)
         break
     else:
-        raise ToolError("Too many redirects")
+        raise ToolError("重定向次数过多")
 
     if not content_type.startswith(("text/", "application/xhtml")):
-        raise ToolError(f"Unsupported content type: {content_type or 'unknown'}")
+        raise ToolError(f"不支持的内容类型：{content_type or '未知'}")
     raw = payload.decode(_charset(content_type), errors="replace")
     if "html" in content_type or raw.lstrip().startswith("<"):
         try:
             title, text, links = _extract_html(raw, final_url)
         except Exception as exc:  # noqa: BLE001 - malformed HTML
-            raise ToolError(f"Failed to parse HTML: {exc}") from exc
+            raise ToolError(f"解析 HTML 失败：{exc}") from exc
     else:
         title, text, links = "", " ".join(raw.split()), []
     return {

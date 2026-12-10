@@ -174,7 +174,7 @@ class ToolService(ToolGateway):
         missing = [name for name in requested if name not in rows or not rows[name].enabled]
         if missing:
             raise ValidationError(
-                "Unknown or disabled tools: " + ", ".join(missing),
+                "未知或已禁用的工具：" + ", ".join(missing),
                 details={"missing": missing},
             )
         grants = await self.repo.grants_for_tools([rows[name].id for name in requested])
@@ -198,7 +198,7 @@ class ToolService(ToolGateway):
             if existing is None:
                 tool = Tool(
                     name=descriptor.name,
-                    display_name=descriptor.name,
+                    display_name=descriptor.display_name or descriptor.name,
                     description=descriptor.description,
                     version=descriptor.version,
                     source_type=ToolSourceType.NATIVE.value,
@@ -249,7 +249,7 @@ class ToolService(ToolGateway):
 
     async def create_tool(self, payload: ToolCreate, actor: UserContext) -> ToolOut:
         if await self.repo.get_by_name(payload.name) is not None:
-            raise ConflictError(f"Tool {payload.name} already exists")
+            raise ConflictError(f"工具 {payload.name} 已存在")
         if payload.source_type == ToolSourceType.HTTP.value:
             tool = self._build_http_tool(payload, actor)
         else:
@@ -285,7 +285,7 @@ class ToolService(ToolGateway):
             blocked = sorted(protected.intersection(data))
             if blocked:
                 raise ToolDefinitionError(
-                    f"Native tool security fields are code-owned: {', '.join(blocked)}"
+                    f"原生工具的安全字段由代码管理：{', '.join(blocked)}"
                 )
         if tool.source_type == ToolSourceType.MCP.value:
             # MCP tools mirror the remote server. Schemas and the discovery
@@ -294,7 +294,7 @@ class ToolService(ToolGateway):
             blocked = sorted(protected.intersection(data))
             if blocked:
                 raise ToolDefinitionError(
-                    "MCP tool schemas and config are owned by server sync: "
+                    "MCP 工具的 schema 和配置由服务端同步管理："
                     + ", ".join(blocked)
                 )
         if "config" in data:
@@ -341,11 +341,11 @@ class ToolService(ToolGateway):
     async def delete_tool(self, tool_id: str, actor: UserContext | None = None) -> None:
         tool = await self._load(tool_id)
         if tool.source_type == ToolSourceType.NATIVE.value:
-            raise ToolDefinitionError("Native tools are managed by code and cannot be deleted")
+            raise ToolDefinitionError("原生工具由代码管理，不能删除")
         if tool.source_type == ToolSourceType.MCP.value:
             raise ToolDefinitionError(
-                "MCP tools are managed by server sync; remove the tool remotely or "
-                "delete/disable the MCP server instead"
+                "MCP 工具由服务端同步管理；请在远端移除该工具，或"
+                "删除/禁用对应的 MCP 服务端"
             )
         await self.db.delete(tool)
         await self.db.commit()
@@ -384,7 +384,7 @@ class ToolService(ToolGateway):
         missing = [user_id for user_id in wanted if user_id not in users]
         if missing:
             raise ValidationError(
-                "Unknown user ids: " + ", ".join(missing),
+                "未知用户 ID：" + ", ".join(missing),
                 details={"missing": missing},
             )
         deny_subjects = set(wanted)
@@ -423,7 +423,7 @@ class ToolService(ToolGateway):
     ) -> ToolExecutionResult:
         tool = await self.repo.get_by_name(invocation.tool_name)
         if tool is None or not tool.enabled:
-            raise NotFoundError(f"Tool {invocation.tool_name} not found or disabled")
+            raise NotFoundError(f"工具 {invocation.tool_name} 不存在或已禁用")
         return await self._run(
             tool,
             invocation.arguments,
@@ -444,7 +444,7 @@ class ToolService(ToolGateway):
         self, tool_id_or_name: str, arguments: dict[str, Any], actor: UserContext
     ) -> ToolTestResult:
         if not actor.has("tools:write"):
-            raise PermissionDeniedError("Missing permission: tools:write")
+            raise PermissionDeniedError("缺少权限：tools:write")
         tool = await self._load(tool_id_or_name)
         masked = mask_arguments(arguments, tool.sensitive_fields or [])
         decision = decide_tool_call(self._descriptor(tool), bound=True, access_allowed=True)
@@ -505,7 +505,7 @@ class ToolService(ToolGateway):
                     status=ToolExecutionStatus.FAILED.value,
                     output=None,
                     error=(
-                        "tool_call_id reused with different tool or arguments: "
+                        "tool_call_id 被不同的工具或参数复用："
                         f"{tool_call_id}"
                     ),
                     duration_ms=0,
@@ -589,7 +589,7 @@ class ToolService(ToolGateway):
             error = (
                 str(exc)
                 if isinstance(exc, ToolTimeoutError)
-                else f"Tool execution timed out after {timeout_seconds}s"
+                else f"工具执行在 {timeout_seconds} 秒后超时"
             )
             return await self._finish(
                 tool,
@@ -671,11 +671,11 @@ class ToolService(ToolGateway):
 
         query = str(arguments.get("query") or "").strip()
         if not query:
-            raise ToolExecutionError("query is required")
+            raise ToolExecutionError("query 不能为空")
         try:
             limit = int(arguments.get("limit") or 5)
         except (TypeError, ValueError) as exc:
-            raise ToolExecutionError("limit must be an integer") from exc
+            raise ToolExecutionError("limit 必须是整数") from exc
         limit = max(1, min(10, limit))
 
         all_tools = await self.repo.list_tools()
@@ -743,7 +743,7 @@ class ToolService(ToolGateway):
             entry = native_registry.get(tool.name)
             if entry is None:
                 raise ToolExecutionError(
-                    f"Native handler for tool {tool.name} is not registered in this process"
+                    f"工具 {tool.name} 的原生 handler 未在此进程中注册"
                 )
             workspace_facts: WorkspaceFacts | None = None
             if tool.name in _WORKSPACE_TOOL_NAMES:
@@ -779,20 +779,20 @@ class ToolService(ToolGateway):
             server_id = config.get("server_id")
             remote_name = config.get("remote_name")
             if not isinstance(server_id, str) or not server_id:
-                raise ToolExecutionError(f"MCP tool {tool.name} has no server binding")
+                raise ToolExecutionError(f"MCP 工具 {tool.name} 没有服务端绑定")
             if not isinstance(remote_name, str) or not remote_name:
-                raise ToolExecutionError(f"MCP tool {tool.name} has no remote tool name")
+                raise ToolExecutionError(f"MCP 工具 {tool.name} 没有远端工具名")
             server = await self.db.get(MCPServer, server_id)
             if server is None:
                 raise ToolExecutionError(
-                    f"MCP server for tool {tool.name} no longer exists"
+                    f"工具 {tool.name} 对应的 MCP 服务端已不存在"
                 )
             if not server.enabled:
-                raise ToolExecutionError(f"MCP server {server.name} is disabled")
+                raise ToolExecutionError(f"MCP 服务端 {server.name} 已禁用")
             return await call_mcp_tool(
                 server, remote_name, dict(arguments), timeout_seconds
             )
-        raise ToolExecutionError(f"Unsupported tool source type: {tool.source_type}")
+        raise ToolExecutionError(f"不支持的工具来源类型：{tool.source_type}")
 
     async def _finish(
         self,
@@ -888,7 +888,7 @@ class ToolService(ToolGateway):
 
     def _validate_arguments(self, tool: Tool, arguments: dict[str, Any]) -> str | None:
         if not isinstance(arguments, dict):
-            return "Invalid arguments: expected a JSON object"
+            return "无效参数：需要 JSON 对象"
         if "_raw" in arguments:
             raw = str(arguments.get("_raw") or "")
             return (
@@ -907,7 +907,7 @@ class ToolService(ToolGateway):
             return None
         error = errors[0]
         location = ".".join(str(part) for part in error.absolute_path) or "<root>"
-        return f"Invalid arguments at {location}: {error.message}"
+        return f"参数无效（位置 {location}）：{error.message}"
 
     @staticmethod
     def _error_text(exc: Exception) -> str:
@@ -958,12 +958,12 @@ class ToolService(ToolGateway):
         entry = native_registry.get(payload.name)
         if entry is None:
             raise ToolDefinitionError(
-                f"Native tool '{payload.name}' is not registered in this process"
+                f"原生工具 '{payload.name}' 未在此进程中注册"
             )
         descriptor = entry.descriptor
         return Tool(
             name=descriptor.name,
-            display_name=payload.display_name or descriptor.name,
+            display_name=payload.display_name or descriptor.display_name or descriptor.name,
             description=payload.description or descriptor.description,
             version=descriptor.version,
             source_type=ToolSourceType.NATIVE.value,
@@ -993,7 +993,7 @@ class ToolService(ToolGateway):
 
     def _build_http_tool(self, payload: ToolCreate, actor: UserContext) -> Tool:
         if payload.config is None:  # pragma: no cover - schema guarantees this
-            raise ToolDefinitionError("HTTP tools require a config")
+            raise ToolDefinitionError("HTTP 工具需要配置")
         return Tool(
             name=payload.name,
             display_name=payload.display_name or payload.name,
@@ -1024,8 +1024,11 @@ class ToolService(ToolGateway):
         tool.permission_scope = list(descriptor.permission_scope)
         tool.requires_approval = descriptor.requires_approval
         tool.version = descriptor.version
-        if not tool.display_name:
-            tool.display_name = descriptor.name
+        # Backfill rows synced before descriptors carried a display name; an
+        # operator-customized label (different from both name and old default)
+        # is preserved.
+        if not tool.display_name or tool.display_name == tool.name:
+            tool.display_name = descriptor.display_name or tool.name
 
     @staticmethod
     def _row_snapshot(tool: Tool) -> dict[str, Any]:
@@ -1065,7 +1068,7 @@ class ToolService(ToolGateway):
         if tool is None:
             tool = await self.repo.get_by_name(tool_id_or_name)
         if tool is None:
-            raise NotFoundError(f"Tool {tool_id_or_name} not found")
+            raise NotFoundError(f"工具 {tool_id_or_name} 不存在")
         return tool
 
     async def _to_out(self, tool: Tool, *, redact_config: bool = False) -> ToolOut:

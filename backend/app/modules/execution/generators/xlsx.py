@@ -21,11 +21,11 @@ _DANGEROUS_FORMULA = re.compile(
 
 def _validate_formula(value: str) -> str:
     if not value.startswith("=") or not _FORMULA_CHARS.match(value):
-        raise ValueError("formula contains unsupported characters")
+        raise ValueError("公式包含不支持的字符")
     if "[" in value or "]" in value or "\\" in value:
-        raise ValueError("external workbook references are not allowed")
+        raise ValueError("不允许引用外部工作簿")
     if _DANGEROUS_FORMULA.search(value):
-        raise ValueError("formula uses a function that is disabled for generated workbooks")
+        raise ValueError("公式使用了生成工作簿禁用的函数")
     return value
 
 
@@ -66,7 +66,7 @@ def _apply_cell(cell, raw: Any) -> None:
 
     if kind == "formula":
         if not isinstance(value, str):
-            raise ValueError("formula cells must be strings")
+            raise ValueError("公式单元格必须是字符串")
         cell.value = _validate_formula(value)
     elif isinstance(value, str):
         _set_text(cell, value)
@@ -76,9 +76,9 @@ def _apply_cell(cell, raw: Any) -> None:
     if kind == "number" and (
         isinstance(value, bool) or not isinstance(value, (int, float))
     ):
-        raise ValueError("number cells require a numeric value")
+        raise ValueError("数值单元格需要数字")
     if kind == "boolean" and not isinstance(value, bool):
-        raise ValueError("boolean cells require true/false")
+        raise ValueError("布尔单元格需要 true/false")
     if bold or italic:
         cell.font = Font(bold=bold, italic=italic)
     if isinstance(fill, str) and re.fullmatch(r"[0-9A-Fa-f]{6}", fill):

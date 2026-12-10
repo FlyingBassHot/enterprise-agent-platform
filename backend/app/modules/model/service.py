@@ -60,13 +60,13 @@ def _validate_model_budget(params: dict, capabilities: dict) -> None:
     reserve_tokens = int(capabilities.get("reserve_tokens") or 0)
     if max_tokens >= context_window:
         raise ValidationError(
-            "max_tokens must be smaller than context_window "
-            f"({max_tokens} >= {context_window})"
+            "max_tokens 必须小于 context_window "
+            f"（{max_tokens} >= {context_window}）"
         )
     if max_tokens + reserve_tokens >= context_window:
         raise ValidationError(
-            "max_tokens + reserve_tokens must be smaller than context_window "
-            f"({max_tokens} + {reserve_tokens} >= {context_window})"
+            "max_tokens 与 reserve_tokens 之和必须小于 context_window "
+            f"（{max_tokens} + {reserve_tokens} >= {context_window}）"
         )
 
 
@@ -155,10 +155,10 @@ class ModelService(ModelGateway):
         if model_config_id:
             config = await self.repo.get_config(model_config_id)
             if config is None:
-                raise NotFoundError(f"Model config {model_config_id} not found")
+                raise NotFoundError(f"模型配置 {model_config_id} 不存在")
             provider = await self.repo.get_provider(config.provider_id)
             if provider is None:
-                raise NotFoundError("Model provider not found")
+                raise NotFoundError("模型服务商不存在")
         else:
             config = await self.repo.get_default_config() or await self.repo.get_first_enabled()
             if config is None:
@@ -171,11 +171,11 @@ class ModelService(ModelGateway):
                 )
             provider = await self.repo.get_provider(config.provider_id)
             if provider is None:
-                raise NotFoundError("Model provider not found")
+                raise NotFoundError("模型服务商不存在")
         if not config.enabled:
-            raise ModelError(f"Model config {config.name} is disabled")
+            raise ModelError(f"模型配置 {config.name} 已停用")
         if not provider.enabled:
-            raise ModelError(f"Model provider {provider.name} is disabled")
+            raise ModelError(f"模型服务商 {provider.name} 已停用")
         params = config.params or {}
         extra = {**(provider.extra or {}), **(config.extra or {})}
         capabilities = config.capabilities or {}
@@ -239,7 +239,7 @@ class ModelService(ModelGateway):
         resolved = await self.resolve(model_config_id)
         provider_cls = PROVIDERS.get(resolved.provider_type)
         if provider_cls is None:
-            raise ModelError(f"Unsupported provider type: {resolved.provider_type}")
+            raise ModelError(f"不支持的服务商类型：{resolved.provider_type}")
         api_key = ""
         if resolved.config_id:
             config = await self.repo.get_config(resolved.config_id)
@@ -314,7 +314,7 @@ class ModelService(ModelGateway):
             return True
         config = await self.repo.get_config(model_config_id)
         if config is None:
-            raise NotFoundError(f"Model config {model_config_id} not found")
+            raise NotFoundError(f"模型配置 {model_config_id} 不存在")
         return bool((config.capabilities or {}).get("supports_tools", True))
 
     # ---------------------------------------------------------------- providers
@@ -338,7 +338,7 @@ class ModelService(ModelGateway):
 
     async def create_provider(self, payload: ProviderCreate) -> ProviderOut:
         if await self.repo.get_provider_by_name(payload.name):
-            raise ConflictError("Provider name already exists")
+            raise ConflictError("服务商名称已存在")
         provider = ModelProvider(
             name=payload.name,
             provider_type=payload.provider_type,
@@ -356,10 +356,10 @@ class ModelService(ModelGateway):
     async def update_provider(self, provider_id: str, payload: ProviderUpdate) -> ProviderOut:
         provider = await self.repo.get_provider(provider_id)
         if provider is None:
-            raise NotFoundError("Provider not found")
+            raise NotFoundError("服务商不存在")
         if payload.name and payload.name != provider.name:
             if await self.repo.get_provider_by_name(payload.name):
-                raise ConflictError("Provider name already exists")
+                raise ConflictError("服务商名称已存在")
             provider.name = payload.name
         if payload.base_url is not None:
             new_base_url = payload.base_url.rstrip("/") if payload.base_url else None
@@ -369,7 +369,7 @@ class ModelService(ModelGateway):
             provider.base_url = new_base_url
             if provider.provider_type != "mock" and not (provider.base_url or "").strip():
                 raise ValidationError(
-                    "base_url is required for openai_compatible and local providers"
+                    "openai_compatible 和 local 类型服务商必须填写 base_url"
                 )
         if payload.api_key is not None:
             provider.api_key_encrypted = encrypt_secret(payload.api_key)
@@ -385,10 +385,10 @@ class ModelService(ModelGateway):
     async def delete_provider(self, provider_id: str) -> None:
         provider = await self.repo.get_provider(provider_id)
         if provider is None:
-            raise NotFoundError("Provider not found")
+            raise NotFoundError("服务商不存在")
         configs = [c for c in await self.repo.list_configs() if c.provider_id == provider_id]
         if configs:
-            raise ConflictError("Provider is referenced by model configs")
+            raise ConflictError("该服务商已被模型配置引用")
         await self.db.delete(provider)
         await self.db.commit()
 
@@ -407,6 +407,7 @@ class ModelService(ModelGateway):
             model_name=config.model_name,
             params=ModelParams(**(config.params or {})),
             capabilities=ModelCapabilities(**(config.capabilities or {})),
+            roles=list(config.roles or ["chat"]),
             enabled=config.enabled,
             is_default=config.is_default,
             description=config.description,
@@ -433,6 +434,10 @@ class ModelService(ModelGateway):
             provider = providers.get(config.provider_id)
             if not config.enabled or provider is None or not provider.enabled:
                 continue
+            # User-execution overrides are chat; configs only declared for
+            # embedding/reranking/memory must not appear in that selector.
+            if "chat" not in (config.roles or ["chat"]):
+                continue
             capabilities = config.capabilities or {}
             if not bool(capabilities.get("supports_tools", True)):
                 continue
@@ -454,7 +459,7 @@ class ModelService(ModelGateway):
     async def get_config(self, config_id: str) -> ModelConfigOut:
         config = await self.repo.get_config(config_id)
         if config is None:
-            raise NotFoundError("Model config not found")
+            raise NotFoundError("模型配置不存在")
         return await self._config_out(config)
 
     async def list_catalog(self) -> list[CatalogEntryOut]:
@@ -468,7 +473,7 @@ class ModelService(ModelGateway):
         if provider_id:
             provider = await self.repo.get_provider(provider_id)
             if provider is None:
-                raise NotFoundError("Model provider not found")
+                raise NotFoundError("模型服务商不存在")
             probe = await self._probe_provider(provider, model_name)
         return ModelCatalogLookupOut(
             model_name=model_name,
@@ -501,7 +506,7 @@ class ModelService(ModelGateway):
                 latency_ms=int(probe.get("latency_ms") or 0),
             )
         except Exception as exc:  # noqa: BLE001 - probe is strictly best-effort
-            return ModelProbeOut(ok=False, message=str(exc)[:200])
+            return ModelProbeOut(ok=False, message=f"探测失败：{str(exc)[:200]}")
 
     async def probe_provider(self, payload: ProviderProbeIn) -> ProviderProbeOut:
         """Test a provider connection and list the models it serves.
@@ -515,12 +520,12 @@ class ModelService(ModelGateway):
         if payload.provider_id:
             provider = await self.repo.get_provider(payload.provider_id)
             if provider is None:
-                raise NotFoundError("Provider not found")
+                raise NotFoundError("服务商不存在")
         provider_type = payload.provider_type or (
             provider.provider_type if provider else None
         )
         if provider_type is None:
-            raise ValidationError("provider_id or provider_type is required")
+            raise ValidationError("provider_id 或 provider_type 不能为空")
         if provider_type == "mock":
             return ProviderProbeOut(
                 ok=True,
@@ -557,7 +562,7 @@ class ModelService(ModelGateway):
         except Exception as exc:  # noqa: BLE001 - a bad endpoint must not 500
             return ProviderProbeOut(
                 ok=False,
-                message=str(exc)[:200],
+                message=f"探测失败：{str(exc)[:200]}",
                 latency_ms=round((time.perf_counter() - started) * 1000),
             )
         models = [
@@ -575,10 +580,10 @@ class ModelService(ModelGateway):
 
     async def create_config(self, payload: ModelConfigCreate) -> ModelConfigOut:
         if await self.repo.get_config_by_name(payload.name):
-            raise ConflictError("Model config name already exists")
+            raise ConflictError("模型配置名称已存在")
         provider = await self.repo.get_provider(payload.provider_id)
         if provider is None:
-            raise ValidationError("Provider does not exist")
+            raise ValidationError("服务商不存在")
 
         params = payload.params.model_dump()
         capabilities = payload.capabilities.model_dump()
@@ -615,6 +620,7 @@ class ModelService(ModelGateway):
             params=params,
             capabilities=capabilities,
             extra=payload.extra,
+            roles=list(payload.roles),
             enabled=payload.enabled,
             is_default=payload.is_default,
             description=payload.description,
@@ -627,10 +633,10 @@ class ModelService(ModelGateway):
     async def update_config(self, config_id: str, payload: ModelConfigUpdate) -> ModelConfigOut:
         config = await self.repo.get_config(config_id)
         if config is None:
-            raise NotFoundError("Model config not found")
+            raise NotFoundError("模型配置不存在")
         if payload.provider_id:
             if await self.repo.get_provider(payload.provider_id) is None:
-                raise ValidationError("Provider does not exist")
+                raise ValidationError("服务商不存在")
             config.provider_id = payload.provider_id
         if payload.display_name is not None:
             config.display_name = payload.display_name
@@ -702,6 +708,8 @@ class ModelService(ModelGateway):
             config.capabilities = next_capabilities
         if payload.extra is not None:
             config.extra = payload.extra
+        if payload.roles is not None:
+            config.roles = list(payload.roles)
         if payload.enabled is not None:
             config.enabled = payload.enabled
         if payload.is_default is not None:
@@ -716,6 +724,6 @@ class ModelService(ModelGateway):
     async def delete_config(self, config_id: str) -> None:
         config = await self.repo.get_config(config_id)
         if config is None:
-            raise NotFoundError("Model config not found")
+            raise NotFoundError("模型配置不存在")
         await self.db.delete(config)
         await self.db.commit()

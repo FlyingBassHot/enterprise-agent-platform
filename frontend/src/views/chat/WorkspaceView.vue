@@ -302,7 +302,7 @@ function describeError(value: unknown): string {
     if (response?.status === 413) return '请求或文件超过平台大小限制（HTTP 413）。'
     if (response?.status === 409) return '当前状态不允许该操作（HTTP 409），请刷新会话后重试。'
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 function errorStatus(value: unknown): number | null {
@@ -1768,7 +1768,7 @@ onMounted(async () => {
               :type="canvasOpen ? 'primary' : undefined"
               @click="canvasOpen = !canvasOpen"
             >
-              Canvas
+              画布
             </el-button>
           </div>
         </div>

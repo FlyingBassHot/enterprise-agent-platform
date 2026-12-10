@@ -90,7 +90,7 @@ function describeError(value: unknown): string {
       }
     }
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 function statusType(status: string): 'success' | 'warning' | 'danger' | 'info' | 'primary' {

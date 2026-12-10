@@ -14,6 +14,7 @@ from app.core.exceptions import (
     NotFoundError,
     PermissionDeniedError,
     ValidationError,
+    pydantic_error_reason,
 )
 from app.core.ids import new_id
 from app.core.policy import effective_token_budget
@@ -67,7 +68,7 @@ class AgentService:
     async def create_agent(self, payload: AgentCreate, actor: UserContext) -> AgentOut:
         await PermissionService(self.db).require_permission(actor, "agents:write")
         if await self.repo.get_agent_by_name(payload.name):
-            raise ConflictError("Agent name already exists")
+            raise ConflictError("Agent 名称已存在")
         agent = Agent(
             name=payload.name,
             description=payload.description,
@@ -88,7 +89,7 @@ class AgentService:
         agent = await self._get_authorized(agent_id, actor, "agents:write", "write")
         if payload.name is not None and payload.name != agent.name:
             if await self.repo.get_agent_by_name(payload.name):
-                raise ConflictError("Agent name already exists")
+                raise ConflictError("Agent 名称已存在")
             agent.name = payload.name
         if payload.description is not None:
             agent.description = payload.description
@@ -127,7 +128,7 @@ class AgentService:
         result, tool_descriptors, skill_contexts = await self._collect_validation(agent, actor)
         if not result.valid:
             raise ValidationError(
-                "Agent configuration is invalid",
+                "Agent 配置无效",
                 details={"errors": result.errors, "warnings": result.warnings},
             )
         config = AgentConfig.model_validate(agent.draft_config)
@@ -274,7 +275,7 @@ class AgentService:
         agent = await self._get_authorized(agent_id, actor, "agents:publish", "publish")
         target = await PermissionService(self.db).repo.get_user(user_id)
         if target is None:
-            raise NotFoundError("User not found")
+            raise NotFoundError("用户不存在")
         grant = await self.repo.get_grant(agent.id, target.id)
         if grant is None:
             grant = UserAgentPermission(agent_id=agent.id, user_id=target.id)
@@ -321,8 +322,8 @@ class AgentService:
             config = AgentConfig.model_validate(agent.draft_config)
         except PydanticValidationError as exc:
             config = None
-            prompt_error = "Agent draft config is invalid: " + "; ".join(
-                f"{'.'.join(str(part) for part in item['loc'])}: {item['msg']}"
+            prompt_error = "Agent 草稿配置无效：" + "；".join(
+                f"{'.'.join(str(part) for part in item['loc'])}：{pydantic_error_reason(item)}"
                 for item in exc.errors()
             )
 
@@ -408,18 +409,18 @@ class AgentService:
         agent = await self._get_agent_or_404(agent_id)
         version = await self.repo.get_version(version_id)
         if version is None or version.agent_id != agent.id:
-            raise NotFoundError("Agent version not found")
+            raise NotFoundError("Agent 版本不存在")
         return AgentSnapshot.model_validate(version.snapshot)
 
     async def load_published(self, agent_id: str) -> AgentSnapshot:
         agent = await self._get_agent_or_404(agent_id)
         if agent.status != "published":
-            raise ConflictError(f"Agent {agent.name} is not published (status={agent.status})")
+            raise ConflictError(f"Agent {agent.name} 未发布（status={agent.status}）")
         if not agent.current_version_id:
-            raise ConflictError(f"Agent {agent.name} has no published version")
+            raise ConflictError(f"Agent {agent.name} 没有已发布版本")
         version = await self.repo.get_version(agent.current_version_id)
         if version is None:
-            raise ConflictError("Published agent version is missing")
+            raise ConflictError("已发布的 Agent 版本缺失")
         return AgentSnapshot.model_validate(version.snapshot)
 
     # ----------------------------------------------------------------- workspace
@@ -432,7 +433,7 @@ class AgentService:
             missing = [code for code in snapshot.required_permissions if not actor.has(code)]
             if missing:
                 raise PermissionDeniedError(
-                    f"Missing agent required permission: {', '.join(missing)}"
+                    f"缺少 Agent 所需权限：{'、'.join(missing)}"
                 )
         allowed = set(snapshot.allowed_roles)
         if not allowed:
@@ -443,11 +444,11 @@ class AgentService:
             # never widen the gate to whatever role happens to match.
             if "admin" not in actor.roles:
                 raise PermissionDeniedError(
-                    "Agent snapshot uses retired roles; only admins may use it"
+                    "Agent 快照使用了已停用的角色；仅管理员可以使用"
                 )
             return
         if not allowed.intersection(actor.roles):
-            raise PermissionDeniedError("Your role is not allowed to use this agent")
+            raise PermissionDeniedError("你的角色不允许使用该 Agent")
 
     async def _published_snapshot(self, agent: Agent) -> AgentSnapshot | None:
         if agent.status != "published" or not agent.current_version_id:
@@ -497,13 +498,13 @@ class AgentService:
     ) -> tuple[Agent, AgentSnapshot]:
         agent = await self._get_agent_or_404(agent_id)
         if disabled_is_conflict and agent.status == "disabled":
-            raise ConflictError(f"Agent {agent.name} is disabled")
+            raise ConflictError(f"Agent {agent.name} 已停用")
         snapshot = await self._published_snapshot(agent)
         if snapshot is None:
-            raise NotFoundError("Agent is not published or has no current version")
+            raise NotFoundError("Agent 未发布或没有当前版本")
         granted = await self.repo.granted_agent_ids(actor.user_id)
         if not self._has_user_access(agent, actor, granted):
-            raise PermissionDeniedError(f"No access to agent {agent.id}")
+            raise PermissionDeniedError(f"无权访问 Agent {agent.id}")
         self.require_snapshot_access(actor, snapshot)
         return agent, snapshot
 
@@ -539,7 +540,7 @@ class AgentService:
         except PydanticValidationError as exc:
             for item in exc.errors():
                 location = ".".join(str(part) for part in item["loc"])
-                errors.append(f"{location}: {item['msg']}")
+                errors.append(f"配置项 {location}：{pydantic_error_reason(item)}")
             return AgentValidationResult(valid=False, errors=errors, warnings=warnings), [], []
 
         skills: list[SkillContext] = []
@@ -547,7 +548,7 @@ class AgentService:
             try:
                 skills = await self._skill_service().resolve_publish_skills(config.skill_names, actor)
             except AppError as exc:
-                errors.append(f"Skills: {exc.message}")
+                errors.append(f"技能：{exc.message}")
         required_tools = [name for skill in skills for name in skill.required_tools]
         tool_names = list(dict.fromkeys([*config.tools, *required_tools]))
         descriptors: Sequence[ToolDescriptor] = []
@@ -557,7 +558,7 @@ class AgentService:
             try:
                 await model_service.resolve(config.model.config_id)
             except AppError as exc:
-                errors.append(f"Model configuration: {exc.message}")
+                errors.append(f"模型配置：{exc.message}")
             else:
                 if tool_names:
                     try:
@@ -565,23 +566,23 @@ class AgentService:
                             config.model.config_id
                         )
                     except AppError as exc:
-                        errors.append(f"Model tool support: {exc.message}")
+                        errors.append(f"模型工具支持：{exc.message}")
                     else:
                         if not supports_tools:
-                            errors.append("Selected model does not support tool calls")
+                            errors.append("所选模型不支持工具调用")
         else:
             warnings.append(
-                "Agent has no model binding; users must select a model per conversation"
+                "Agent 未绑定模型；用户需在每次会话中选择模型"
             )
 
         prompt_service = self._prompt_service()
         try:
             prompt = await prompt_service.get_prompt(config.prompt.prompt_id)
         except AppError as exc:
-            errors.append(f"Prompt: {exc.message}")
+            errors.append(f"提示词：{exc.message}")
         else:
             if prompt.current_version < 1:
-                errors.append("Prompt has no published version")
+                errors.append("提示词没有已发布版本")
             try:
                 await prompt_service.resolve(
                     config.prompt.prompt_id,
@@ -589,29 +590,29 @@ class AgentService:
                     config.prompt.variables,
                 )
             except AppError as exc:
-                errors.append(f"Prompt: {exc.message}")
+                errors.append(f"提示词：{exc.message}")
 
         if tool_names:
             try:
                 descriptors = await self._tool_catalog(tool_names, actor)
             except AppError as exc:
-                errors.append(f"Tools: {exc.message}")
+                errors.append(f"工具：{exc.message}")
             else:
                 found = {descriptor.name for descriptor in descriptors}
                 missing = [name for name in tool_names if name not in found]
                 if missing:
                     errors.append(
-                        "Tools unavailable or not permitted: " + ", ".join(missing)
+                        "工具不可用或未获允许：" + "、".join(missing)
                     )
                 disabled = sorted(
                     descriptor.name for descriptor in descriptors if not descriptor.enabled
                 )
                 if disabled:
-                    errors.append("Tools disabled: " + ", ".join(disabled))
+                    errors.append("工具已停用：" + "、".join(disabled))
 
         if config.execution.mode in {"workflow", "hybrid"}:
             if not config.execution.workflow_id:
-                errors.append("Execution mode requires a workflow_id")
+                errors.append("执行模式需要 workflow_id")
             else:
                 try:
                     from app.modules.workflow.service import WorkflowService
@@ -620,9 +621,9 @@ class AgentService:
                         config.execution.workflow_id, actor
                     )
                 except AppError as exc:
-                    errors.append(f"Workflow: {exc.message}")
+                    errors.append(f"工作流：{exc.message}")
         elif config.execution.workflow_id:
-            errors.append("workflow_id is only allowed for workflow/hybrid mode")
+            errors.append("workflow_id 仅允许用于 workflow/hybrid 模式")
 
         if config.knowledge_base_ids:
             try:
@@ -632,11 +633,10 @@ class AgentService:
                     config.knowledge_base_ids, actor
                 )
             except AppError as exc:
-                errors.append(f"Knowledge: {exc.message}")
+                errors.append(f"知识库：{exc.message}")
         elif config.retrieval.enabled:
             warnings.append(
-                "Retrieval is enabled; the authenticated user's personal knowledge base "
-                "will be used at execution time"
+                "已启用检索；执行时将使用已认证用户的个人知识库"
             )
 
         permission_service = PermissionService(self.db)
@@ -647,14 +647,14 @@ class AgentService:
             set(config.permissions.required_permissions) - known_permissions
         )
         if unknown_permissions:
-            errors.append("Unknown permissions: " + ", ".join(unknown_permissions))
+            errors.append("未知权限：" + "、".join(unknown_permissions))
         unsupported_roles = sorted(
             set(config.permissions.allowed_roles) - AGENT_ALLOWED_ROLES
         )
         if unsupported_roles:
             errors.append(
-                "allowed_roles only supports admin/user: "
-                + ", ".join(unsupported_roles)
+                "allowed_roles 仅支持 admin/user："
+                + "、".join(unsupported_roles)
             )
 
         result = AgentValidationResult(valid=not errors, errors=errors, warnings=warnings)
@@ -663,7 +663,7 @@ class AgentService:
     async def _get_agent_or_404(self, agent_id: str) -> Agent:
         agent = await self.repo.get_agent(agent_id)
         if agent is None:
-            raise NotFoundError("Agent not found")
+            raise NotFoundError("Agent 不存在")
         return agent
 
     async def _get_authorized(
@@ -679,7 +679,7 @@ class AgentService:
             action=action,
             owner_id=agent.owner_id,
         ):
-            raise PermissionDeniedError(f"No {action} access to agent {agent.id}")
+            raise PermissionDeniedError(f"无权对 Agent {agent.id} 执行 {action} 操作")
         return agent
 
     async def _agent_out(self, agent: Agent) -> AgentOut:

@@ -70,13 +70,13 @@ async def enqueue_memory_index_rebuild(
         else await generations.active_for_kind("memory")
     )
     if generation is None:
-        raise ValidationError("No active memory index generation to backfill")
+        raise ValidationError("没有可回填的活动记忆索引代")
     kind = (generation.stats or {}).get("kind") or kind_for_alias(
         settings, generation.collection
     )
     if kind != "memory":
         raise ValidationError(
-            f"Generation {generation.generation} is not a memory generation"
+            f"索引代 {generation.generation} 不是记忆索引代"
         )
     completed = int(
         await db.scalar(
@@ -113,7 +113,7 @@ async def handle_index_rebuild(ctx: JobContext) -> dict[str, Any]:
     if kind not in COLLECTION_ALIASES or not generation_id:
         raise JobError(
             "invalid_payload",
-            "index_rebuild requires kind=knowledge|memory and generation_id",
+            "index_rebuild 需要 kind=knowledge|memory 和 generation_id",
             retryable=False,
         )
     settings = get_settings()

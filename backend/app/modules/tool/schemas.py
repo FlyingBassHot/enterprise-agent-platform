@@ -42,13 +42,13 @@ def _invalid(message: str) -> PydanticCustomError:
 
 def _validate_object_schema(schema: dict[str, Any], label: str) -> dict[str, Any]:
     if not isinstance(schema, dict):
-        raise _invalid(f"{label} must be a JSON object schema")
+        raise _invalid(f"{label} 必须是 JSON 对象 schema")
     try:
         Draft202012Validator.check_schema(schema)
     except SchemaError as exc:
-        raise _invalid(f"{label} is not a valid JSON Schema: {exc.message}") from exc
+        raise _invalid(f"{label} 不是有效的 JSON Schema：{exc.message}") from exc
     if schema.get("type", "object") != "object":
-        raise _invalid(f"{label} must have top-level type 'object'")
+        raise _invalid(f"{label} 的顶层 type 必须是 'object'")
     return schema
 
 
@@ -57,7 +57,7 @@ def _normalize_scope(values: list[str]) -> list[str]:
     for value in values:
         code = (value or "").strip()
         if not code:
-            raise _invalid("permission_scope entries must be non-empty permission codes")
+            raise _invalid("permission_scope 的条目必须是非空的权限代码")
         if code not in seen:
             seen.append(code)
     return seen
@@ -68,7 +68,7 @@ def _normalize_fields(values: list[str]) -> list[str]:
     for value in values:
         name = (value or "").strip()
         if not name:
-            raise _invalid("sensitive_fields entries must be non-empty field names")
+            raise _invalid("sensitive_fields 的条目必须是非空的字段名")
         if name not in seen:
             seen.append(name)
     return seen
@@ -92,11 +92,11 @@ class HttpToolConfig(BaseModel):
         value = value.strip()
         parts = urlsplit(value)
         if parts.scheme not in {"http", "https"}:
-            raise _invalid("url must use the http or https scheme")
+            raise _invalid("url 必须使用 http 或 https 协议")
         if not parts.hostname:
-            raise _invalid("url must include a host")
+            raise _invalid("url 必须包含主机名")
         if parts.username or parts.password:
-            raise _invalid("url must not embed credentials; use ${ENV_VAR} header references")
+            raise _invalid("url 不能嵌入凭据；请使用 ${ENV_VAR} 形式的 header 引用")
         return value
 
     @field_validator("query")
@@ -105,9 +105,9 @@ class HttpToolConfig(BaseModel):
         cleaned: dict[str, str] = {}
         for key, item in value.items():
             if not isinstance(key, str) or not key.strip():
-                raise _invalid("query parameter names must be non-empty strings")
+                raise _invalid("query 参数名必须是非空字符串")
             if not isinstance(item, str):
-                raise _invalid("query parameter values must be strings")
+                raise _invalid("query 参数值必须是字符串")
             cleaned[key] = item
         return cleaned
 
@@ -118,28 +118,28 @@ class HttpToolConfig(BaseModel):
         for raw_name, raw_value in value.items():
             name = (raw_name or "").strip()
             if not name:
-                raise _invalid("header names must be non-empty strings")
+                raise _invalid("header 名称必须是非空字符串")
             if not isinstance(raw_value, str):
-                raise _invalid("header values must be strings")
+                raise _invalid("header 值必须是字符串")
             if "\n" in raw_value or "\r" in raw_value:
-                raise _invalid(f"header {name} must not contain newlines")
+                raise _invalid(f"header {name} 不能包含换行符")
             lowered = name.lower()
             refs = ENV_REF_PATTERN.findall(raw_value)
             prefix = get_settings().tool_secret_env_prefix
             for ref in refs:
                 if not ref.startswith(prefix):
                     raise _invalid(
-                        f"header {name} references {ref}; environment refs must start with {prefix}"
+                        f"header {name} 引用了 {ref}；环境变量引用必须以 {prefix} 开头"
                     )
             if lowered in SENSITIVE_HEADERS and not ENV_REF_PATTERN.search(raw_value):
                 raise _invalid(
-                    f"header {name} must reference an environment variable, e.g. "
-                    f"${{{name.upper().replace('-', '_')}_TOKEN}}; literal secrets are rejected"
+                    f"header {name} 必须引用环境变量，例如 "
+                    f"${{{name.upper().replace('-', '_')}_TOKEN}}；不接受明文密钥"
                 )
             literal = ENV_REF_PATTERN.sub("", raw_value).strip()
             if any(pattern.match(literal) for pattern in _SECRET_LIKE):
                 raise _invalid(
-                    f"header {name} looks like a literal secret; use a ${{ENV_VAR}} reference"
+                    f"header {name} 看起来是明文密钥；请使用 ${{ENV_VAR}} 引用"
                 )
             cleaned[name] = raw_value
         return cleaned
@@ -181,13 +181,13 @@ class ToolCreate(BaseModel):
     def _check_source(self) -> ToolCreate:
         if self.source_type == "mcp":
             raise _invalid(
-                "MCP tools are created by MCP server sync; register an MCP server instead"
+                "MCP 工具由 MCP 服务端同步创建；请改为注册 MCP 服务端"
             )
         if self.source_type == "http":
             if self.config is None:
-                raise _invalid("HTTP tools require a config")
+                raise _invalid("HTTP 工具需要配置")
         elif self.config is not None:
-            raise _invalid("native tools take their definition from the native registry")
+            raise _invalid("原生工具的定义来自原生注册表")
         return self
 
 
@@ -317,65 +317,65 @@ def _check_secret_mapping(value: dict[str, str], label: str) -> dict[str, str]:
     """Validate literal-or-``${TOOL_SECRET_*}`` mappings for env/headers."""
 
     if not isinstance(value, dict):
-        raise _invalid(f"{label} must be an object mapping names to strings")
+        raise _invalid(f"{label} 必须是名称到字符串的映射对象")
     prefix = get_settings().tool_secret_env_prefix
     cleaned: dict[str, str] = {}
     for raw_name, raw_value in value.items():
         name = (raw_name or "").strip()
         if not name:
-            raise _invalid(f"{label} names must be non-empty strings")
+            raise _invalid(f"{label} 的名称必须是非空字符串")
         if not isinstance(raw_value, str):
-            raise _invalid(f"{label} values must be strings")
+            raise _invalid(f"{label} 的值必须是字符串")
         if "\n" in raw_value or "\r" in raw_value:
-            raise _invalid(f"{label} {name} must not contain newlines")
+            raise _invalid(f"{label} {name} 不能包含换行符")
         if "\x00" in raw_value:
-            raise _invalid(f"{label} {name} must not contain NUL bytes")
+            raise _invalid(f"{label} {name} 不能包含 NUL 字节")
         if label == "env" and not _ENV_NAME.match(name):
             raise _invalid(
-                f"env name {name!r} must match {_ENV_NAME.pattern}"
+                f"env 名称 {name!r} 必须匹配 {_ENV_NAME.pattern}"
             )
         if label == "headers" and not _HEADER_NAME.match(name):
-            raise _invalid(f"header name {name!r} is not a valid HTTP header name")
+            raise _invalid(f"header 名称 {name!r} 不是有效的 HTTP header 名称")
         refs = ENV_REF_PATTERN.findall(raw_value)
         for ref in refs:
             if not ref.startswith(prefix):
                 raise _invalid(
-                    f"{label} {name} references {ref}; environment refs must start with "
-                    f"{prefix}"
+                    f"{label} {name} 引用了 {ref}；环境变量引用必须以 "
+                    f"{prefix} 开头"
                 )
         literal = ENV_REF_PATTERN.sub("", raw_value).strip()
         if literal and any(pattern.match(literal) for pattern in _SECRET_LIKE):
             raise _invalid(
-                f"{label} {name} looks like a literal secret; use a ${{{prefix}...}} reference"
+                f"{label} {name} 看起来是明文密钥；请使用 ${{{prefix}...}} 引用"
             )
         if not refs:
             if label == "headers" and name.lower() in SENSITIVE_HEADERS:
                 raise _invalid(
-                    f"header {name} must reference an environment variable, e.g. "
+                    f"header {name} 必须引用环境变量，例如 "
                     f"${{{prefix}{name.upper().replace('-', '_')}}}"
                 )
             if label == "env" and _SECRET_ENV_KEY.search(name):
                 raise _invalid(
-                    f"env {name} must reference an environment variable, e.g. "
+                    f"env {name} 必须引用环境变量，例如 "
                     f"${{{prefix}{name.upper()}}}"
                 )
         cleaned[name] = raw_value
     if len(cleaned) > _MAX_ENV_ENTRIES:
-        raise _invalid(f"{label} may contain at most {_MAX_ENV_ENTRIES} entries")
+        raise _invalid(f"{label} 最多包含 {_MAX_ENV_ENTRIES} 项")
     return cleaned
 
 
 def _check_args(value: list[str]) -> list[str]:
     if len(value) > _MAX_ARGS:
-        raise _invalid(f"args may contain at most {_MAX_ARGS} entries")
+        raise _invalid(f"args 最多包含 {_MAX_ARGS} 项")
     cleaned: list[str] = []
     for item in value:
         if not isinstance(item, str):
-            raise _invalid("args entries must be strings")
+            raise _invalid("args 的条目必须是字符串")
         if "\x00" in item:
-            raise _invalid("args entries must not contain NUL bytes")
+            raise _invalid("args 的条目不能包含 NUL 字节")
         if len(item) > _MAX_ARG_CHARS:
-            raise _invalid(f"args entries may be at most {_MAX_ARG_CHARS} characters")
+            raise _invalid(f"args 的条目长度不能超过 {_MAX_ARG_CHARS} 个字符")
         cleaned.append(item)
     return cleaned
 
@@ -385,20 +385,20 @@ def _check_mcp_url(value: str | None) -> str | None:
         return None
     value = value.strip()
     if not value:
-        raise _invalid("url must not be empty")
+        raise _invalid("url 不能为空")
     try:
         parts = urlsplit(value)
         port = parts.port
     except ValueError as exc:
-        raise _invalid("url is not a valid absolute URL") from exc
+        raise _invalid("url 不是有效的绝对 URL") from exc
     if parts.scheme not in {"http", "https"}:
-        raise _invalid("url must use the http or https scheme")
+        raise _invalid("url 必须使用 http 或 https 协议")
     if not parts.hostname:
-        raise _invalid("url must include a host")
+        raise _invalid("url 必须包含主机名")
     if parts.username or parts.password:
-        raise _invalid("url must not embed credentials; use ${TOOL_SECRET_*} headers")
+        raise _invalid("url 不能嵌入凭据；请使用 ${TOOL_SECRET_*} header")
     if port is not None and not (0 < port < 65536):
-        raise _invalid("url port is out of range")
+        raise _invalid("url 端口超出范围")
     return value
 
 
@@ -422,9 +422,9 @@ class MCPServerBase(BaseModel):
             return None
         value = value.strip()
         if not value:
-            raise _invalid("stdio transport requires a non-empty command")
+            raise _invalid("stdio 传输需要非空 command")
         if "\x00" in value:
-            raise _invalid("command must not contain NUL bytes")
+            raise _invalid("command 不能包含 NUL 字节")
         return value
 
     @field_validator("args")
@@ -451,20 +451,20 @@ class MCPServerBase(BaseModel):
     def _check_transport(self) -> MCPServerBase:
         if self.transport == "stdio":
             if not self.command:
-                raise _invalid("stdio transport requires a command")
+                raise _invalid("stdio 传输需要 command")
             if self.url is not None:
-                raise _invalid("stdio transport must not set url")
+                raise _invalid("stdio 传输不能设置 url")
             if self.headers:
-                raise _invalid("stdio transport must not set headers")
+                raise _invalid("stdio 传输不能设置 headers")
         else:
             if not self.url:
-                raise _invalid("http transport requires a url")
+                raise _invalid("http 传输需要 url")
             if self.command is not None:
-                raise _invalid("http transport must not set command")
+                raise _invalid("http 传输不能设置 command")
             if self.args:
-                raise _invalid("http transport must not set args")
+                raise _invalid("http 传输不能设置 args")
             if self.env:
-                raise _invalid("http transport must not set env")
+                raise _invalid("http 传输不能设置 env")
         return self
 
 

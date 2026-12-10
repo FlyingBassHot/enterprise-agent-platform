@@ -170,7 +170,7 @@ async def _authorize_actor(
     if user is None or not user.is_active or not user.is_superuser:
         raise JobError(
             "storage_migrate_forbidden",
-            "storage migration requires an active superuser",
+            "存储迁移需要有效的超级用户",
             retryable=False,
         )
 
@@ -326,9 +326,9 @@ async def _build_plan(
             sources[document.version] = document.storage_key
         elif document.storage_key != sources[document.version]:
             plan.warnings.append(
-                f"document {document.id}: reference and version {document.version} "
-                "point at different keys; the document reference is planned and the "
-                "mismatch will be refused instead of touching the original"
+                f"文档 {document.id}：引用与版本 {document.version} "
+                "指向不同的存储键；将按文档引用进行计划，"
+                "该不一致会被拒绝而不会改动原始文件"
             )
             sources[document.version] = document.storage_key
 
@@ -344,15 +344,15 @@ async def _build_plan(
             )
             if owner_status == UNOWNED:
                 item.status = UNOWNED
-                item.reason = "owner is missing, inactive or not a valid storage segment"
+                item.reason = "所有者不存在、已停用或不是有效的存储分段"
             elif not source_key:
                 item.status = MISSING
-                item.reason = "row has no storage key"
+                item.reason = "记录没有存储键"
             else:
                 data = await _read_source(storage, source_key)
                 if data is None:
                     item.status = MISSING
-                    item.reason = "legacy file not found in storage"
+                    item.reason = "存储中不存在旧版文件"
                 else:
                     item.sha256 = _sha256(data)
                     item.size = len(data)
@@ -370,9 +370,9 @@ async def _build_plan(
     }
     if shared_hashes:
         plan.warnings.append(
-            f"{len(shared_hashes)} content hash(es) are shared by several documents; "
-            "they stay blocked unless allow_shared is set (deleting one reference "
-            "would remove the shared blob until the delete path is reference counted)"
+            f"{len(shared_hashes)} 个内容哈希被多个文档共用；"
+            "除非设置 allow_shared，否则这些项保持阻塞（在删除路径支持引用计数之前，"
+            "删除其中一个引用会移除共用的数据块）"
         )
 
     for artifact in artifacts:
@@ -387,15 +387,15 @@ async def _build_plan(
         owner_status = _owner_status(artifact.owner_id, known)
         if owner_status == UNOWNED:
             item.status = UNOWNED
-            item.reason = "owner is missing, inactive or not a valid storage segment"
+            item.reason = "所有者不存在、已停用或不是有效的存储分段"
         elif not artifact.storage_key:
             item.status = MISSING
-            item.reason = "row has no storage key"
+            item.reason = "记录没有存储键"
         else:
             data = await _read_source(storage, artifact.storage_key)
             if data is None:
                 item.status = MISSING
-                item.reason = "legacy file not found in storage"
+                item.reason = "存储中不存在旧版文件"
             else:
                 item.sha256 = _sha256(data)
                 item.size = len(data)
@@ -413,7 +413,7 @@ async def _build_plan(
             and not allow_shared
         ):
             item.status = SHARED
-            item.reason = "content hash shared with another document"
+            item.reason = "内容哈希与其他文档共用"
             plan.blocked_documents.add(item.resource_id)
             continue
         if item.source_key == item.target_key:
@@ -424,7 +424,7 @@ async def _build_plan(
             item.status = SWITCH_ONLY
         elif state == "same":
             item.status = CONFLICT
-            item.reason = "target key already holds different bytes"
+            item.reason = "目标存储键已存在不同的内容"
         else:
             item.status = READY
 
@@ -536,7 +536,7 @@ async def _migrate_knowledge_item(
             return _changed(item, "document disappeared before migration")
         if document.owner_id != item.owner_id:
             item.status = CONFLICT
-            item.reason = "document owner changed before migration"
+            item.reason = "文档所有者在迁移前已变更"
             return item
         version_row = await db.scalar(
             select(DocumentVersion).where(
@@ -608,7 +608,7 @@ async def _migrate_artifact_item(
             return _changed(item, "artifact disappeared before migration")
         if artifact.owner_id != item.owner_id:
             item.status = CONFLICT
-            item.reason = "artifact owner changed before migration"
+            item.reason = "附件所有者在迁移前已变更"
             return item
         if artifact.storage_key != item.source_key:
             return _changed(item, "artifact reference diverged; original left untouched")
@@ -713,7 +713,7 @@ async def run_migration(
                 await _migrate_artifact_item(session_factory, storage, item)
         except FileNotFoundError:
             item.status = MISSING
-            item.reason = "legacy file vanished during migration"
+            item.reason = "旧版文件在迁移过程中消失"
         except Exception as error:  # noqa: BLE001 - reported per item, run continues
             item.status = FAILED
             item.reason = f"{type(error).__name__}: {error}"
@@ -872,7 +872,7 @@ async def rollback_migration(
                 if kind == "knowledge":
                     document = await db.get(Document, resource_id)
                     if document is None:
-                        skipped.append({"resource_id": resource_id, "reason": "missing document"})
+                        skipped.append({"resource_id": resource_id, "reason": "文档不存在"})
                         continue
                     version_row = await db.scalar(
                         select(DocumentVersion).where(
@@ -885,7 +885,7 @@ async def rollback_migration(
                         skipped.append(
                             {
                                 "resource_id": resource_id,
-                                "reason": "reference changed after migration",
+                                "reason": "引用在迁移后已变更",
                             }
                         )
                         continue
@@ -906,13 +906,13 @@ async def rollback_migration(
                 else:
                     artifact = await db.get(Artifact, resource_id)
                     if artifact is None:
-                        skipped.append({"resource_id": resource_id, "reason": "missing artifact"})
+                        skipped.append({"resource_id": resource_id, "reason": "附件不存在"})
                         continue
                     if artifact.storage_key != target:
                         skipped.append(
                             {
                                 "resource_id": resource_id,
-                                "reason": "reference changed after migration",
+                                "reason": "引用在迁移后已变更",
                             }
                         )
                         continue
@@ -1021,7 +1021,7 @@ async def enqueue_storage_migrate(
         raise ValueError("storage migration requires an authenticated superuser")
     user = await db.get(User, user_id)
     if user is None or not user.is_active or not user.is_superuser:
-        raise PermissionError("storage migration requires an active superuser")
+        raise PermissionError("存储迁移需要有效的超级用户")
     mode = str((payload or {}).get("mode") or "precheck")
     if mode not in MODES:
         raise ValueError(f"unknown storage_migrate mode: {mode!r}")

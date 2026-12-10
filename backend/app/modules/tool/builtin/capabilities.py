@@ -15,7 +15,7 @@ from app.core.exceptions import ToolError
 
 async def capabilities_tool(arguments: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     raise ToolError(
-        "platform_capabilities must be executed by the platform tool service"
+        "platform_capabilities 必须由平台工具服务执行"
     )
 
 

@@ -85,7 +85,7 @@ async def handle_conversation_memory_extract(ctx: JobContext) -> dict[str, Any]:
     execution_id = str(payload.get("execution_id") or ctx.resource_id or "")
     conversation_id = str(payload.get("conversation_id") or "")
     if not execution_id or not conversation_id:
-        return {"status": "failed", "error": "execution_id and conversation_id required"}
+        return {"status": "failed", "error": "缺少 execution_id 或 conversation_id"}
 
     factory = ctx.session_factory
     async with factory() as db:

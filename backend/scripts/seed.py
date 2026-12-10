@@ -1,4 +1,4 @@
-"""Bootstrap the platform and seed the offline audit demo.
+"""Bootstrap the platform and seed the general assistant.
 
 Usage:
     uv run python scripts/seed.py
@@ -19,16 +19,11 @@ sys.path.insert(0, str(ROOT))
 
 from app.core.config import get_settings  # noqa: E402
 from app.core.exceptions import ConflictError  # noqa: E402
-from app.domain_plugins.audit import register as register_audit  # noqa: E402
-from app.domain_plugins.audit.seed import seed_audit_demo  # noqa: E402
 from app.infrastructure.database.registry import *  # noqa: E402,F401,F403
 from app.infrastructure.database.session import get_session_factory, init_db  # noqa: E402
 from app.modules.agent.seed import seed_general_assistant  # noqa: E402
 from app.modules.agent.service import AgentService  # noqa: E402
-from app.modules.knowledge.service import (  # noqa: E402
-    KnowledgeService,
-    ensure_personal_base,
-)
+from app.modules.knowledge.service import ensure_personal_base  # noqa: E402
 from app.modules.model.schemas import (  # noqa: E402
     ModelCapabilities,
     ModelConfigCreate,
@@ -38,7 +33,6 @@ from app.modules.model.schemas import (  # noqa: E402
 from app.modules.model.service import ModelService  # noqa: E402
 from app.modules.permission.service import PermissionService  # noqa: E402
 from app.modules.prompt.service import PromptService  # noqa: E402
-from app.modules.skill.service import SkillService  # noqa: E402
 from app.modules.tool.builtin import register as register_builtin_tools  # noqa: E402
 from app.modules.tool.service import ToolService  # noqa: E402
 from app.modules.workflow.seed import seed_deep_research_template  # noqa: E402
@@ -99,7 +93,7 @@ async def ensure_mock_model(models: ModelService) -> str:
                 params=ModelParams(temperature=0.2, max_tokens=4096),
                 capabilities=ModelCapabilities(),
                 is_default=True,
-                description="离线 Mock 模型；支持脚本化工具调用和审计演示",
+                description="离线 Mock 模型；用于本地演示与测试",
             )
         )
     return config.id
@@ -136,7 +130,6 @@ async def main() -> None:
         model_config_id = await ensure_mock_model(models)
 
         register_builtin_tools()
-        register_audit()
         tools = ToolService(db)
         synced = await tools.sync_native()
         deep_research_workflow = await seed_deep_research_template(
@@ -150,16 +143,6 @@ async def main() -> None:
             actor,
             model_config_id=model_config_id,
         )
-        result = await seed_audit_demo(
-            AgentService(db),
-            PromptService(db),
-            tools,
-            actor,
-            model_config_id=model_config_id,
-            knowledge_service=KnowledgeService(db),
-            skill_service=SkillService(db),
-            workflow_service=WorkflowService(db),
-        )
         await db.commit()
 
     summary = {
@@ -169,7 +152,6 @@ async def main() -> None:
         "native_tools_synced": synced,
         "deep_research_workflow": deep_research_workflow,
         "general_agent": general_agent,
-        **result,
         "next": "uv run uvicorn app.main:app --reload --port 8000",
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))

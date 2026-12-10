@@ -38,7 +38,7 @@ class TaskService:
     def _require(actor: UserContext, *codes: str) -> None:
         missing = [code for code in codes if not actor.has(code)]
         if missing:
-            raise PermissionDeniedError(f"Missing permission: {', '.join(missing)}")
+            raise PermissionDeniedError(f"缺少权限：{', '.join(missing)}")
 
     async def _require_task_read(self, actor: UserContext, task: AgentTask) -> None:
         if task.user_id == actor.user_id:
@@ -65,7 +65,7 @@ class TaskService:
     async def _load(self, task_id: str) -> AgentTask:
         task = await self.repo.get_task(task_id)
         if task is None:
-            raise NotFoundError(f"Task {task_id} not found")
+            raise NotFoundError(f"任务 {task_id} 不存在")
         return task
 
     @staticmethod
@@ -103,7 +103,7 @@ class TaskService:
         task = await self._load(task_id)
         await self._require_task_write(actor, task)
         if conversation_id and task.conversation_id not in {None, conversation_id}:
-            raise ValidationError("Task belongs to a different conversation")
+            raise ValidationError("任务属于其他会话")
         return task
 
     async def get_task(self, actor: UserContext, task_id: str) -> TaskDetailOut:
@@ -160,7 +160,7 @@ class TaskService:
 
         normalized = normalize_plan(list(plan))
         if normalized is None:
-            raise ValidationError("Invalid plan payload")
+            raise ValidationError("计划载荷无效")
         existing = {step.step_key: step for step in await self.repo.list_steps(task_id)}
         kept: set[str] = set()
         for position, item in enumerate(normalized):

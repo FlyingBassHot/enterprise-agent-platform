@@ -51,7 +51,7 @@ function describeError(value: unknown): string {
       }
     }
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 const ADMIN_READ_ACTIONS = [
@@ -422,7 +422,7 @@ onMounted(() => {
         </el-descriptions>
 
         <div class="details-block">
-          <div class="block-label">Details</div>
+          <div class="block-label">详情</div>
           <JsonBlock :value="detailLog.details" max-height="420px" />
         </div>
       </template>

@@ -230,7 +230,7 @@ async def rebuild_generation(
     kind = row.stats.get("kind") if row.stats else None
     kind = kind or kind_for_alias(settings, row.collection)
     if kind not in COLLECTION_ALIASES:
-        raise ValidationError("Cannot determine retrieval collection kind")
+        raise ValidationError("无法确定检索集合类型")
 
     job = await JobService(db).enqueue(
         user_id=user.user_id,
@@ -268,7 +268,7 @@ async def rebuild_generation(
         detail={
             **base,
             "status": job.status,
-            "error": "rebuild job did not finish before the wait deadline",
+            "error": "重建作业在等待时限内未完成",
         },
     )
 

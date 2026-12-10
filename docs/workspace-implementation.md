@@ -86,7 +86,7 @@ uv run alembic downgrade -1   # e2f3a4b5c6d7：删除 file_roots / agent_file_ro
 7. 授权撤销：下一次请求立即失效；运行中的任务在下次文件操作时重新校验。
 8. 恢复执行（`resume` 与审批后恢复）会重新加载当前已发布 Agent/Workflow，并重新校验状态、角色与所需权限；禁用后不能借恢复接口继续跑。
 9. 旧 `POST /conversations` 同样要求 Agent 已发布且当前用户可用；Workflow 会话要求 Workflow 已发布且用户有读权限。
-10. 文件根管理（创建/列出/授权/撤销）按 owner 隔离：非超级管理员只能管理自己创建的根目录，其他根目录返回 404；授权变更写审计。
+10. 文件根管理（创建/列出/授权/撤销）按 owner 隔离：非超级管理员只能管理自己创建的根目录，其他根目录返回 404；超级管理员可用 `owner_id` 指定用户，为其列出/创建根目录并浏览文件，未选择用户时不展示任何工作区；授权变更写审计。
 11. SSE：`GET /executions/{id}/stream` 先执行 `get_execution` 归属校验，再按 `execution_id` 订阅，事件不跨执行。
 
 ## 5. API
@@ -105,7 +105,10 @@ GET    /api/v1/workspaces/agents/{agent_id}/file-roots/{root_id}/content?path=
 POST   /api/v1/workspaces/agents/{agent_id}/file-roots/{root_id}/files   (multipart: path, file)
 DELETE /api/v1/workspaces/agents/{agent_id}/file-roots/{root_id}/files?path=
 
-GET    /api/v1/file-roots
+GET    /api/v1/file-roots                       管理员默认列出自己的根目录
+GET    /api/v1/file-roots?owner_id={user_id}    管理员按用户查看工作区根目录（仅超级管理员）
+GET    /api/v1/file-roots/{root_id}/entries?path=   管理员浏览指定根目录
+GET    /api/v1/file-roots/{root_id}/content?path=   管理员读取根目录内文件
 POST   /api/v1/file-roots
 GET    /api/v1/file-roots/{root_id}/permissions
 POST   /api/v1/file-roots/{root_id}/permissions

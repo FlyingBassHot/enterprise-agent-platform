@@ -596,7 +596,7 @@ def build_agent_graph(
                     descriptors = await tool_gateway.describe(snapshot.tool_names, user)
                 except Exception as exc:  # noqa: BLE001 - registry failure is fatal here
                     return {
-                        "error": f"failed to resolve tools: {exc}",
+                        "error": f"解析工具失败：{exc}",
                         "steps": steps,
                         "pending_tool_calls": [],
                         "final_output": None,

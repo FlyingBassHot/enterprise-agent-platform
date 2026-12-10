@@ -19,9 +19,9 @@ async def update_plan_tool(arguments: dict[str, Any], ctx: ToolContext) -> dict[
     plan = normalize_plan(arguments.get("plan"))
     if plan is None:
         raise ToolError(
-            "Invalid plan: pass 1-"
-            f"{MAX_PLAN_ITEMS} items with a non-empty title and status in "
-            "pending / in_progress / done / blocked"
+            "计划无效：请传入 1-"
+            f"{MAX_PLAN_ITEMS} 个条目，标题不能为空，状态必须是 "
+            "pending / in_progress / done / blocked 之一"
         )
     return {"plan": plan, "count": len(plan)}
 

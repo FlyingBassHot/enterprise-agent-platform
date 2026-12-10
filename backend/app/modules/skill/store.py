@@ -86,18 +86,18 @@ def legacy_scan_roots() -> list[Path]:
 
 def safe_component(value: str, *, what: str) -> str:
     if not SAFE_COMPONENT.match(value):
-        raise SkillDefinitionError(f"Unsafe {what} path component: {value!r}")
+        raise SkillDefinitionError(f"不安全的 {what} 路径组成部分：{value!r}")
     return value
 
 
 def validate_relative_path(value: str) -> str:
     if value.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", value):
-        raise SkillDefinitionError(f"Absolute skill package path is not allowed: {value!r}")
+        raise SkillDefinitionError(f"不允许使用绝对技能包路径：{value!r}")
     normalized = value.replace("\\", "/").strip("/")
     if not normalized or not SAFE_RELATIVE.match(normalized):
-        raise SkillDefinitionError(f"Unsafe skill package path: {value!r}")
+        raise SkillDefinitionError(f"不安全的技能包路径：{value!r}")
     if ".." in normalized.split("/"):
-        raise SkillDefinitionError(f"Unsafe skill package path: {value!r}")
+        raise SkillDefinitionError(f"不安全的技能包路径：{value!r}")
     return normalized
 
 
@@ -116,7 +116,7 @@ def read_package_files(source: Path, *, max_bytes: int | None = None) -> list[tu
 
     source = Path(source).resolve()
     if not source.is_dir():
-        raise SkillDefinitionError(f"Skill package is not a directory: {source}")
+        raise SkillDefinitionError(f"技能包不是目录：{source}")
     limit = max_bytes if max_bytes is not None else get_settings().skill_package_max_mb * 1024 * 1024
     files: list[tuple[str, bytes]] = []
     total = 0
@@ -128,25 +128,25 @@ def read_package_files(source: Path, *, max_bytes: int | None = None) -> list[tu
         for name in dirnames:
             candidate = current / name
             if candidate.is_symlink():
-                raise SkillDefinitionError(f"Symlinks are not allowed in skill packages: {candidate}")
+                raise SkillDefinitionError(f"技能包中不允许符号链接：{candidate}")
         for filename in sorted(filenames):
             if filename in IGNORED_FILES or filename.startswith("."):
                 continue
             candidate = current / filename
             if candidate.is_symlink():
-                raise SkillDefinitionError(f"Symlinks are not allowed in skill packages: {candidate}")
+                raise SkillDefinitionError(f"技能包中不允许符号链接：{candidate}")
             if not candidate.is_file():
-                raise SkillDefinitionError(f"Unsupported file type in skill package: {candidate}")
+                raise SkillDefinitionError(f"技能包中不支持的文件类型：{candidate}")
             relative = validate_relative_path(candidate.relative_to(source).as_posix())
             data = candidate.read_bytes()
             total += len(data)
             if total > limit:
                 raise SkillDefinitionError(
-                    f"Skill package {source} exceeds the {limit // (1024 * 1024)} MB limit"
+                    f"技能包 {source} 超过 {limit // (1024 * 1024)} MB 限制"
                 )
             files.append((relative, data))
     if not files:
-        raise SkillDefinitionError(f"Skill package is empty: {source}")
+        raise SkillDefinitionError(f"技能包为空：{source}")
     return files
 
 
@@ -182,7 +182,7 @@ def extract_archive(
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 members = archive.infolist()
                 if len(members) > max_files:
-                    raise SkillDefinitionError("Skill archive contains too many files")
+                    raise SkillDefinitionError("技能归档包含的文件过多")
                 total = 0
                 for member in members:
                     if member.is_dir():
@@ -192,27 +192,27 @@ def extract_archive(
                         if skip_symlinks:
                             continue
                         raise SkillDefinitionError(
-                            f"Symlinks are not allowed in skill archives: {member.filename}"
+                            f"技能归档中不允许符号链接：{member.filename}"
                         )
                     relative = validate_relative_path(member.filename)
                     if member.file_size > max_bytes:
-                        raise SkillDefinitionError(f"Archive member too large: {relative}")
+                        raise SkillDefinitionError(f"归档成员过大：{relative}")
                     total += member.file_size
                     if total > max_bytes:
                         raise SkillDefinitionError(
-                            f"Skill archive exceeds the {settings.skill_package_max_mb} MB limit"
+                            f"技能归档超过 {settings.skill_package_max_mb} MB 限制"
                         )
                     destination = target / relative
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     destination.write_bytes(archive.read(member))
             return
         except zipfile.BadZipFile as exc:
-            raise SkillDefinitionError(f"Invalid skill zip archive: {exc}") from exc
+            raise SkillDefinitionError(f"无效的技能 ZIP 归档：{exc}") from exc
     try:
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
             members = archive.getmembers()
             if len(members) > max_files:
-                raise SkillDefinitionError("Skill archive contains too many files")
+                raise SkillDefinitionError("技能归档包含的文件过多")
             total = 0
             for member in members:
                 if member.isdir():
@@ -221,28 +221,28 @@ def extract_archive(
                     if skip_symlinks:
                         continue
                     raise SkillDefinitionError(
-                        f"Archive member {member.name!r} is not a regular file"
+                        f"归档成员 {member.name!r} 不是普通文件"
                     )
                 if not member.isfile():
                     raise SkillDefinitionError(
-                        f"Archive member {member.name!r} is not a regular file"
+                        f"归档成员 {member.name!r} 不是普通文件"
                     )
                 relative = validate_relative_path(member.name)
                 if member.size > max_bytes:
-                    raise SkillDefinitionError(f"Archive member too large: {relative}")
+                    raise SkillDefinitionError(f"归档成员过大：{relative}")
                 total += member.size
                 if total > max_bytes:
                     raise SkillDefinitionError(
-                        f"Skill archive exceeds the {settings.skill_package_max_mb} MB limit"
+                        f"技能归档超过 {settings.skill_package_max_mb} MB 限制"
                     )
                 extracted = archive.extractfile(member)
                 if extracted is None:
-                    raise SkillDefinitionError(f"Cannot read archive member: {relative}")
+                    raise SkillDefinitionError(f"无法读取归档成员：{relative}")
                 destination = target / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(extracted.read())
     except tarfile.TarError as exc:
-        raise SkillDefinitionError(f"Invalid skill archive: {exc}") from exc
+        raise SkillDefinitionError(f"无效的技能归档：{exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -265,16 +265,16 @@ class SkillStore:
 
     def package_relative(self, source: str, scope_id: str, skill_id: str, version: int) -> str:
         if source not in SOURCES:
-            raise SkillDefinitionError(f"Unknown skill source: {source!r}")
-        scope = safe_component(scope_id.replace(":", "-"), what="scope")
-        skill = safe_component(skill_id, what="skill id")
+            raise SkillDefinitionError(f"未知的技能来源：{source!r}")
+        scope = safe_component(scope_id.replace(":", "-"), what="范围")
+        skill = safe_component(skill_id, what="技能 ID")
         return f"{source}/{scope}/{skill}/v{int(version)}"
 
     def resolve(self, relative_path: str) -> Path:
         relative = validate_relative_path(relative_path)
         target = (self.root / relative).resolve()
         if target != self.root and self.root not in target.parents:
-            raise SkillDefinitionError(f"Skill path escapes the managed root: {relative_path!r}")
+            raise SkillDefinitionError(f"技能路径超出了托管根目录范围：{relative_path!r}")
         return target
 
     def staging_path(self) -> Path:
@@ -292,7 +292,7 @@ class SkillStore:
             if hash_files(existing) == hash_files(files):
                 return StoredPackage(relative, hash_files(files), len(files))
             raise SkillDefinitionError(
-                f"Immutable skill version already exists with different content: {relative}"
+                f"不可变的技能版本已存在且内容不同：{relative}"
             )
         target.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix="publish-", dir=self.root / "staging"))
@@ -304,9 +304,9 @@ class SkillStore:
             written = read_package_files(staging)
             content_hash = hash_files(written)
             if content_hash != hash_files(files):
-                raise SkillDefinitionError("Skill package checksum mismatch while publishing")
+                raise SkillDefinitionError("发布时技能包校验和不匹配")
             if target.exists():
-                raise SkillDefinitionError(f"Skill version appeared concurrently: {relative}")
+                raise SkillDefinitionError(f"技能版本并发出现：{relative}")
             os.replace(staging, target)
         finally:
             if staging.exists():
@@ -334,15 +334,15 @@ class SkillStore:
         relative = validate_relative_path(relative_path)
         if not relative.startswith(tuple(f"{prefix}/" for prefix in REFERENCE_PREFIXES)):
             raise SkillDefinitionError(
-                "Only references/, assets/ and scripts/ files may be read on demand"
+                "仅可按需读取 references/、assets/ 和 scripts/ 下的文件"
             )
         target = self.resolve(f"{package_path}/{relative}")
         if not target.is_file():
-            raise SkillDefinitionError(f"Skill resource not found: {relative}")
+            raise SkillDefinitionError(f"技能资源不存在：{relative}")
         settings = get_settings()
         if target.stat().st_size > settings.skill_reference_max_kb * 1024:
             raise SkillDefinitionError(
-                f"Skill resource exceeds {settings.skill_reference_max_kb} KB: {relative}"
+                f"技能资源超过 {settings.skill_reference_max_kb} KB：{relative}"
             )
         return target.read_bytes()
 

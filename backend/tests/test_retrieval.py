@@ -813,6 +813,7 @@ async def test_embedding_role_binds_provider_and_never_leaks_secret(client, db) 
         enabled=True,
         extra={"embedding_dimensions": 8},
         capabilities={},
+        roles=["embedding"],
     )
     db.add(config)
     await db.flush()
@@ -892,6 +893,7 @@ async def test_optional_reranker_role_and_heuristic_fallback(client, db) -> None
         enabled=True,
         extra={"rerank_endpoint": "/rerank"},
         capabilities={},
+        roles=["reranker"],
     )
     db.add(config)
     await db.flush()
@@ -928,6 +930,7 @@ async def test_reranker_selects_dialect_from_config_extra(client, db) -> None:
         enabled=True,
         extra={"rerank_style": "dashscope"},
         capabilities={},
+        roles=["reranker"],
     )
     db.add(native)
     await db.flush()

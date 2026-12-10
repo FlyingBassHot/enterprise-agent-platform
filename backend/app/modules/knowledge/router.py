@@ -39,7 +39,7 @@ _ADMIN_WRITE = "knowledge:write_all"
 def _require_purpose(purpose: str) -> str:
     reason = (purpose or "").strip()
     if not reason:
-        raise ValidationError("purpose is required for admin knowledge reads")
+        raise ValidationError("管理员读取知识库时 purpose 不能为空")
     return reason
 
 

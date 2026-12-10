@@ -112,23 +112,23 @@ class VisionMarkdownExtractor:
         self, filename: str, data: bytes, content_type: str | None = None
     ) -> ParsedDocument:
         if not data:
-            raise DocumentParseError("Image is empty")
+            raise DocumentParseError("图片为空")
         if len(data) > self.max_bytes:
             raise DocumentParseError(
-                f"Image exceeds the {self.max_bytes // (1024 * 1024)} MB vision limit"
+                f"图片超出视觉模型 {self.max_bytes // (1024 * 1024)} MB 的大小上限"
             )
         if not self.gateway:
-            raise DocumentParseError("Vision model gateway is not configured")
+            raise DocumentParseError("视觉模型网关未配置")
         try:
             image = Image.open(io.BytesIO(data))
             image = ImageOps.exif_transpose(image)
             width, height = image.size
         except Exception as exc:  # noqa: BLE001 - Pillow raises decoder-specific errors
-            raise DocumentParseError(f"Failed to decode image for vision: {exc}") from exc
+            raise DocumentParseError(f"视觉模型无法解码图片：{exc}") from exc
         if width < 16 or height < 16:
-            raise DocumentParseError("Image is too small for reliable vision extraction")
+            raise DocumentParseError("图片太小，视觉模型无法可靠提取")
         if width * height > 40_000_000:
-            raise DocumentParseError("Image is too large for vision extraction")
+            raise DocumentParseError("图片太大，无法进行视觉提取")
 
         ocr_text = await self._ocr_assist(filename, data, content_type)
         content = VISION_PROMPT
@@ -160,10 +160,10 @@ class VisionMarkdownExtractor:
                 max_tokens=self.max_output_tokens,
             )
         except Exception as exc:  # noqa: BLE001 - provider errors are surfaced as parse errors
-            raise DocumentParseError(f"Vision extraction failed: {exc}") from exc
+            raise DocumentParseError(f"视觉提取失败：{exc}") from exc
         markdown = _strip_fence((result.message.content or "").strip())
         if not markdown:
-            raise DocumentParseError("Vision model returned no Markdown")
+            raise DocumentParseError("视觉模型未返回 Markdown")
         resolved_model = ""
         try:
             resolved = await self.gateway.resolve(self.model_config_id)

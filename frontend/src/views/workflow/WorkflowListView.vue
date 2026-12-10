@@ -170,7 +170,7 @@ function describeError(value: unknown): string {
     const response = (value as { response?: { data?: { message?: string } } }).response
     if (response?.data?.message) return response.data.message
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 function pretty(value: unknown): string {
@@ -651,7 +651,7 @@ onMounted(loadWorkflows)
         <div class="editor-grid">
           <div class="json-pane">
             <div class="pane-head">
-              <span class="pane-title">WorkflowDefinition JSON</span>
+              <span class="pane-title">工作流定义 JSON</span>
               <div class="pane-actions">
                 <el-button size="small" @click="formatDefinition">格式化</el-button>
                 <el-button size="small" @click="restoreExample">载入示例</el-button>

@@ -61,7 +61,7 @@ async def enqueue_document_job(
     """
 
     if not user_id:
-        raise ValueError("document jobs require an owning user_id")
+        raise ValueError("文档作业必须提供所属 user_id")
     return await enqueue_outbox_job(
         db,
         user_id=user_id,
@@ -174,7 +174,7 @@ def _finish(outcome: IngestionOutcome, job_type: str) -> dict[str, Any]:
         }
         raise JobError(
             outcome.error_code or "document_ingestion_failed",
-            outcome.error or "document job failed",
+            outcome.error or "文档作业失败",
             retryable=retryable,
         )
     return {

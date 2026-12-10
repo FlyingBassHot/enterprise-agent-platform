@@ -164,7 +164,7 @@ function fallbackCopy(text: string) {
   area.select()
   const ok = document.execCommand('copy')
   document.body.removeChild(area)
-  if (!ok) throw new Error('copy failed')
+  if (!ok) throw new Error('复制失败')
 }
 
 async function copyTemplate() {

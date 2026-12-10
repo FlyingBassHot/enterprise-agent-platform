@@ -50,11 +50,14 @@ class FileRootEntryOut(BaseModel):
 class FileRootCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     description: str = ""
+    # Administrators may create a root inside another user's workspace.
+    owner_id: str | None = None
 
 
 class FileRootFromPathCreate(BaseModel):
     path: str = Field(min_length=1, max_length=4096)
     name: str = Field(default="", max_length=120)
+    owner_id: str | None = None
 
 
 class DirectoryEntryOut(BaseModel):

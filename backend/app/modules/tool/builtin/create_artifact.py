@@ -70,17 +70,17 @@ async def create_artifact_tool(
     content = arguments.get("content")
     source_path = _text(arguments.get("source_path"))
     if not filename:
-        raise ToolError("filename is required")
+        raise ToolError("filename 不能为空")
     if format not in SUPPORTED_FORMATS:
         raise ToolError(
-            f"format must be one of {', '.join(SUPPORTED_FORMATS)}; got {format!r}"
+            f"format 必须是以下之一：{', '.join(SUPPORTED_FORMATS)}；收到 {format!r}"
         )
     if source_path:
         target = _source_file(ctx, source_path)
         raw = await asyncio.to_thread(target.read_text, encoding="utf-8")
         content = _content_from_source(format, raw)
     if not isinstance(content, dict):
-        raise ToolError("content must be an object matching the format schema")
+        raise ToolError("content 必须是符合格式 schema 的对象")
     payload = await ArtifactManager().create_from_tool(
         ctx, filename=filename, format=format, content=content
     )

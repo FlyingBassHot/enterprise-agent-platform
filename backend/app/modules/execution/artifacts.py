@@ -101,12 +101,12 @@ class ArtifactService:
     ) -> ArtifactOut:
         filename = (upload.filename or "").strip()
         if not filename:
-            raise ValidationError("A file name is required")
+            raise ValidationError("文件名不能为空")
         extension = Path(filename).suffix.lower()
         if extension not in ALLOWED_EXTENSIONS:
             raise ValidationError(
-                f"Unsupported file type '{extension or 'unknown'}'; "
-                f"allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}"
+                f"不支持的文件类型 '{extension or '未知'}'；"
+                f"允许的类型：{', '.join(sorted(ALLOWED_EXTENSIONS))}"
             )
         settings = get_settings()
         max_bytes = settings.max_upload_mb * 1024 * 1024
@@ -118,7 +118,7 @@ class ArtifactService:
                 break
             total += len(chunk)
             if total > max_bytes:
-                raise ValidationError(f"File exceeds the {settings.max_upload_mb} MB limit")
+                raise ValidationError(f"文件超过 {settings.max_upload_mb} MB 限制")
             chunks.append(chunk)
         current_usage = await self.repo.sum_artifact_size(actor.user_id)
         quota_bytes = await storage_limit_bytes(
@@ -126,8 +126,7 @@ class ArtifactService:
         )
         if quota_bytes and current_usage + total > quota_bytes:
             raise PayloadTooLargeError(
-                "Artifact storage quota exceeded "
-                f"({quota_mb_label(quota_bytes)} MB)"
+                f"产物存储配额已超出（{quota_mb_label(quota_bytes)} MB）"
             )
         data = b"".join(chunks)
         validated = validate_upload(
@@ -140,7 +139,7 @@ class ArtifactService:
         if conversation_id:
             conversation = await self.repo.get_conversation(conversation_id)
             if conversation is None:
-                raise NotFoundError("Conversation not found")
+                raise NotFoundError("会话不存在")
             if conversation.user_id != actor.user_id:
                 await self.permissions.require_resource_access(
                     actor,
@@ -201,16 +200,16 @@ class ArtifactService:
         editable = {"html", "md", "markdown", "txt", "svg", "json", "xml", "yaml", "yml", "csv"}
         if artifact_format not in editable:
             raise ValidationError(
-                f"{artifact_format or 'this format'} artifacts cannot be edited inline"
+                f"{artifact_format or '该格式'} 产物不支持内联编辑"
             )
         data = content.encode("utf-8")
         settings = get_settings()
         if len(data) > settings.max_upload_mb * 1024 * 1024:
-            raise PayloadTooLargeError("Edited content exceeds the upload limit")
+            raise PayloadTooLargeError("编辑后的内容超过上传限制")
         current_usage = await self.repo.sum_artifact_size(previous.owner_id)
         quota_bytes = await storage_limit_bytes(self.db, previous.owner_id, settings=settings)
         if quota_bytes and current_usage + len(data) > quota_bytes:
-            raise PayloadTooLargeError("Artifact storage quota exceeded")
+            raise PayloadTooLargeError("产物存储配额已超出")
         new_artifact_id = new_id()
         blob = await UserObjectStore(self.db, self.storage).store(
             owner_id=previous.owner_id,
@@ -253,7 +252,7 @@ class ArtifactService:
 
         artifact = await self._load(actor, artifact_id)
         if artifact.owner_id != actor.user_id:
-            raise PermissionDeniedError("Only the attachment owner can ingest it")
+            raise PermissionDeniedError("仅附件所有者可执行入库")
         self._require_ready(artifact)
         link = await ArtifactKnowledgeIngestor(
             self.db,
@@ -288,7 +287,7 @@ class ArtifactService:
     async def _load(self, actor: UserContext, artifact_id: str) -> Artifact:
         artifact = await self.repo.get_artifact(artifact_id)
         if artifact is None:
-            raise NotFoundError(f"Artifact {artifact_id} not found")
+            raise NotFoundError(f"产物 {artifact_id} 不存在")
         await self._require_read(actor, artifact)
         return artifact
 
@@ -305,14 +304,14 @@ class ArtifactService:
             )
         except PermissionDeniedError:
             raise PermissionDeniedError(
-                f"No read access to artifact {artifact.id}"
+                f"没有产物 {artifact.id} 的读取权限"
             ) from None
 
     @staticmethod
     def _require_ready(artifact: Artifact) -> None:
         if artifact.status != "ready":
             raise ConflictError(
-                f"Artifact {artifact.id} is {artifact.status}; content is not available"
+                f"产物 {artifact.id} 处于 {artifact.status} 状态；内容不可用"
             )
 
     async def get_meta(self, actor: UserContext, artifact_id: str) -> ArtifactOut:
@@ -325,7 +324,7 @@ class ArtifactService:
     ) -> list[ArtifactOut]:
         conversation = await self.repo.get_conversation(conversation_id)
         if conversation is None:
-            raise NotFoundError("Conversation not found")
+            raise NotFoundError("会话不存在")
         if conversation.user_id != actor.user_id:
             await self.permissions.require_resource_access(
                 actor,
@@ -351,9 +350,9 @@ class ArtifactService:
         try:
             path.relative_to(root)
         except ValueError:
-            raise NotFoundError(f"Artifact {artifact_id} content is missing") from None
+            raise NotFoundError(f"产物 {artifact_id} 的内容缺失") from None
         if not path.is_file():
-            raise NotFoundError(f"Artifact {artifact_id} content is missing")
+            raise NotFoundError(f"产物 {artifact_id} 的内容缺失")
         return to_out(artifact), path
 
     async def info_for_tool(self, artifact_id: str, actor: UserContext) -> ArtifactInfo:

@@ -1,12 +1,20 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { FolderOpened, Plus, Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import PageGuide from '@/components/PageGuide.vue'
 import DirectoryPicker from '@/components/DirectoryPicker.vue'
-import { agentsApi, fileRootsApi } from '@/api/platform'
-import type { AgentInfo, FileRootGrant, FileRootInfo, FileRootPermission } from '@/types/api'
+import FileRootBrowser from '@/components/FileRootBrowser.vue'
+import { agentsApi, fileRootsApi, usersApi } from '@/api/platform'
+import { useAuthStore } from '@/stores/auth'
+import type {
+  AgentInfo,
+  FileRootGrant,
+  FileRootInfo,
+  FileRootPermission,
+  UserInfo,
+} from '@/types/api'
 import { formatDate, shortId } from '@/utils/format'
 
 interface CreateForm {
@@ -19,10 +27,25 @@ interface GrantForm {
   permission: FileRootPermission
 }
 
+const auth = useAuthStore()
+const canSelectUser = computed(() => auth.user?.is_superuser === true)
+const workspaceReady = computed(() => !canSelectUser.value || Boolean(selectedUserId.value))
+
 const roots = ref<FileRootInfo[]>([])
 const agents = ref<AgentInfo[]>([])
 const loading = ref(false)
 const error = ref('')
+
+const users = ref<UserInfo[]>([])
+const usersLoading = ref(false)
+const usersError = ref('')
+const selectedUserId = ref('')
+const selectedUser = computed(
+  () => users.value.find((user) => user.id === selectedUserId.value) || null,
+)
+
+const browserVisible = ref(false)
+const browserRoot = ref<FileRootInfo | null>(null)
 
 const createVisible = ref(false)
 const directoryVisible = ref(false)
@@ -43,7 +66,7 @@ function describeError(value: unknown): string {
     const response = (value as { response?: { data?: { message?: string } } }).response
     if (response?.data?.message) return response.data.message
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 function permissionLabel(permission: FileRootPermission): string {
@@ -58,12 +81,38 @@ function agentLabel(grant: FileRootGrant): string {
   return grant.agent_name || `Agent ${shortId(grant.agent_id, 8)}`
 }
 
+function userLabel(user: UserInfo): string {
+  const name = user.display_name || user.username
+  return name === user.username ? user.username : `${name} (@${user.username})`
+}
+
+async function loadUsers() {
+  usersLoading.value = true
+  usersError.value = ''
+  try {
+    const list = await usersApi.list()
+    users.value = [...list].sort((a, b) =>
+      userLabel(a).localeCompare(userLabel(b), 'zh-CN'),
+    )
+  } catch (err) {
+    users.value = []
+    usersError.value = describeError(err)
+  } finally {
+    usersLoading.value = false
+  }
+}
+
 async function load() {
   loading.value = true
   error.value = ''
   agentsError.value = ''
+  const ownerId = canSelectUser.value ? selectedUserId.value : ''
+  const rootsPromise: Promise<FileRootInfo[]> =
+    canSelectUser.value && !ownerId
+      ? Promise.resolve([])
+      : fileRootsApi.list(ownerId || undefined)
   const [rootsResult, agentsResult] = await Promise.allSettled([
-    fileRootsApi.list(),
+    rootsPromise,
     agentsApi.list(),
   ])
   if (rootsResult.status === 'fulfilled') {
@@ -80,6 +129,26 @@ async function load() {
     agentsError.value = describeError(agentsResult.reason)
   }
   loading.value = false
+}
+
+async function reloadUsers() {
+  await loadUsers()
+  await load()
+}
+
+watch(selectedUserId, (ownerId) => {
+  browserVisible.value = false
+  browserRoot.value = null
+  if (canSelectUser.value && !ownerId) {
+    roots.value = []
+    return
+  }
+  void load()
+})
+
+function openBrowser(root: FileRootInfo) {
+  browserRoot.value = root
+  browserVisible.value = true
 }
 
 function openCreate() {
@@ -108,6 +177,7 @@ async function submitCreate() {
     const root = await fileRootsApi.create({
       name,
       description: createForm.description.trim(),
+      owner_id: canSelectUser.value ? selectedUserId.value : undefined,
     })
     ElMessage.success(`根目录「${root.name}」已创建`)
     createVisible.value = false
@@ -198,7 +268,10 @@ async function revokeGrant(grant: FileRootGrant) {
   }
 }
 
-onMounted(load)
+onMounted(async () => {
+  if (canSelectUser.value) await loadUsers()
+  await load()
+})
 </script>
 
 <template>
@@ -212,13 +285,21 @@ onMounted(load)
           <el-icon><Refresh /></el-icon>
           刷新
         </el-button>
-        <el-button type="primary" :icon="Plus" @click="openCreate">新建根目录</el-button>
-        <el-button :icon="FolderOpened" @click="openDirectoryPicker">从本地目录添加</el-button>
+        <el-button type="primary" :icon="Plus" :disabled="!workspaceReady" @click="openCreate">
+          新建根目录
+        </el-button>
+        <el-button :icon="FolderOpened" :disabled="!workspaceReady" @click="openDirectoryPicker">
+          从本地目录添加
+        </el-button>
       </template>
     </PageHeader>
 
-    <PageGuide title="使用说明：根目录与 Agent 授权">
+    <PageGuide title="使用说明：用户工作区与 Agent 授权">
       <ul>
+        <li>
+          管理员先<strong>选择用户</strong>，再查看和管理该用户的文件根目录与文件；
+          普通管理员只能看到自己的根目录。
+        </li>
         <li>
           根目录是<strong>服务端托管</strong>的逻辑目录，不是浏览器本地路径；
           新建时可从服务器已授权的目录中选择。
@@ -236,17 +317,70 @@ onMounted(load)
       </ul>
     </PageGuide>
 
+    <section v-if="canSelectUser" class="card user-scope">
+      <div class="user-scope-main">
+        <div class="user-scope-text">
+          <div class="user-scope-title">用户工作区</div>
+          <div class="muted user-scope-hint">
+            先选择用户，再查看和管理该用户的文件根目录与文件。
+          </div>
+        </div>
+        <el-select
+          v-model="selectedUserId"
+          class="user-select"
+          filterable
+          clearable
+          :loading="usersLoading"
+          placeholder="选择用户"
+        >
+          <el-option
+            v-for="user in users"
+            :key="user.id"
+            :label="userLabel(user)"
+            :value="user.id"
+          />
+        </el-select>
+      </div>
+      <el-alert
+        v-if="usersError"
+        class="user-scope-error"
+        type="error"
+        :closable="false"
+        show-icon
+        :title="`用户列表加载失败：${usersError}`"
+      >
+        <el-button link type="primary" @click="reloadUsers">重试</el-button>
+      </el-alert>
+    </section>
+
     <el-alert v-if="error" type="error" :closable="false" show-icon :title="error">
       <el-button link type="primary" @click="load">重试</el-button>
     </el-alert>
 
-    <div v-if="loading || roots.length" v-loading="loading" class="root-grid">
+    <div v-if="canSelectUser && !selectedUserId" class="card empty-card">
+      <el-empty description="请先选择用户，再查看其工作区" :image-size="90" />
+    </div>
+
+    <div
+      v-else-if="loading || roots.length"
+      v-loading="loading"
+      class="root-grid"
+    >
       <div v-for="root in roots" :key="root.id" class="root-card">
         <div class="root-head">
           <div class="root-icon">
             <el-icon><FolderOpened /></el-icon>
           </div>
           <div class="root-name">{{ root.name }}</div>
+          <el-tag
+            v-if="root.kind === 'personal'"
+            class="root-kind"
+            size="small"
+            effect="plain"
+            round
+          >
+            个人
+          </el-tag>
         </div>
         <p class="root-desc">{{ root.description || '暂无描述' }}</p>
         <div class="root-meta">
@@ -254,6 +388,7 @@ onMounted(load)
           <span class="muted">创建于 {{ formatDate(root.created_at) }}</span>
         </div>
         <div class="root-actions">
+          <el-button size="small" @click="openBrowser(root)">浏览文件</el-button>
           <el-button type="primary" plain size="small" @click="openGrants(root)">
             授权管理
           </el-button>
@@ -261,9 +396,21 @@ onMounted(load)
       </div>
     </div>
 
-    <div v-if="!loading && !error && !roots.length" class="card empty-card">
-      <el-empty description="暂无文件根目录，点击右上角新建" :image-size="90" />
+    <div
+      v-if="(!canSelectUser || selectedUserId) && !loading && !error && !roots.length"
+      class="card empty-card"
+    >
+      <el-empty
+        :description="
+          selectedUser
+            ? `${userLabel(selectedUser)} 暂无文件根目录，点击右上角新建`
+            : '暂无文件根目录，点击右上角新建'
+        "
+        :image-size="90"
+      />
     </div>
+
+    <FileRootBrowser v-model="browserVisible" :root="browserRoot" />
 
     <el-dialog v-model="createVisible" title="新建根目录" width="520px">
       <el-form label-position="top" @submit.prevent="submitCreate">
@@ -419,7 +566,11 @@ onMounted(load)
       </template>
     </el-drawer>
 
-    <DirectoryPicker v-model="directoryVisible" @created="onRootCreated" />
+    <DirectoryPicker
+      v-model="directoryVisible"
+      :owner-id="canSelectUser ? selectedUserId : undefined"
+      @created="onRootCreated"
+    />
   </div>
 </template>
 
@@ -461,6 +612,52 @@ onMounted(load)
 .root-name {
   font-size: 15px;
   font-weight: 620;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.root-kind {
+  flex: none;
+}
+
+.user-scope {
+  padding: 14px 16px;
+}
+
+.user-scope-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.user-scope-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.user-scope-title {
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.user-scope-hint {
+  font-size: 12px;
+}
+
+.user-select {
+  width: 320px;
+  max-width: 100%;
+}
+
+.user-scope-error {
+  margin-top: 10px;
 }
 
 .root-desc {

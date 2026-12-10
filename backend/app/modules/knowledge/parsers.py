@@ -184,7 +184,7 @@ def detect_kind(filename: str, content_type: str | None = None) -> str:
     if kind:
         return kind
     raise UnsupportedDocumentTypeError(
-        f"Unsupported document type: {suffix or content_type or 'unknown'}"
+        f"不支持的文档类型：{suffix or content_type or '未知'}"
     )
 
 
@@ -194,7 +194,7 @@ def _decode_text(data: bytes) -> str:
             return data.decode(encoding)
         except UnicodeDecodeError:
             continue
-    raise DocumentParseError("Document text is not valid UTF-8 or Latin-1")
+    raise DocumentParseError("文档文本不是合法的 UTF-8 或 Latin-1 编码")
 
 
 def _section_text(sections: list[ParsedSection]) -> str:
@@ -205,8 +205,8 @@ def _soffice_binary() -> str:
     binary = shutil.which("soffice") or shutil.which("libreoffice")
     if not binary:
         raise DocumentParseError(
-            "LibreOffice (soffice) is required to read this format; install it "
-            "or convert the file to PDF, DOCX or XLSX first"
+            "读取该格式需要 LibreOffice（soffice）；请先安装，"
+            "或先将文件转换为 PDF、DOCX 或 XLSX"
         )
     return binary
 
@@ -228,8 +228,8 @@ def _validate_source_signature(kind: str, data: bytes) -> None:
     accepted = _VALID_SIGNATURES.get(kind)
     if accepted and not any(_looks_like_signature(data, item) for item in accepted):
         raise DocumentParseError(
-            f"File does not look like a valid {kind.upper()} document; "
-            "export it to PDF, DOCX, XLSX or PPTX and retry"
+            f"文件看起来不是有效的 {kind.upper()} 文档；"
+            "请导出为 PDF、DOCX、XLSX 或 PPTX 后重试"
         )
 
 
@@ -266,18 +266,18 @@ def _convert_with_soffice(data: bytes, source_suffix: str, target: str) -> bytes
             )
         except subprocess.TimeoutExpired as exc:
             raise DocumentParseError(
-                f"LibreOffice timed out after {_SOFFICE_TIMEOUT_SECONDS}s converting "
-                f"{source_suffix} to {target}; reduce the file size or convert it manually"
+                f"LibreOffice 转换超时：{_SOFFICE_TIMEOUT_SECONDS} 秒内未能将 "
+                f"{source_suffix} 转换为 {target}；请减小文件体积或手动转换"
             ) from exc
         except OSError as exc:
-            raise DocumentParseError(f"Failed to run LibreOffice: {exc}") from exc
+            raise DocumentParseError(f"运行 LibreOffice 失败：{exc}") from exc
         converted = output_dir / f"source.{target}"
         if completed.returncode != 0 or not converted.is_file():
             raw_detail = completed.stderr or completed.stdout or b""
             detail = raw_detail.decode("utf-8", "replace").strip()[-300:]
             raise DocumentParseError(
-                f"LibreOffice could not convert {source_suffix} to {target}; "
-                "the file may be corrupt or password-protected"
+                f"LibreOffice 无法将 {source_suffix} 转换为 {target}；"
+                "文件可能已损坏或受密码保护"
                 + (f" ({detail})" if detail else "")
             )
         return converted.read_bytes()
@@ -294,8 +294,8 @@ def _parse_converted(kind: str, data: bytes) -> ParsedDocument:
         parsed = _parse_pdf(converted)
     if not parsed.text.strip():
         raise DocumentParseError(
-            f"No extractable text from {kind.upper()}; the file may be corrupt, "
-            "encrypted or contain only images"
+            f"无法从 {kind.upper()} 中提取文本；文件可能已损坏、"
+            "已加密或只包含图片"
         )
     if kind in _PRESENTATION_KINDS:
         sections = [
@@ -389,25 +389,25 @@ def _parse_image(data: bytes, kind: str) -> ParsedDocument:
 
     settings = get_settings()
     if not settings.ocr_enabled:
-        raise DocumentParseError("Image OCR is disabled (APP_OCR_ENABLED=false)")
+        raise DocumentParseError("图像 OCR 已禁用（APP_OCR_ENABLED=false）")
     tesseract = shutil.which("tesseract")
     if not tesseract:
         raise DocumentParseError(
-            "Image OCR requires the tesseract binary; install it or convert the "
-            "image to text first"
+            "图像 OCR 需要 tesseract 可执行文件；请安装它，"
+            "或先将图片转换为文本"
         )
     try:
         image = Image.open(io.BytesIO(data))
         image = ImageOps.exif_transpose(image).convert("RGB")
     except Exception as exc:  # noqa: BLE001 - Pillow raises multiple decoder errors
-        raise DocumentParseError(f"Failed to read {kind.upper()} image: {exc}") from exc
+        raise DocumentParseError(f"读取 {kind.upper()} 图片失败：{exc}") from exc
     width, height = image.size
     if width < 8 or height < 8:
-        raise DocumentParseError("Image is too small for OCR")
+        raise DocumentParseError("图片太小，无法进行 OCR")
     # Bound OCR work; very large uploads are accepted by storage but not OCR.
     if width * height > 40_000_000:
         raise DocumentParseError(
-            f"Image is too large for OCR ({width}x{height}); resize it below 40MP"
+            f"图片太大，无法进行 OCR（{width}x{height}）；请将其缩小到 40MP 以下"
         )
     with tempfile.TemporaryDirectory(prefix="agent-image-ocr-") as tmp:
         source = Path(tmp) / "source.png"
@@ -428,17 +428,17 @@ def _parse_image(data: bytes, kind: str) -> ParsedDocument:
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            raise DocumentParseError("Image OCR timed out") from exc
+            raise DocumentParseError("图像 OCR 超时") from exc
         except OSError as exc:
-            raise DocumentParseError(f"Failed to run image OCR: {exc}") from exc
+            raise DocumentParseError(f"运行图像 OCR 失败：{exc}") from exc
     if completed.returncode != 0:
         detail = completed.stderr.decode("utf-8", "replace").strip()[-300:]
         raise DocumentParseError(
-            "Image OCR failed" + (f": {detail}" if detail else "")
+            "图像 OCR 失败" + (f"：{detail}" if detail else "")
         )
     text = completed.stdout.decode("utf-8", errors="replace").strip()
     if not text:
-        raise DocumentParseError("No text was recognized in the image")
+        raise DocumentParseError("图片中未识别出文本")
     section = ParsedSection(
         text=text,
         metadata={"image": True, "ocr": True, "width": width, "height": height},
@@ -462,12 +462,12 @@ def _parse_pdf(data: bytes) -> ParsedDocument:
     try:
         reader = PdfReader(io.BytesIO(data))
         if reader.is_encrypted:
-            raise DocumentParseError("Encrypted PDF documents are not supported")
+            raise DocumentParseError("不支持加密的 PDF 文档")
         page_count = len(reader.pages)
         max_pages = get_settings().knowledge_max_pages
         if page_count > max_pages:
             raise DocumentParseError(
-                f"PDF has {page_count} pages which exceeds the {max_pages} page limit"
+                f"PDF 共 {page_count} 页，超出 {max_pages} 页的上限"
             )
         sections = []
         for number, page in enumerate(reader.pages, start=1):
@@ -476,7 +476,7 @@ def _parse_pdf(data: bytes) -> ParsedDocument:
     except DocumentParseError:
         raise
     except Exception as exc:  # noqa: BLE001 - third-party parsers raise many types
-        raise DocumentParseError(f"Failed to parse PDF: {exc}") from exc
+        raise DocumentParseError(f"解析 PDF 失败：{exc}") from exc
     metadata: dict[str, Any] = {"parser": "pdf", "pages": page_count}
     if not any(section.text.strip() for section in sections):
         ocr_sections = _ocr_pdf(data, page_count)
@@ -525,7 +525,7 @@ def _parse_docx(data: bytes) -> ParsedDocument:
     try:
         document = docx.Document(io.BytesIO(data))
     except Exception as exc:  # noqa: BLE001
-        raise DocumentParseError(f"Failed to parse DOCX: {exc}") from exc
+        raise DocumentParseError(f"解析 DOCX 失败：{exc}") from exc
     sections: list[ParsedSection] = []
     parts: list[str] = []
     current: str | None = None
@@ -599,7 +599,7 @@ def _parse_xlsx(data: bytes) -> ParsedDocument:
             io.BytesIO(data), read_only=True, data_only=True, keep_vba=False
         )
     except Exception as exc:  # noqa: BLE001
-        raise DocumentParseError(f"Failed to parse spreadsheet: {exc}") from exc
+        raise DocumentParseError(f"解析表格失败：{exc}") from exc
     sections: list[ParsedSection] = []
     sheet_names: list[str] = []
     try:
@@ -791,7 +791,7 @@ def _parse_html(text: str) -> ParsedDocument:
         parser.feed(text)
         parser.close()
     except Exception as exc:  # noqa: BLE001 - html.parser raises parser errors
-        raise DocumentParseError(f"Failed to parse HTML: {exc}") from exc
+        raise DocumentParseError(f"解析 HTML 失败：{exc}") from exc
     sections = [section for section in parser.sections if section.text.strip()]
     return ParsedDocument(
         text=_section_text(sections),
@@ -804,7 +804,7 @@ def _parse_json(text: str) -> ParsedDocument:
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:
-        raise DocumentParseError(f"Failed to parse JSON: {exc}") from exc
+        raise DocumentParseError(f"解析 JSON 失败：{exc}") from exc
     rendered = json.dumps(payload, ensure_ascii=False, indent=2)
     sections = [ParsedSection(text=rendered, metadata={"format": "json"})]
     return ParsedDocument(
@@ -854,7 +854,7 @@ def _parse_csv(text: str) -> ParsedDocument:
     try:
         rows = list(csv.reader(io.StringIO(text)))
     except csv.Error as exc:
-        raise DocumentParseError(f"Failed to parse CSV: {exc}") from exc
+        raise DocumentParseError(f"解析 CSV 失败：{exc}") from exc
     lines = []
     for row in rows[: _MAX_SHEET_ROWS + 1]:
         line = " | ".join(cell.strip() for cell in row if cell and cell.strip())
@@ -907,7 +907,7 @@ def _parse_dispatch(
     filename: str, data: bytes, content_type: str | None
 ) -> ParsedDocument:
     if not data:
-        raise DocumentParseError("Document is empty")
+        raise DocumentParseError("文档为空")
     kind = detect_kind(filename, content_type)
     if kind in {"png", "jpg", "webp", "bmp", "tiff"}:
         return _parse_image(data, kind)

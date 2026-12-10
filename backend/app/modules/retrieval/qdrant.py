@@ -112,7 +112,7 @@ class QdrantHttpClient:
                         await asyncio.sleep(self.retry_backoff * (2**attempt))
                         continue
                     raise QdrantUnavailable(
-                        f"Qdrant unreachable at {self.url}: {last_error}"
+                        f"无法连接 Qdrant {self.url}：{last_error}"
                     ) from exc
 
                 if response.status_code == 404 and allow_not_found:
@@ -130,7 +130,7 @@ class QdrantHttpClient:
                     continue
                 if response.status_code >= 400:
                     raise QdrantRequestError(
-                        f"Qdrant {method} {path} failed ({response.status_code}): "
+                        f"Qdrant {method} {path} 请求失败（{response.status_code}）："
                         f"{response.text[:300]}",
                         status_code=response.status_code,
                         body=response.text[:1000],
@@ -142,7 +142,7 @@ class QdrantHttpClient:
                 return response.text
 
         raise QdrantUnavailable(
-            f"Qdrant unreachable at {self.url}: {last_error or 'unknown error'}"
+            f"无法连接 Qdrant {self.url}：{last_error or '未知错误'}"
         )
 
     # ------------------------------------------------------------------ health
@@ -179,7 +179,7 @@ class QdrantHttpClient:
         self, name: str, *, dimension: int, distance: str = "Cosine"
     ) -> bool:
         if dimension <= 0:
-            raise QdrantRequestError("Qdrant collection dimension must be positive")
+            raise QdrantRequestError("Qdrant 集合维度必须为正数")
         if await self.collection_exists(name):
             return False
         await self._request(
@@ -336,7 +336,7 @@ def build_qdrant_client(
         except Exception:  # noqa: BLE001 - explicit fallback only
             if mode == "official":
                 raise QdrantUnavailable(
-                    "qdrant-client is required by APP_QDRANT_CLIENT=official"
+                    "APP_QDRANT_CLIENT=official 需要安装 qdrant-client"
                 ) from None
         else:
             return QdrantOfficialClient(
@@ -478,7 +478,7 @@ class QdrantOfficialClient:
                 last_error = f"HTTP {exc.status_code}"
                 if exc.status_code not in _RETRYABLE_STATUS:
                     raise QdrantRequestError(
-                        f"Qdrant {operation} failed ({exc.status_code})",
+                        f"Qdrant {operation} 操作失败（{exc.status_code}）",
                         status_code=int(exc.status_code),
                         body=str(exc.content)[:1000],
                     ) from exc
@@ -489,13 +489,13 @@ class QdrantOfficialClient:
                     type(exc).__name__.lower()
                 ):
                     raise QdrantRequestError(
-                        f"Qdrant {operation} failed ({type(exc).__name__})"
+                        f"Qdrant {operation} 操作失败（{type(exc).__name__}）"
                     ) from exc
                 last_error = type(exc).__name__
             if attempt < self.max_retries:
                 await asyncio.sleep(self.retry_backoff * (2**attempt))
         raise QdrantUnavailable(
-            f"Qdrant unreachable at {self.url}: {last_error or 'unknown error'}"
+            f"无法连接 Qdrant {self.url}：{last_error or '未知错误'}"
         )
 
     async def health(self) -> dict[str, Any]:
@@ -534,7 +534,7 @@ class QdrantOfficialClient:
         from qdrant_client.http import models as qmodels
 
         if dimension <= 0:
-            raise QdrantRequestError("Qdrant collection dimension must be positive")
+            raise QdrantRequestError("Qdrant 集合维度必须为正数")
         if await self.collection_exists(name):
             return False
         await self._call(

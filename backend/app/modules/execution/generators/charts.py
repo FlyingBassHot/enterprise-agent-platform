@@ -40,9 +40,9 @@ def render_chart_png(chart: dict[str, Any]) -> bytes:
     labels = [str(item) for item in chart.get("labels") or []]
     values = [float(item) for item in chart.get("values") or []]
     if not labels or len(labels) != len(values):
-        raise ArtifactValidationError("chart labels and values must have the same non-zero length")
+        raise ArtifactValidationError("图表标签与数值的数量必须相同且不为零")
     if len(labels) > 50:
-        raise ArtifactValidationError("chart supports at most 50 data points")
+        raise ArtifactValidationError("图表最多支持 50 个数据点")
     width = max(480, min(1800, int(float(chart.get("width_inches") or 7) * 120)))
     height = max(260, min(1200, int(float(chart.get("height_inches") or 3.6) * 120)))
     image = Image.new("RGB", (width, height), _BG)

@@ -108,7 +108,7 @@ class ExecutionCreate(BaseModel):
     @model_validator(mode="after")
     def _require_target(self) -> ExecutionCreate:
         if not self.agent_id and not self.workflow_id:
-            raise ValueError("agent_id or workflow_id is required")
+            raise ValueError("agent_id 或 workflow_id 不能为空")
         return self
 
 

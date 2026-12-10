@@ -41,7 +41,7 @@ function describeError(value: unknown): string {
     const response = (value as { response?: { data?: { message?: string } } }).response
     if (response?.data?.message) return response.data.message
   }
-  return value instanceof Error ? value.message : '无法加载仪表盘数据'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '无法加载仪表盘数据'
 }
 
 async function load() {

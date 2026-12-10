@@ -237,7 +237,7 @@ async def test_resource_decision_is_structured(client, admin, db) -> None:  # no
 
     from app.core.exceptions import PermissionDeniedError
 
-    with pytest.raises(PermissionDeniedError, match="No read access"):
+    with pytest.raises(PermissionDeniedError, match="没有对 artifact a-1 执行 read 的权限"):
         await permissions.require_resource_access(
             other,
             resource_type="artifact",

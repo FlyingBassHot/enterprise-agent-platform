@@ -311,6 +311,9 @@ def apply_model_override(
 
 class ToolDescriptor(BaseModel):
     name: str
+    # Human-facing label (usually Chinese). ``name`` stays the machine identifier
+    # that the model emits in tool calls, so it is never translated.
+    display_name: str = ""
     description: str = ""
     input_schema: dict[str, Any] = Field(default_factory=dict)
     output_schema: dict[str, Any] = Field(default_factory=dict)

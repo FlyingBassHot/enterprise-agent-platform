@@ -65,21 +65,21 @@ class KnowledgeIndexer:
 
     def _require_index(self) -> QdrantHttpClient:
         if self.index is None:
-            raise ValidationError("Qdrant is not configured (APP_QDRANT_URL is empty)")
+            raise ValidationError("Qdrant 未配置（APP_QDRANT_URL 为空）")
         return self.index
 
     async def _check_provider(self, generation: IndexGeneration) -> EmbeddingProvider:
         provider = await self._embeddings()
         if generation.dimension and provider.dimension != generation.dimension:
             raise ValidationError(
-                "Embedding dimension differs from the target index generation "
-                f"({provider.dimension} != {generation.dimension}); create a new generation",
+                "嵌入维度与目标索引代不一致"
+                f"（{provider.dimension} != {generation.dimension}）；请创建新的索引代",
                 details={"generation": generation.generation},
             )
         if generation.model and provider.name != generation.model:
             raise ValidationError(
-                "Embedding model differs from the target index generation "
-                f"({provider.name} != {generation.model}); create a new generation",
+                "嵌入模型与目标索引代不一致"
+                f"（{provider.name} != {generation.model}）；请创建新的索引代",
                 details={"generation": generation.generation},
             )
         return provider
@@ -307,9 +307,9 @@ class KnowledgeIndexer:
             await self.db.commit()
             if not complete:
                 raise ValidationError(
-                    "Full index build is incomplete; activation is blocked "
-                    f"(documents {total['documents']}/{expected_documents}, "
-                    f"points {total['points']}/{expected_points})"
+                    "完整索引构建未完成；激活被阻止"
+                    f"（文档 {total['documents']}/{expected_documents}，"
+                    f"点数 {total['points']}/{expected_points}）"
                 )
             return result
         except Exception as exc:
@@ -423,7 +423,7 @@ class MemoryIndexer:
 
     def _require_index(self) -> QdrantHttpClient:
         if self.index is None:
-            raise ValidationError("Qdrant is not configured (APP_QDRANT_URL is empty)")
+            raise ValidationError("Qdrant 未配置（APP_QDRANT_URL 为空）")
         return self.index
 
     async def index_memories(
@@ -437,15 +437,15 @@ class MemoryIndexer:
         provider = await self._embeddings()
         if generation.dimension and provider.dimension != generation.dimension:
             raise ValidationError(
-                "Embedding dimension differs from the target memory index generation"
+                "嵌入维度与目标记忆索引代不一致"
             )
         if generation.model and provider.name != generation.model:
             raise ValidationError(
-                "Embedding model differs from the target memory index generation"
+                "嵌入模型与目标记忆索引代不一致"
             )
         if generation.index_version and provider.index_version != generation.index_version:
             raise ValidationError(
-                "Embedding index version differs from the target memory index generation"
+                "嵌入索引版本与目标记忆索引代不一致"
             )
         ids = [str(item) for item in memory_ids if item]
         if not ids:
@@ -603,8 +603,8 @@ class MemoryIndexer:
             await self.db.commit()
             if not complete:
                 raise ValidationError(
-                    "Full memory index build is incomplete; activation is blocked "
-                    f"({total['points']}/{expected_points})"
+                    "完整记忆索引构建未完成；激活被阻止"
+                    f"（{total['points']}/{expected_points}）"
                 )
             return result
         except Exception as exc:

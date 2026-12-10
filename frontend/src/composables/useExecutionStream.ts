@@ -70,7 +70,7 @@ export function useExecutionStream(options: StreamOptions = {}) {
       )
       if (run !== generation || local.signal.aborted) return
       if (!response.ok || !response.body) {
-        throw new Error(`stream failed: HTTP ${response.status}`)
+        throw new Error(`流式请求失败：HTTP ${response.status}`)
       }
       connected.value = true
       error.value = ''
@@ -112,7 +112,7 @@ export function useExecutionStream(options: StreamOptions = {}) {
     } catch (err) {
       if (stopped || run !== generation || local.signal.aborted) return
       connected.value = false
-      error.value = err instanceof Error ? err.message : String(err)
+      error.value = err instanceof Error && /[\u4e00-\u9fff]/.test(err.message) ? err.message : '执行流异常'
       scheduleRetry(run)
     } finally {
       if (controller === local) controller = null

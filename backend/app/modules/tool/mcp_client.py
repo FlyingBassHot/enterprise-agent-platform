@@ -59,17 +59,17 @@ def _timeout(value: float | None) -> float:
 
 def _validated_url(value: str | None) -> str:
     if not value:
-        raise ToolDefinitionError("MCP HTTP transport requires a url")
+        raise ToolDefinitionError("MCP HTTP 传输需要 url")
     value = value.strip()
     try:
         parts = urlsplit(value)
         parts.port  # noqa: B018 - raises ValueError on a malformed port
     except ValueError as exc:
-        raise ToolDefinitionError("MCP server url is not a valid absolute URL") from exc
+        raise ToolDefinitionError("MCP 服务端 url 不是有效的绝对 URL") from exc
     if parts.scheme not in _HTTP_SCHEMES or not parts.hostname:
-        raise ToolDefinitionError("MCP server url must be an absolute http(s) URL")
+        raise ToolDefinitionError("MCP 服务端 url 必须是绝对的 http(s) URL")
     if parts.username or parts.password:
-        raise ToolDefinitionError("MCP server url must not embed credentials")
+        raise ToolDefinitionError("MCP 服务端 url 不能嵌入凭据")
     return value
 
 
@@ -77,7 +77,7 @@ def _resolved_mapping(values: Mapping[str, Any] | None, label: str) -> dict[str,
     resolved: dict[str, str] = {}
     for name, value in (values or {}).items():
         if not isinstance(name, str) or not isinstance(value, str):
-            raise ToolDefinitionError(f"MCP server {label} must map strings to strings")
+            raise ToolDefinitionError(f"MCP 服务端 {label} 必须是字符串到字符串的映射")
         resolved[name] = resolve_env_refs(value)
     return resolved
 
@@ -85,7 +85,7 @@ def _resolved_mapping(values: Mapping[str, Any] | None, label: str) -> dict[str,
 def _stdio_parameters(server: MCPServer) -> StdioServerParameters:
     command = (server.command or "").strip()
     if not command:
-        raise ToolDefinitionError(f"MCP server {server.name} has no stdio command")
+        raise ToolDefinitionError(f"MCP 服务端 {server.name} 没有 stdio 命令")
     args = [str(item) for item in (server.args or [])]
     return StdioServerParameters(
         command=command,
@@ -105,13 +105,13 @@ def _transport_error(exc: BaseException, server: MCPServer, action: str) -> Exce
     leaf = _exception_leaf(exc)
     if isinstance(leaf, TimeoutError):
         return ToolTimeoutError(
-            f"MCP server {server.name} timed out while {action}"
+            f"MCP 服务端 {server.name} 在{action}时超时"
         )
     if isinstance(leaf, ToolExecutionError | ToolDefinitionError | ToolTimeoutError):
         return leaf
     text = str(leaf) or type(leaf).__name__
     return ToolExecutionError(
-        f"MCP server {server.name} failed while {action}: {text[:MAX_ERROR_CHARS]}"
+        f"MCP 服务端 {server.name} 在{action}时失败：{text[:MAX_ERROR_CHARS]}"
     )
 
 
@@ -143,7 +143,7 @@ async def _open_session(server: MCPServer, timeout: float) -> AsyncIterator[Clie
         return
 
     if server.transport != "stdio":
-        raise ToolDefinitionError(f"Unsupported MCP transport: {server.transport}")
+        raise ToolDefinitionError(f"不支持的 MCP 传输方式：{server.transport}")
 
     params = _stdio_parameters(server)
     async with stdio_client(params) as (read_stream, write_stream):
@@ -161,14 +161,14 @@ def _schema(value: Any, *, default_object: bool) -> dict[str, Any]:
 def _normalized_tool(raw: types.Tool) -> MCPToolDefinition:
     name = (raw.name or "").strip()
     if not name:
-        raise ToolDefinitionError("MCP server advertised a tool without a name")
+        raise ToolDefinitionError("MCP 服务端发布的工具缺少名称")
     description = (raw.description or "").strip()
     input_schema = _schema(raw.input_schema, default_object=True)
     if input_schema.get("type", "object") != "object":
-        raise ToolDefinitionError(f"MCP tool {name} input schema must describe an object")
+        raise ToolDefinitionError(f"MCP 工具 {name} 的输入 schema 必须描述对象")
     output_schema = _schema(raw.output_schema, default_object=False)
     if output_schema and output_schema.get("type", "object") != "object":
-        raise ToolDefinitionError(f"MCP tool {name} output schema must describe an object")
+        raise ToolDefinitionError(f"MCP 工具 {name} 的输出 schema 必须描述对象")
     return MCPToolDefinition(
         name=name,
         description=description,
@@ -206,7 +206,7 @@ async def list_mcp_tools(
     except ToolDefinitionError:
         raise
     except Exception as exc:  # noqa: BLE001 - transport failures are normalized
-        raise _transport_error(exc, server, "listing tools") from exc
+        raise _transport_error(exc, server, "列出工具") from exc
     return discovered
 
 
@@ -255,7 +255,7 @@ def normalize_call_result(result: types.CallToolResult) -> Any:
 
     text = _text_content(list(result.content or []))
     if result.is_error:
-        message = text or "MCP tool reported an error"
+        message = text or "MCP 工具报告了错误"
         raise ToolExecutionError(message[:MAX_ERROR_CHARS])
 
     if result.structured_content is not None:
@@ -283,7 +283,7 @@ async def call_mcp_tool(
 
     name = (remote_name or "").strip()
     if not name:
-        raise ToolDefinitionError("MCP tool name is required")
+        raise ToolDefinitionError("MCP 工具名称不能为空")
     payload = dict(arguments or {})
     limit = _timeout(timeout)
     try:
@@ -293,10 +293,10 @@ async def call_mcp_tool(
     except ToolDefinitionError:
         raise
     except Exception as exc:  # noqa: BLE001 - transport failures are normalized
-        raise _transport_error(exc, server, f"calling tool {name}") from exc
+        raise _transport_error(exc, server, f"调用工具 {name}") from exc
     if not isinstance(result, types.CallToolResult):
         raise ToolExecutionError(
-            f"MCP tool {name} returned an unsupported result type: {type(result).__name__}"
+            f"MCP 工具 {name} 返回了不受支持的结果类型：{type(result).__name__}"
         )
     return normalize_call_result(result)
 

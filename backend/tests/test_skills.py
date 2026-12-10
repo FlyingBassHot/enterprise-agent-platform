@@ -515,89 +515,102 @@ async def _login(client: AsyncClient, username: str, password: str) -> dict[str,
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 
-async def test_skill_api_with_admin(client: AsyncClient, admin: dict[str, str]) -> None:
+async def test_skill_api_with_admin(
+    client: AsyncClient, admin: dict[str, str], db, tmp_path: Path
+) -> None:
     response = await client.get(SKILLS_API, headers=admin)
     assert response.status_code == 200, response.text
     assert response.json() == []
 
     response = await client.post(f"{SKILLS_API}/sync", headers=admin)
     assert response.status_code == 200, response.text
-    skills = response.json()
-    names = {skill["name"] for skill in skills}
-    assert "bank_transaction_audit" in names
-    audit = next(skill for skill in skills if skill["name"] == "bank_transaction_audit")
-    assert audit["enabled"] is False
-    assert audit["current_version"] == 1
-    assert set(audit["required_tools"]) == {"analyze_transactions", "generate_audit_report"}
-    assert audit["required_permissions"] == ["audit:read"]
+    assert response.json() == []
 
-    response = await client.get(f"{SKILLS_API}/{audit['id']}", headers=admin)
+    install_fixture(tmp_path, "transaction_review")
+    await SkillService(db, scan_root=tmp_path).sync(ADMIN)
+    await add_tool(db, "risk_scan")
+    await add_permission(db, "audit:read")
+
+    skills = (await client.get(SKILLS_API, headers=admin)).json()
+    assert [skill["name"] for skill in skills] == ["transaction_review"]
+    skill = skills[0]
+    assert skill["enabled"] is False
+    assert skill["current_version"] == 1
+    assert skill["required_tools"] == ["risk_scan"]
+    assert skill["required_permissions"] == ["audit:read"]
+
+    response = await client.get(f"{SKILLS_API}/{skill['id']}", headers=admin)
     assert response.status_code == 200, response.text
     detail = response.json()
-    assert "银行流水异常审计方法" in detail["instructions"]
+    assert "Call `risk_scan`" in detail["instructions"]
     assert {dep["kind"] for dep in detail["dependencies"]} == {"tool", "permission"}
 
-    response = await client.post(f"{SKILLS_API}/{audit['id']}/enable", headers=admin)
+    response = await client.post(f"{SKILLS_API}/{skill['id']}/enable", headers=admin)
     assert response.status_code == 200, response.text
     assert response.json()["enabled"] is True
 
-    response = await client.post(f"{SKILLS_API}/{audit['id']}/disable", headers=admin)
+    response = await client.post(f"{SKILLS_API}/{skill['id']}/disable", headers=admin)
     assert response.status_code == 200, response.text
     assert response.json()["enabled"] is False
 
-    response = await client.get(f"{SKILLS_API}/{audit['id']}/versions", headers=admin)
+    response = await client.get(f"{SKILLS_API}/{skill['id']}/versions", headers=admin)
     assert response.status_code == 200, response.text
     versions = response.json()
     assert versions and versions[0]["version"] == 1
     assert versions[0]["content"]
 
 
-async def test_skill_api_display_name(client: AsyncClient, admin: dict[str, str]) -> None:
-    response = await client.post(f"{SKILLS_API}/sync", headers=admin)
-    assert response.status_code == 200, response.text
-    audit = next(
-        skill for skill in response.json() if skill["name"] == "bank_transaction_audit"
+async def test_skill_api_display_name(
+    client: AsyncClient, admin: dict[str, str], db, tmp_path: Path
+) -> None:
+    install_fixture(tmp_path, "transaction_review")
+    await SkillService(db, scan_root=tmp_path).sync(ADMIN)
+    skill = next(
+        skill for skill in (await client.get(SKILLS_API, headers=admin)).json()
+        if skill["name"] == "transaction_review"
     )
-    assert audit["display_name"] == "bank_transaction_audit"
+    assert skill["display_name"] == "transaction_review"
 
     response = await client.put(
-        f"{SKILLS_API}/{audit['id']}/display-name",
+        f"{SKILLS_API}/{skill['id']}/display-name",
         headers=admin,
-        json={"display_name": "  银行流水审计  "},
+        json={"display_name": "  交易复核  "},
     )
     assert response.status_code == 200, response.text
     renamed = response.json()
-    assert renamed["display_name"] == "银行流水审计"
-    assert renamed["name"] == "bank_transaction_audit"
+    assert renamed["display_name"] == "交易复核"
+    assert renamed["name"] == "transaction_review"
 
     listed = (await client.get(SKILLS_API, headers=admin)).json()
-    assert next(s for s in listed if s["id"] == audit["id"])["display_name"] == "银行流水审计"
-    detail = (await client.get(f"{SKILLS_API}/{audit['id']}", headers=admin)).json()
-    assert detail["display_name"] == "银行流水审计"
-    assert "银行流水异常审计方法" in detail["instructions"]
+    assert next(s for s in listed if s["id"] == skill["id"])["display_name"] == "交易复核"
+    detail = (await client.get(f"{SKILLS_API}/{skill['id']}", headers=admin)).json()
+    assert detail["display_name"] == "交易复核"
+    assert "Call `risk_scan`" in detail["instructions"]
 
     response = await client.put(
-        f"{SKILLS_API}/{audit['id']}/display-name",
+        f"{SKILLS_API}/{skill['id']}/display-name",
         headers=admin,
         json={"display_name": "名" * 121},
     )
     assert response.status_code == 422, response.text
 
     response = await client.put(
-        f"{SKILLS_API}/{audit['id']}/display-name",
+        f"{SKILLS_API}/{skill['id']}/display-name",
         headers=admin,
         json={"display_name": "  "},
     )
     assert response.status_code == 200, response.text
-    assert response.json()["display_name"] == "bank_transaction_audit"
-    assert (await client.get(f"{SKILLS_API}/{audit['id']}", headers=admin)).json()[
+    assert response.json()["display_name"] == "transaction_review"
+    assert (await client.get(f"{SKILLS_API}/{skill['id']}", headers=admin)).json()[
         "display_name"
-    ] == "bank_transaction_audit"
+    ] == "transaction_review"
 
 
 async def test_skill_api_denies_user_role(
-    client: AsyncClient, admin: dict[str, str]
+    client: AsyncClient, admin: dict[str, str], db, tmp_path: Path
 ) -> None:
+    install_fixture(tmp_path, "transaction_review")
+    await SkillService(db, scan_root=tmp_path).sync(ADMIN)
     username = f"skill-user-{uuid4().hex[:8]}"
     response = await client.post(
         f"{API_PREFIX}/users",

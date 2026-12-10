@@ -55,7 +55,7 @@ def alias_for(settings: Settings, kind: str) -> str:
         return settings.qdrant_knowledge_collection or COLLECTION_ALIASES["knowledge"]
     if kind == "memory":
         return settings.qdrant_memory_collection or COLLECTION_ALIASES["memory"]
-    raise ValidationError(f"Unsupported retrieval collection kind: {kind}")
+    raise ValidationError(f"不支持的检索集合类型：{kind}")
 
 
 def kind_for_alias(settings: Settings, alias: str) -> str | None:
@@ -110,8 +110,8 @@ class IndexGenerationService:
     def _require_index(self) -> QdrantHttpClient:
         if self.index is None:
             raise ValidationError(
-                "Qdrant is not configured (APP_QDRANT_URL is empty); "
-                "vector indexing and generation switching are unavailable"
+                "Qdrant 未配置（APP_QDRANT_URL 为空）；"
+                "向量索引与索引代切换不可用"
             )
         return self.index
 
@@ -128,7 +128,7 @@ class IndexGenerationService:
     async def get(self, generation_id: str) -> IndexGeneration:
         row = await self.db.get(IndexGeneration, generation_id)
         if row is None:
-            raise NotFoundError("Index generation not found")
+            raise NotFoundError("索引代不存在")
         return row
 
     async def list(self, *, collection: str | None = None) -> list[IndexGeneration]:
@@ -168,9 +168,9 @@ class IndexGenerationService:
         role_identity: dict[str, Any] | None = None,
     ) -> IndexGeneration:
         if kind not in COLLECTION_ALIASES:
-            raise ValidationError(f"Unsupported retrieval collection kind: {kind}")
+            raise ValidationError(f"不支持的检索集合类型：{kind}")
         if dimension <= 0:
-            raise ValidationError("Index generation dimension must be positive")
+            raise ValidationError("索引代的维度必须为正数")
         alias = alias_for(self.settings, kind)
         name = _generation_name()
         physical = f"{alias}__{name}"
@@ -242,7 +242,7 @@ class IndexGenerationService:
         stats["pending_writes"] = pending
         if failed:
             stats["last_incremental_error"] = datetime.now(UTC).isoformat()
-            stats["errors"] = (list(stats.get("errors") or []) + ["incremental write failed"])[-10:]
+            stats["errors"] = (list(stats.get("errors") or []) + ["增量写入失败"])[-10:]
         else:
             stats["indexed_points"] = int(points)
             stats["points"] = int(points)
@@ -261,24 +261,24 @@ class IndexGenerationService:
         stats = row.stats or {}
         problems: list[str] = []
         if not stats.get("build_complete"):
-            problems.append("full build has not completed")
+            problems.append("完整构建尚未完成")
         expected = _int_stat(stats, "expected_points")
         indexed = _int_stat(stats, "indexed_points")
         if indexed != expected:
-            problems.append(f"indexed points {indexed} != expected {expected}")
+            problems.append(f"已索引点数 {indexed} 与预期 {expected} 不一致")
         if _int_stat(stats, "pending_writes") > 0:
-            problems.append("incremental writes are still pending")
+            problems.append("仍有增量写入未完成")
         if problems:
             raise ConflictError(
-                "Index generation is not ready to activate: " + "; ".join(problems),
+                "索引代尚未满足激活条件：" + "；".join(problems),
                 details={"generation": row.generation, "stats": stats},
             )
         index = self._require_index()
         actual = await index.count(row.physical_collection)
         if actual != indexed:
             raise ConflictError(
-                "Qdrant point count does not match the recorded build; rebuild or resync "
-                f"before activation ({actual} != {indexed})",
+                "Qdrant 点数与记录的构建结果不一致；请在激活前重建或重新同步"
+                f"（{actual} != {indexed}）",
                 details={
                     "generation": row.generation,
                     "physical_collection": row.physical_collection,
@@ -295,9 +295,9 @@ class IndexGenerationService:
         if row.status == "active":
             return row
         if row.status == "activating":
-            raise ConflictError("Index generation activation is already in progress")
+            raise ConflictError("索引代激活正在进行中")
         if row.status not in _ACTIVATABLE:
-            raise ConflictError(f"Cannot activate an index generation in status {row.status}")
+            raise ConflictError(f"状态为 {row.status} 的索引代不能激活")
         await self._assert_ready_to_activate(row)
         alias = row.collection
         previous = await self.active(alias)
@@ -317,7 +317,7 @@ class IndexGenerationService:
         )
         if marked.rowcount != 1:
             await self.db.rollback()
-            raise ConflictError("Another activation changed this generation; retry")
+            raise ConflictError("另一次激活已修改该索引代；请重试")
         await self.db.commit()
 
         try:
@@ -337,8 +337,8 @@ class IndexGenerationService:
             if isinstance(exc, ConflictError):
                 raise
             raise ConflictError(
-                "Index generation activation failed; the previous generation remains "
-                f"active ({type(exc).__name__}: {exc})"
+                "索引代激活失败；原索引代仍保持激活"
+                f"（{type(exc).__name__}：{exc}）"
             ) from exc
 
         try:
@@ -358,8 +358,8 @@ class IndexGenerationService:
                 await self._revert_to_no_active(row_id)
             await self._best_effort_alias_sync(alias)
             raise ConflictError(
-                "Index alias switch failed; activation rolled back to the previous "
-                f"generation ({type(exc).__name__}: {exc})"
+                "索引别名切换失败；激活已回滚到原索引代"
+                f"（{type(exc).__name__}：{exc}）"
             ) from exc
 
         await self.db.refresh(row)
@@ -392,7 +392,7 @@ class IndexGenerationService:
             )
             if retired.rowcount != 1:
                 raise ConflictError(
-                    "The active generation changed during activation; retry"
+                    "激活期间活动索引代已变更；请重试"
                 )
         activated = await self.db.execute(
             update(IndexGeneration)
@@ -404,7 +404,7 @@ class IndexGenerationService:
             .execution_options(synchronize_session=False)
         )
         if activated.rowcount != 1:
-            raise ConflictError("Activation lost a concurrent race; retry")
+            raise ConflictError("激活在并发竞争中失败；请重试")
         await self.db.commit()
 
     async def _restore_status(self, generation_id: str, status: str) -> None:
@@ -489,7 +489,7 @@ class IndexGenerationService:
         alias = collection or alias_for(self.settings, kind or "knowledge")
         current = await self.active(alias)
         if current is None:
-            raise ConflictError("No active index generation to roll back from")
+            raise ConflictError("没有可回滚的活动索引代")
         candidates = list(
             (
                 await self.db.scalars(
@@ -506,7 +506,7 @@ class IndexGenerationService:
             ).all()
         )
         if not candidates:
-            raise ConflictError("No previous index generation is available for rollback")
+            raise ConflictError("没有可用的上一索引代用于回滚")
         target = candidates[0]
         # The previous generation was fully built when it was activated; its
         # collection is retained, so rollback is an alias + state swap only.
@@ -524,7 +524,7 @@ class IndexGenerationService:
         )
         if retired.rowcount != 1:
             await self.db.rollback()
-            raise ConflictError("Active generation changed during rollback; retry")
+            raise ConflictError("回滚期间活动索引代已变更；请重试")
         activated = await self.db.execute(
             update(IndexGeneration)
             .where(
@@ -536,7 +536,7 @@ class IndexGenerationService:
         )
         if activated.rowcount != 1:
             await self.db.rollback()
-            raise ConflictError("Rollback target changed concurrently; retry")
+            raise ConflictError("回滚目标被并发修改；请重试")
         try:
             await self.db.commit()
         except Exception:
@@ -548,8 +548,8 @@ class IndexGenerationService:
             logger.exception("index alias rollback failed after SQL rollback")
             await self._best_effort_alias_sync(alias)
             raise ConflictError(
-                "Rollback SQL completed but the alias switch failed; ops must "
-                f"re-sync the alias ({type(exc).__name__}: {exc})"
+                "回滚 SQL 已完成，但别名切换失败；运维需重新同步别名"
+                f"（{type(exc).__name__}：{exc}）"
             ) from exc
         logger.warning(
             "index generation rolled back",
@@ -566,9 +566,9 @@ class IndexGenerationService:
     async def retire(self, generation_id: str) -> IndexGeneration:
         row = await self.get(generation_id)
         if row.status == "active":
-            raise ConflictError("Activate another generation before retiring the active one")
+            raise ConflictError("停用当前活动索引代前，请先激活另一个索引代")
         if row.status == "activating":
-            raise ConflictError("Cannot retire a generation while it is activating")
+            raise ConflictError("索引代正在激活时不能停用")
         row.status = "retired"
         row.retired_at = datetime.now(UTC)
         await self.db.flush()

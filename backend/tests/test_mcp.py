@@ -148,7 +148,7 @@ async def test_disabled_server_denies_execution(db) -> None:
     )
     assert result.ok is False
     assert result.status == "failed"
-    assert "disabled" in (result.error or "")
+    assert "已禁用" in (result.error or "")
 
 
 async def test_sync_versions_schema_changes_and_disables_missing_tools(db) -> None:

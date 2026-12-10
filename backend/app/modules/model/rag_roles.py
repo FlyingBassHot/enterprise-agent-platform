@@ -40,7 +40,16 @@ from app.core.contracts import ChatMessage
 from app.core.exceptions import ModelError, NotFoundError, ValidationError
 from app.core.security import decrypt_secret
 from app.infrastructure.database.base import Base, UUIDMixin
-from app.modules.model.models import ModelConfig, ModelProvider
+from app.modules.model.models import (
+    MODEL_ROLES,
+    ROLE_CHAT,
+    ROLE_EMBEDDING,
+    ROLE_MEMORY,
+    ROLE_RERANKER,
+    ROLE_VISION,
+    ModelConfig,
+    ModelProvider,
+)
 from app.modules.model.repository import ModelRepository
 from app.modules.model.rerank import (
     build_rerank_payload,
@@ -50,18 +59,7 @@ from app.modules.model.rerank import (
 )
 from app.modules.model.service import ModelService
 
-ROLE_CHAT = "chat"
-ROLE_VISION = "vision"
-ROLE_EMBEDDING = "embedding"
-ROLE_MEMORY = "memory"
-ROLE_RERANKER = "reranker"
-ROLES: tuple[str, ...] = (
-    ROLE_CHAT,
-    ROLE_VISION,
-    ROLE_EMBEDDING,
-    ROLE_MEMORY,
-    ROLE_RERANKER,
-)
+ROLES: tuple[str, ...] = MODEL_ROLES
 OPTIONAL_ROLES = frozenset({ROLE_RERANKER})
 RoleName = Literal["chat", "vision", "embedding", "memory", "reranker"]
 
@@ -145,8 +143,8 @@ class RagRoleUnavailable(ModelError):
     """Raised when a worker requires a role that is not usable."""
 
     def __init__(self, role: str, issues: Sequence[str]) -> None:
-        detail = "; ".join(issues) or "not configured"
-        super().__init__(f"RAG model role {role!r} is unavailable: {detail}")
+        detail = "; ".join(issues) or "未配置"
+        super().__init__(f"RAG 模型角色 {role!r} 不可用：{detail}")
         self.role = role
         self.issues = list(issues)
 
@@ -209,7 +207,7 @@ class RagRoleService:
     @staticmethod
     def _validate_role(role: str) -> str:
         if role not in ROLES:
-            raise ValidationError(f"Unknown RAG role: {role}")
+            raise ValidationError(f"未知的 RAG 角色：{role}")
         return role
 
     async def set_role(
@@ -229,13 +227,17 @@ class RagRoleService:
         if config_id:
             config = await self.repo.get_config(config_id)
             if config is None:
-                raise NotFoundError(f"Model config {config_id} not found")
+                raise NotFoundError(f"模型配置 {config_id} 不存在")
             provider = await self.repo.get_provider(config.provider_id)
             if provider is None:
-                raise NotFoundError("Model provider not found")
+                raise NotFoundError("模型服务商不存在")
             if not config.enabled or not provider.enabled:
                 raise ValidationError(
-                    f"Model config {config.name} or its provider is disabled"
+                    f"模型配置 {config.name} 或其服务商已停用"
+                )
+            if role not in list(config.roles or ["chat"]):
+                raise ValidationError(
+                    f"模型配置 {config.name} 未声明 {role} 类别，不能绑定该角色"
                 )
 
         if role in {ROLE_CHAT, ROLE_EMBEDDING, ROLE_VISION} and not config_id:
@@ -243,15 +245,15 @@ class RagRoleService:
                 # Explicit NULL for chat is the documented "use default" reset.
                 pass
             elif role == ROLE_VISION:
-                raise ValidationError("vision requires an explicit vision-capable model config")
+                raise ValidationError("vision 角色需要显式绑定支持视觉的模型配置")
             else:
-                raise ValidationError("embedding requires an explicit model config")
+                raise ValidationError("embedding 角色需要显式绑定模型配置")
 
         capabilities = (config.capabilities or {}) if config else {}
         if role == ROLE_VISION and config is not None:
             if not bool(capabilities.get("supports_vision", False)):
                 raise ValidationError(
-                    f"Model config {config.name} does not declare supports_vision"
+                    f"模型配置 {config.name} 未声明 supports_vision"
                 )
 
         if role == ROLE_EMBEDDING and config is not None:
@@ -263,16 +265,16 @@ class RagRoleService:
             )
             if dimensions <= 0:
                 raise ValidationError(
-                    "embedding_dimensions is required (role field or config.extra)"
+                    "必须提供 embedding_dimensions（角色字段或 config.extra）"
                 )
             embedding_dimensions = dimensions
 
         if embedding_dimensions is not None and embedding_dimensions <= 0:
-            raise ValidationError("embedding_dimensions must be positive")
+            raise ValidationError("embedding_dimensions 必须为正数")
         if max_input_tokens is not None and max_input_tokens <= 0:
-            raise ValidationError("max_input_tokens must be positive")
+            raise ValidationError("max_input_tokens 必须为正数")
         if batch_size is not None and batch_size <= 0:
-            raise ValidationError("batch_size must be positive")
+            raise ValidationError("batch_size 必须为正数")
 
         await self._upsert(
             role,
@@ -297,15 +299,15 @@ class RagRoleService:
         row = await self._row(ROLE_CHAT)
         issues: list[str] = []
         if row is not None and not row.enabled:
-            return None, None, ["chat role is disabled"]
+            return None, None, ["chat 角色已停用"]
         if row is not None and row.config_id:
             config = await self.repo.get_config(row.config_id)
             if config is None:
-                return None, None, ["bound chat model config no longer exists"]
+                return None, None, ["绑定的 chat 模型配置已不存在"]
             return config, None, issues
         config = await self.repo.get_default_config() or await self.repo.get_first_enabled()
         if config is None:
-            return None, "builtin", ["no chat model config is configured (builtin mock)"]
+            return None, "builtin", ["未配置 chat 模型配置（使用内置 mock）"]
         return config, "default", issues
 
     async def resolve(self, role: str) -> ResolvedRole:
@@ -324,21 +326,21 @@ class RagRoleService:
             resolved.batch_size = row.batch_size
             if not row.enabled:
                 resolved.enabled = False
-                resolved.issues.append("role is disabled")
+                resolved.issues.append("角色已停用")
                 return resolved
 
         if role == ROLE_MEMORY:
             if row is not None and row.config_id:
                 config = await self.repo.get_config(row.config_id)
                 if config is None:
-                    resolved.issues.append("bound memory model config no longer exists")
+                    resolved.issues.append("绑定的记忆模型配置已不存在")
                     return resolved
                 return await self._fill(resolved, config, inherited_from=None)
             chat = await self.resolve(ROLE_CHAT)
             resolved.config_id = chat.config_id
             resolved.inherited_from = ROLE_CHAT
             if chat.config_id is None:
-                resolved.issues.append(chat.issues[0] if chat.issues else "chat is unavailable")
+                resolved.issues.append(chat.issues[0] if chat.issues else "chat 不可用")
                 return resolved
             return await self._fill(resolved, await self.repo.get_config(chat.config_id), inherited_from=ROLE_CHAT)
 
@@ -354,20 +356,20 @@ class RagRoleService:
         # vision / embedding / reranker need an explicit binding
         if row is None or not row.config_id:
             if role in OPTIONAL_ROLES:
-                resolved.issues.append("optional role is not configured")
+                resolved.issues.append("可选角色未配置")
             else:
-                resolved.issues.append(f"{role} role is not configured")
+                resolved.issues.append(f"{role} 角色未配置")
             return resolved
         config = await self.repo.get_config(row.config_id)
         if config is None:
-            resolved.issues.append("bound model config no longer exists")
+            resolved.issues.append("绑定的模型配置已不存在")
             return resolved
         resolved = await self._fill(resolved, config, inherited_from=None)
         if role == ROLE_VISION and not resolved.supports_vision:
-            resolved.issues.append("model config does not declare supports_vision")
+            resolved.issues.append("模型配置未声明 supports_vision")
         if role == ROLE_EMBEDDING:
             if not resolved.embedding_dimensions:
-                resolved.issues.append("embedding_dimensions is not configured")
+                resolved.issues.append("未配置 embedding_dimensions")
         return resolved
 
     async def _fill(
@@ -378,7 +380,7 @@ class RagRoleService:
         inherited_from: str | None,
     ) -> ResolvedRole:
         if config is None:
-            resolved.issues.append("bound model config no longer exists")
+            resolved.issues.append("绑定的模型配置已不存在")
             return resolved
         provider = await self.repo.get_provider(config.provider_id)
         resolved.config_id = config.id
@@ -388,6 +390,11 @@ class RagRoleService:
         resolved.provider_name = provider.name if provider else "unknown"
         resolved.provider_type = provider.provider_type if provider else "unknown"
         capabilities = config.capabilities or {}
+        declared = list(config.roles or ["chat"])
+        if inherited_from is None and resolved.role not in declared:
+            resolved.issues.append(
+                f"model config is not declared for the {resolved.role} category"
+            )
         resolved.supports_vision = bool(capabilities.get("supports_vision", False))
         if resolved.embedding_dimensions is None:
             extra = config.extra or {}
@@ -395,11 +402,11 @@ class RagRoleService:
                 int(extra.get("embedding_dimensions") or 0) or None
             )
         if provider is None:
-            resolved.issues.append("bound model provider no longer exists")
+            resolved.issues.append("绑定的模型服务商已不存在")
         elif not provider.enabled:
-            resolved.issues.append("model provider is disabled")
+            resolved.issues.append("模型服务商已停用")
         if not config.enabled:
-            resolved.issues.append("model config is disabled")
+            resolved.issues.append("模型配置已停用")
         resolved.inherited_from = inherited_from
         return resolved
 
@@ -413,7 +420,7 @@ class RagRoleService:
     ) -> tuple[ModelProvider, str]:
         provider = await self.repo.get_provider(config.provider_id)
         if provider is None:
-            raise NotFoundError("Model provider not found")
+            raise NotFoundError("模型服务商不存在")
         return provider, decrypt_secret(provider.api_key_encrypted)
 
     async def _chat_ping(self, config_id: str) -> tuple[bool, str]:
@@ -427,7 +434,7 @@ class RagRoleService:
             )
         except (ModelError, NotFoundError) as error:
             return False, str(error)[:300]
-        return True, f"chat completion ok in {round((time.perf_counter() - started) * 1000)}ms"
+        return True, f"chat 补全正常，耗时 {round((time.perf_counter() - started) * 1000)}ms"
 
     def _client(self, timeout: float) -> httpx.AsyncClient:
         return httpx.AsyncClient(timeout=timeout, transport=self.http_transport)
@@ -438,18 +445,18 @@ class RagRoleService:
         assert resolved.config_id is not None
         config = await self.repo.get_config(resolved.config_id)
         if config is None:
-            return {"ok": False, "message": "model config no longer exists"}
+            return {"ok": False, "message": "模型配置已不存在"}
         provider, api_key = await self._provider_and_key(config)
         configured = resolved.embedding_dimensions
         if provider.provider_type == "mock":
             dimension = configured or DEFAULT_EMBEDDING_DIM
             return {
                 "ok": configured is None or dimension == configured,
-                "message": "mock provider answered offline",
+                "message": "mock 服务商已离线应答",
                 "dimension": dimension,
             }
         if not provider.base_url:
-            return {"ok": False, "message": "provider base_url is empty"}
+            return {"ok": False, "message": "服务商 base_url 为空"}
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -462,12 +469,12 @@ class RagRoleService:
                     json={"model": config.model_name, "input": ["ping"]},
                 )
         except httpx.HTTPError as error:
-            return {"ok": False, "message": f"transport error: {type(error).__name__}"}
+            return {"ok": False, "message": f"网络传输错误：{type(error).__name__}"}
         latency = round((time.perf_counter() - started) * 1000)
         if response.status_code >= 400:
             return {
                 "ok": False,
-                "message": f"HTTP {response.status_code}: {response.text[:200]}",
+                "message": f"HTTP {response.status_code}：{response.text[:200]}",
                 "latency_ms": latency,
             }
         try:
@@ -477,21 +484,21 @@ class RagRoleService:
         except (ValueError, KeyError, IndexError, TypeError):
             return {
                 "ok": False,
-                "message": "response is not an OpenAI-compatible embeddings payload",
+                "message": "响应不是 OpenAI 兼容的 embeddings 载荷",
                 "latency_ms": latency,
             }
         if not dimension:
-            return {"ok": False, "message": "empty embedding vector", "latency_ms": latency}
+            return {"ok": False, "message": "embedding 向量为空", "latency_ms": latency}
         if configured and dimension != configured:
             return {
                 "ok": False,
-                "message": f"dimension mismatch: configured {configured}, provider {dimension}",
+                "message": f"维度不一致：配置为 {configured}，服务商返回 {dimension}",
                 "dimension": dimension,
                 "latency_ms": latency,
             }
         return {
             "ok": True,
-            "message": f"embeddings ok in {latency}ms",
+            "message": f"embeddings 正常，耗时 {latency}ms",
             "dimension": dimension,
             "latency_ms": latency,
         }
@@ -502,12 +509,12 @@ class RagRoleService:
         assert resolved.config_id is not None
         config = await self.repo.get_config(resolved.config_id)
         if config is None:
-            return {"ok": False, "message": "model config no longer exists"}
+            return {"ok": False, "message": "模型配置已不存在"}
         provider, api_key = await self._provider_and_key(config)
         if provider.provider_type == "mock":
-            return {"ok": True, "message": "mock provider answered offline"}
+            return {"ok": True, "message": "mock 服务商已离线应答"}
         if not provider.base_url:
-            return {"ok": False, "message": "provider base_url is empty"}
+            return {"ok": False, "message": "服务商 base_url 为空"}
         extra = config.extra or {}
         style = normalize_rerank_style(extra.get("rerank_style"))
         url = rerank_url(
@@ -531,18 +538,18 @@ class RagRoleService:
                     ),
                 )
         except httpx.HTTPError as error:
-            return {"ok": False, "message": f"transport error: {type(error).__name__}"}
+            return {"ok": False, "message": f"网络传输错误：{type(error).__name__}"}
         latency = round((time.perf_counter() - started) * 1000)
         if response.status_code in {404, 405}:
             return {
                 "ok": False,
-                "message": "provider does not expose a /rerank endpoint",
+                "message": "服务商未提供 /rerank 接口",
                 "latency_ms": latency,
             }
         if response.status_code >= 400:
             return {
                 "ok": False,
-                "message": f"HTTP {response.status_code}: {response.text[:200]}",
+                "message": f"HTTP {response.status_code}：{response.text[:200]}",
                 "latency_ms": latency,
             }
         try:
@@ -552,7 +559,7 @@ class RagRoleService:
             ok = False
         return {
             "ok": ok,
-            "message": f"rerank ok in {latency}ms" if ok else "unexpected rerank payload",
+            "message": f"rerank 正常，耗时 {latency}ms" if ok else "意外的 rerank 载荷",
             "latency_ms": latency,
         }
 
@@ -572,7 +579,7 @@ class RagRoleService:
             return {
                 **base,
                 "ok": False,
-                "message": "role is not available: " + ("; ".join(resolved.issues) or "unconfigured"),
+                "message": "角色不可用：" + ("; ".join(resolved.issues) or "未配置"),
             }
         started = time.perf_counter()
         try:

@@ -65,7 +65,7 @@ class HashEmbeddingProvider:
         index_version: str = "1",
     ) -> None:
         if dimension <= 0:
-            raise ValidationError("Embedding dimension must be positive")
+            raise ValidationError("嵌入维度必须为正数")
         self.dimension = dimension
         self.name = name or f"hash-{dimension}"
         self.index_version = index_version or "1"
@@ -100,7 +100,7 @@ class HashEmbeddingProvider:
             "semantic": False,
             "model": self.name,
             "dimension": self.dimension,
-            "warning": "deterministic hash embeddings are a dev/test fallback",
+            "warning": "确定性哈希向量仅供开发/测试兜底使用",
         }
 
 
@@ -127,10 +127,10 @@ class OpenAICompatibleEmbeddingProvider:
     ) -> None:
         if not base_url:
             raise ValidationError(
-                "embedding_base_url is required when embedding_provider=openai_compatible"
+                "当 embedding_provider=openai_compatible 时，embedding_base_url 不能为空"
             )
         if not model:
-            raise ValidationError("embedding_model is required for the embeddings provider")
+            raise ValidationError("嵌入服务商必须配置 embedding_model")
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key or ""
         self.name = model
@@ -184,30 +184,30 @@ class OpenAICompatibleEmbeddingProvider:
                 continue
             if response.status_code >= 400:
                 raise ValidationError(
-                    f"Embedding provider returned {response.status_code}: "
+                    f"嵌入服务商返回 {response.status_code}："
                     f"{response.text[:300]}"
                 )
             payload = response.json()
             vectors = [item["embedding"] for item in payload.get("data", [])]
             if len(vectors) != len(batch):
                 raise ValidationError(
-                    "Embedding provider returned an unexpected number of vectors"
+                    "嵌入服务商返回的向量数量不符合预期"
                 )
             normalized = [
                 _normalize([float(value) for value in vector]) for vector in vectors
             ]
             for vector in normalized:
                 if not vector:
-                    raise ValidationError("Embedding provider returned an empty vector")
+                    raise ValidationError("嵌入服务商返回了空向量")
                 if (
                     self.enforce_dimension
                     and self.dimension > 0
                     and len(vector) != self.dimension
                 ):
                     raise ValidationError(
-                        "Embedding dimension mismatch: provider returned "
-                        f"{len(vector)} values but default_embedding_dim={self.dimension}; "
-                        "align the configured dimension with the model and rebuild the index",
+                        "嵌入维度不匹配：服务商返回 "
+                        f"{len(vector)} 个值，但 default_embedding_dim={self.dimension}；"
+                        "请让配置维度与模型保持一致并重建索引",
                         details={
                             "returned_dimension": len(vector),
                             "configured_dimension": self.dimension,
@@ -218,9 +218,8 @@ class OpenAICompatibleEmbeddingProvider:
             return normalized
 
         raise ValidationError(
-            f"Embedding provider unavailable after {self.max_retries + 1} attempts "
-            f"({last_error or 'unknown error'}); check the configured provider without "
-            "logging its URL or key"
+            f"嵌入服务商在 {self.max_retries + 1} 次尝试后仍不可用 "
+            f"（{last_error or '未知错误'}）；请检查配置的服务商，且不要记录其 URL 或密钥"
         )
 
     async def embed(self, texts: Sequence[str]) -> list[list[float]]:
@@ -272,9 +271,9 @@ def create_embedding_provider(settings: Settings | None = None) -> EmbeddingProv
             "test",
         }:
             raise ValidationError(
-                "The deterministic hash embedding provider is disabled outside dev/test; "
-                "configure a semantic embedding endpoint or set "
-                "APP_EMBEDDING_ALLOW_HASH_IN_PRODUCTION=true explicitly"
+                "确定性哈希嵌入服务商在 dev/test 之外已禁用；"
+                "请配置语义嵌入端点，或显式设置 "
+                "APP_EMBEDDING_ALLOW_HASH_IN_PRODUCTION=true"
             )
         dimension = resolved.default_embedding_dim
         return HashEmbeddingProvider(
@@ -297,7 +296,7 @@ def create_embedding_provider(settings: Settings | None = None) -> EmbeddingProv
             max_concurrency=resolved.embedding_max_concurrency,
             enforce_dimension=resolved.embedding_enforce_dimension,
         )
-    raise ValidationError(f"Unsupported embedding provider: {resolved.embedding_provider}")
+    raise ValidationError(f"不支持的嵌入服务商：{resolved.embedding_provider}")
 
 
 __all__ = [

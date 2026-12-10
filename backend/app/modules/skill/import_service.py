@@ -100,7 +100,7 @@ class SkillImportService:
         settings = get_settings()
         limit = settings.skill_package_max_mb * 1024 * 1024
         if len(data) > limit:
-            raise ValidationError(f"ZIP upload exceeds the {settings.skill_package_max_mb} MB limit")
+            raise ValidationError(f"ZIP 上传超过 {settings.skill_package_max_mb} MB 限制")
         digest = hashlib.sha256(data).hexdigest()
         spec = SourceSpec(
             source_type="zip",
@@ -135,12 +135,12 @@ class SkillImportService:
     async def get_job(self, job_id: str, actor: UserContext) -> SkillImportJob:
         job = await self.db.get(SkillImportJob, job_id)
         if job is None:
-            raise NotFoundError(f"Import job {job_id} not found")
+            raise NotFoundError(f"导入作业 {job_id} 不存在")
         # Background tasks commit in their own sessions; refresh identity-map
         # state before returning it to the caller.
         await self.db.refresh(job)
         if not actor.is_superuser and job.actor_id != actor.user_id:
-            raise NotFoundError(f"Import job {job_id} not found")
+            raise NotFoundError(f"导入作业 {job_id} 不存在")
         return job
 
     async def cancel_job(self, job_id: str, actor: UserContext) -> SkillImportJob:
@@ -148,7 +148,7 @@ class SkillImportService:
         if job.status in {"completed", "failed", "cancelled"}:
             return job
         if job.status == "installing":
-            raise ConflictError("Cannot cancel a job while it is installing")
+            raise ConflictError("作业正在安装，无法取消")
         job.status = "cancelled"
         await self.db.commit()
         self._cleanup_staging(job)
@@ -171,7 +171,7 @@ class SkillImportService:
         )
         for job in rows:
             job.status = "cancelled"
-            job.error = "expired before confirmation"
+            job.error = "确认前已过期"
             self._cleanup_staging(job)
         if rows:
             await self.db.commit()
@@ -262,9 +262,9 @@ class SkillImportService:
         if job.subpath:
             candidate = (root / validate_relative_path(job.subpath)).resolve()
             if root not in candidate.parents and candidate != root:
-                raise ValidationError("Resolved subpath escapes the repository root")
+                raise ValidationError("解析后的子路径超出了仓库根目录范围")
             if not candidate.is_dir():
-                raise ValidationError(f"Resolved subpath not found: {job.subpath}")
+                raise ValidationError(f"解析后的子路径不存在：{job.subpath}")
             root = candidate
             prefix = Path(job.subpath)
         candidates = await self._scan(root, job, spec, prefix=prefix)
@@ -289,7 +289,7 @@ class SkillImportService:
             content_hash = hash_files(files)
             if definition.name in seen:
                 raise ValidationError(
-                    f"Duplicate skill name in source: {definition.name!r}"
+                    f"来源中存在重复的技能名称：{definition.name!r}"
                 )
             seen.add(definition.name)
             relative = (prefix / package.relative_to(root)).as_posix()
@@ -316,12 +316,12 @@ class SkillImportService:
                     "same_source": same_source,
                     "requires_review": not same_content,
                     "message": (
-                        "already installed with identical content"
+                        "已安装相同内容的版本"
                         if same_content
                         else (
-                            "same name from the same source; installing creates a new version"
+                            "同一声明来源下的同名技能；安装将创建新版本"
                             if same_source
-                            else "same name from a different source; installation is blocked"
+                            else "不同来源下的同名技能；安装已被阻止"
                         )
                     ),
                 }
@@ -359,10 +359,10 @@ class SkillImportService:
             missing = selected - {candidate["name"] for candidate in candidates}
             if missing:
                 raise ValidationError(
-                    "Requested skills were not found in the source: " + ", ".join(sorted(missing))
+                    "在来源中未找到所请求的技能：" + "、".join(sorted(missing))
                 )
         if not candidates:
-            raise ValidationError("No matching skill candidates found")
+            raise ValidationError("未找到匹配的技能候选")
         return candidates
 
     # ---------------------------------------------------------------- install
@@ -374,33 +374,33 @@ class SkillImportService:
         if job.status == "completed":
             return dict(job.result or {})
         if job.status != "awaiting_confirmation":
-            raise ConflictError(f"Import job is {job.status}, not awaiting confirmation")
+            raise ConflictError(f"导入作业状态为 {job.status}，不在等待确认状态")
         selected_ids = list(dict.fromkeys(candidate_ids))
         if not selected_ids:
-            raise ValidationError("Select at least one candidate to install")
+            raise ValidationError("请至少选择一个候选技能进行安装")
         candidates = {candidate["id"]: candidate for candidate in job.candidates or []}
         missing = [candidate_id for candidate_id in selected_ids if candidate_id not in candidates]
         if missing:
-            raise ValidationError("Unknown candidates: " + ", ".join(missing))
+            raise ValidationError("未知候选：" + "、".join(missing))
         for candidate_id in selected_ids:
             candidate = candidates[candidate_id]
             if candidate.get("conflict") and not candidate["conflict"].get("same_source", True):
                 raise ConflictError(
-                    f"Skill {candidate['name']} already exists from a different source; "
-                    "uninstall or rename it before importing"
+                    f"技能 {candidate['name']} 已从其他来源存在；"
+                    "请先卸载或重命名后再导入"
                 )
         staging = Path(job.staging_path).resolve()
         root = staging / "source"
         if not root.is_dir():
-            raise ValidationError("Import staging directory is missing; rescan the source")
+            raise ValidationError("导入暂存目录不存在，请重新扫描来源")
         for candidate_id in selected_ids:
             package = (root / validate_relative_path(candidates[candidate_id]["relative_path"])).resolve()
             if root not in package.parents and package != root:
-                raise ValidationError("Candidate path escapes the staging directory")
+                raise ValidationError("候选路径超出了暂存目录范围")
             files = read_package_files(package)
             if hash_files(files) != candidates[candidate_id]["content_hash"]:
                 job.status = "failed"
-                job.error = f"Preview hash changed for {candidate_id}; rescan before installing"
+                job.error = f"{candidate_id} 的预览哈希已变更；请在安装前重新扫描"
                 await self.db.commit()
                 self._cleanup_staging(job)
                 raise ConflictError(job.error)

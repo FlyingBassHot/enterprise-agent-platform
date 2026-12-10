@@ -98,18 +98,17 @@ class ContextBudgetManager:
 
         if mandatory_tokens > hard:
             warnings.append(
-                f"mandatory messages ({mandatory_tokens} tokens) exceed hard input limit "
-                f"({hard} tokens); mandatory content is not truncated"
+                f"必选消息（{mandatory_tokens} 个 token）超过输入硬性上限"
+                f"（{hard} 个 token）；必选内容不会被截断"
             )
         elif mandatory_tokens > target:
             warnings.append(
-                f"mandatory messages ({mandatory_tokens} tokens) exceed input target "
-                f"({target} tokens); mandatory content is not truncated"
+                f"必选消息（{mandatory_tokens} 个 token）超过输入目标"
+                f"（{target} 个 token）；必选内容不会被截断"
             )
         elif remaining < 0:
             warnings.append(
-                f"mandatory messages and protocol overhead exceed input target by "
-                f"{-remaining} tokens"
+                f"必选消息与协议开销超出输入目标 {-remaining} 个 token"
             )
 
         allocated: dict[str, int] = defaultdict(int)
@@ -132,13 +131,13 @@ class ContextBudgetManager:
             limit = limits.get(item.source)
             if limit is not None and item.token_count > limit:
                 warnings.append(
-                    f"pinned item {item.id} ({item.source}) uses {item.token_count} tokens, "
-                    f"above its soft limit of {limit}; injected anyway"
+                    f"固定项 {item.id}（{item.source}）使用 {item.token_count} 个 token，"
+                    f"超过其软性上限 {limit}；仍然注入"
                 )
         if pinned_tokens > max(remaining, 0):
             warnings.append(
-                f"pinned items ({pinned_tokens} tokens) exceed remaining input budget "
-                f"({max(remaining, 0)} tokens); injected anyway"
+                f"固定项（{pinned_tokens} 个 token）超出剩余输入预算"
+                f"（{max(remaining, 0)} 个 token）；仍然注入"
             )
 
         capacity = max(0, remaining - pinned_tokens)
@@ -164,8 +163,8 @@ class ContextBudgetManager:
 
         if dropped_items:
             warnings.append(
-                f"dropped {dropped_items} candidate items ({dropped_tokens} tokens) "
-                f"to fit source soft limits and the input target"
+                f"为适配来源软性上限与输入目标，丢弃了 {dropped_items} 个候选项"
+                f"（{dropped_tokens} 个 token）"
             )
 
         selected_ids = {id(item) for item in selected}

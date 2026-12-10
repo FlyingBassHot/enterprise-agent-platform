@@ -1,16 +1,12 @@
 """Deterministic offline provider.
 
-Used by the demo and by tests. Supports a per-model script:
+Used by tests and local demos. Supports a per-model script:
 `extra.script` is a list of steps consumed by assistant-message count:
     {"content": "..."} or {"tool_calls": [{"name": "...", "arguments": {...}}]}
-When no script is present it can drive the built-in audit demo by calling
-`analyze_transactions` when the user message references an uploaded artifact.
 """
 
 from __future__ import annotations
 
-import json
-import re
 from collections.abc import AsyncIterator, Sequence
 
 from app.core.contracts import (
@@ -22,8 +18,6 @@ from app.core.contracts import (
     Usage,
 )
 from app.infrastructure.model_gateway.base import BaseModelProvider
-
-_ARTIFACT_RE = re.compile(r"artifact_id=([0-9a-fA-F-]{36})")
 
 
 class MockModelProvider(BaseModelProvider):
@@ -39,7 +33,7 @@ class MockModelProvider(BaseModelProvider):
             return script[index]
         return None
 
-    def _compose(self, messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> ChatMessage:
+    def _compose(self, messages: Sequence[ChatMessage]) -> ChatMessage:
         turn = sum(1 for message in messages if message.role == "assistant")
         step = self._script_step(messages)
         if step is not None:
@@ -59,29 +53,13 @@ class MockModelProvider(BaseModelProvider):
         last_user = next(
             (message.content for message in reversed(messages) if message.role == "user"), ""
         )
-        tool_names = {tool.name for tool in tools}
         has_tool_result = any(message.role == "tool" for message in messages)
-
-        artifact = _ARTIFACT_RE.search(last_user)
-        if artifact and "analyze_transactions" in tool_names and not has_tool_result:
-            return ChatMessage(
-                role="assistant",
-                content="",
-                tool_calls=[
-                    ToolCall(
-                        id=f"call_mock_{abs(hash(last_user)) % 100000}",
-                        name="analyze_transactions",
-                        arguments={"artifact_id": artifact.group(1)},
-                    )
-                ],
-            )
 
         if has_tool_result:
             last_tool = next(
                 (message.content for message in reversed(messages) if message.role == "tool"), ""
             )
-            summary = self._summarize_tool_output(last_tool)
-            return ChatMessage(role="assistant", content=summary)
+            return ChatMessage(role="assistant", content=f"工具执行完成：{last_tool[:800]}")
 
         reply = self.resolved.extra.get("reply")
         if isinstance(reply, str) and reply:
@@ -98,34 +76,6 @@ class MockModelProvider(BaseModelProvider):
             ),
         )
 
-    @staticmethod
-    def _summarize_tool_output(raw: str) -> str:
-        try:
-            data = json.loads(raw)
-        except (TypeError, ValueError):
-            return f"工具执行完成：{raw[:800]}"
-        if isinstance(data, dict) and isinstance(data.get("output"), (dict, list)):
-            data = data["output"]
-        if isinstance(data, dict):
-            anomalies = data.get("anomalies") or data.get("findings") or []
-            total = data.get("summary", {}).get("total_transactions")
-            if anomalies:
-                lines = [
-                    f"分析完成：共识别 {len(anomalies)} 条异常交易。"
-                    + (f" 交易总数 {total}。" if total is not None else "")
-                ]
-                for item in anomalies[:5]:
-                    lines.append(
-                        f"- [{item.get('rule', 'rule')}] "
-                        f"{item.get('description', '')} "
-                        f"(row={item.get('row_number')}, 金额={item.get('amount')})"
-                    )
-                if len(anomalies) > 5:
-                    lines.append(f"- 其余 {len(anomalies) - 5} 条见结构化结果。")
-                return "\n".join(lines)
-            return "分析完成，未发现符合当前规则的异常交易。"
-        return f"工具执行完成：{raw[:800]}"
-
     async def chat(
         self,
         messages: Sequence[ChatMessage],
@@ -136,7 +86,7 @@ class MockModelProvider(BaseModelProvider):
         reasoning_effort: str | None = None,
         thinking_budget_tokens: int | None = None,
     ) -> ChatResult:
-        message = self._compose(messages, tools)
+        message = self._compose(messages)
         prompt_chars = sum(len(message.content) for message in messages)
         completion_chars = len(message.content)
         usage = Usage(
@@ -160,7 +110,7 @@ class MockModelProvider(BaseModelProvider):
         reasoning_effort: str | None = None,
         thinking_budget_tokens: int | None = None,
     ) -> AsyncIterator[ModelStreamEvent]:
-        message = self._compose(messages, tools)
+        message = self._compose(messages)
         content = message.content or ""
         for index in range(0, len(content), 32):
             yield ModelStreamEvent(kind="delta", content=content[index : index + 32])
