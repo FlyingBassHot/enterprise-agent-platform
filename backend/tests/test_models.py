@@ -73,30 +73,30 @@ async def test_provider_url_change_clears_stored_key(
     assert updated.json()["has_api_key"] is False
 
 
-async def test_developer_cannot_change_model_providers(
+async def test_user_cannot_access_model_providers(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
     await client.post(
         "/api/v1/users",
         headers=admin,
         json={
-            "username": "model-developer",
-            "password": "developer-pass-123",
-            "role_names": ["developer"],
+            "username": "model-user",
+            "password": "user-pass-123",
+            "role_names": ["user"],
         },
     )
     login = await client.post(
         "/api/v1/auth/login",
-        json={"username": "model-developer", "password": "developer-pass-123"},
+        json={"username": "model-user", "password": "user-pass-123"},
     )
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
     providers = await client.get("/api/v1/model-providers", headers=headers)
-    assert providers.status_code == 200
+    assert providers.status_code == 403, providers.text
     forbidden = await client.post(
         "/api/v1/model-providers",
         headers=headers,
         json={
-            "name": "developer-provider",
+            "name": "user-provider",
             "provider_type": "mock",
         },
     )

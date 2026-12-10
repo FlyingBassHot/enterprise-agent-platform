@@ -41,6 +41,11 @@ from app.modules.runtime.platform_prompt import (
 
 ToolCatalog = Callable[[Sequence[str], UserContext], Awaitable[Sequence[ToolDescriptor]]]
 
+# Roles an agent snapshot may gate on. Snapshots published before this
+# narrowing may still name developer/viewer/operator/approver; they are legacy
+# and need a republish migration instead of being silently honoured.
+AGENT_ALLOWED_ROLES = frozenset({"admin", "user"})
+
 
 class AgentService:
     def __init__(self, db: AsyncSession, *, tool_catalog: ToolCatalog | None = None) -> None:
@@ -429,9 +434,20 @@ class AgentService:
                 raise PermissionDeniedError(
                     f"Missing agent required permission: {', '.join(missing)}"
                 )
-        if snapshot.allowed_roles and not actor.is_superuser:
-            if not set(snapshot.allowed_roles).intersection(actor.roles):
-                raise PermissionDeniedError("Your role is not allowed to use this agent")
+        allowed = set(snapshot.allowed_roles)
+        if not allowed:
+            return
+        if allowed - AGENT_ALLOWED_ROLES:
+            # Legacy snapshot: its retired role names no longer describe a
+            # supported audience. Fail closed to admin-only until republished;
+            # never widen the gate to whatever role happens to match.
+            if "admin" not in actor.roles:
+                raise PermissionDeniedError(
+                    "Agent snapshot uses retired roles; only admins may use it"
+                )
+            return
+        if not allowed.intersection(actor.roles):
+            raise PermissionDeniedError("Your role is not allowed to use this agent")
 
     async def _published_snapshot(self, agent: Agent) -> AgentSnapshot | None:
         if agent.status != "published" or not agent.current_version_id:
@@ -448,7 +464,7 @@ class AgentService:
 
         if agent.status != "published" or not agent.current_version_id:
             return False
-        if actor.is_superuser or agent.owner_id == actor.user_id:
+        if agent.owner_id == actor.user_id:
             return True
         if agent.visibility == "all":
             return True
@@ -632,10 +648,14 @@ class AgentService:
         )
         if unknown_permissions:
             errors.append("Unknown permissions: " + ", ".join(unknown_permissions))
-        known_roles = {role.name for role in await permission_service.repo.list_roles()}
-        unknown_roles = sorted(set(config.permissions.allowed_roles) - known_roles)
-        if unknown_roles:
-            errors.append("Unknown roles: " + ", ".join(unknown_roles))
+        unsupported_roles = sorted(
+            set(config.permissions.allowed_roles) - AGENT_ALLOWED_ROLES
+        )
+        if unsupported_roles:
+            errors.append(
+                "allowed_roles only supports admin/user: "
+                + ", ".join(unsupported_roles)
+            )
 
         result = AgentValidationResult(valid=not errors, errors=errors, warnings=warnings)
         return result, descriptors, skills

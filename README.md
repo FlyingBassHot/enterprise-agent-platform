@@ -130,7 +130,7 @@ npm run dev
 
 **角色**：仅 `admin` 与 `user`。管理员管理账户、配额、Agent 发布与授权；普通用户只能看到并调用已发布且被授权的 Agent，不能修改角色、配额或账户状态。
 
-**发布与授权**：管理员在「Agent 管理」中发布，发布时选择可见范围（`all` 全部普通用户 / `selected` 指定用户）以及 `max_concurrency`、`max_queue_size`；已发布 Agent 可下架（`unpublish`），下架后禁止提交新任务。「授权」抽屉按 `user_id` 授予或撤销使用权限（`PUT/DELETE /agents/{id}/access/{user_id}`）。`all` 可见时无需逐人授权。
+**发布与授权**：管理员在「Agent 管理」中发布，发布时选择可见范围（`all` 全部普通用户 / `selected` 指定用户）以及 `max_concurrency`、`max_queue_size`；已发布 Agent 可下架（`unpublish`），下架后禁止提交新任务；也可直接删除（`DELETE /agents/{id}`），其版本、授权与文件根目录挂载随数据库级联一并移除，不可恢复。「授权」抽屉按 `user_id` 授予或撤销使用权限（`PUT/DELETE /agents/{id}/access/{user_id}`）。`all` 可见时无需逐人授权。
 
 **并发与队列**：调度由单进程有界队列 + 信号量控制，限制项为全局、单用户、单 Agent 三层：
 

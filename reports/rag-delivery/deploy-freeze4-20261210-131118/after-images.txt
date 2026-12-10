@@ -1,0 +1,20 @@
+enterprise-agent-platform-frontend-user-1	enterprise-agent-platform-frontend-user	Up 52 seconds
+enterprise-agent-platform-backend-1	enterprise-agent-platform-backend	Up About a minute (healthy)
+enterprise-agent-platform-frontend-1	enterprise-agent-platform-frontend	Up 2 hours
+enterprise-agent-platform-qdrant-1	qdrant/qdrant:v1.12.4	Up 25 hours (healthy)
+enterprise-agent-platform-opencode-go-adapter-1	af91cf76d3f8	Up 41 hours (healthy)
+---
+enterprise-agent-platform-frontend-user:latest	57375b374525	2026-12-10 13:16:13 +0800 CST
+enterprise-agent-platform-backend:latest	e617070c559c	2026-12-10 13:15:20 +0800 CST
+enterprise-agent-platform-backend:rollback-20261210-102803	a429800ac29f	2026-12-10 10:13:42 +0800 CST
+enterprise-agent-platform-backend:rollback-20261210-131634	a429800ac29f	2026-12-10 10:13:42 +0800 CST
+enterprise-agent-platform-frontend:latest	8d9abeb95b06	2026-12-10 10:13:34 +0800 CST
+enterprise-agent-platform-backend:rollback-20261210-100648	0749a6398e46	2026-12-10 08:54:06 +0800 CST
+enterprise-agent-platform-frontend-user:rollback-20261210-100648	fc518d0e033d	2026-12-09 11:46:30 +0800 CST
+enterprise-agent-platform-frontend-user:rollback-20261210-131634	fc518d0e033d	2026-12-09 11:46:30 +0800 CST
+enterprise-agent-platform-frontend:rollback-20261210-100648	963d66518dab	2026-12-09 11:46:08 +0800 CST
+enterprise-agent-platform-rag-check:20261209	583f5266ba61	2026-12-09 10:26:46 +0800 CST
+enterprise-agent-platform-backend:pre-postgrad-20261118t144155z	710c7c97d4f9	2026-11-15 18:17:06 +0800 CST
+---
+/enterprise-agent-platform-backend-1 image=sha256:e617070c559c31615d34106b78e746ed3877807b2be9947cfca7f730debeed82 created=2026-12-10T05:17:21.222873862Z
+/enterprise-agent-platform-frontend-user-1 image=sha256:57375b374525c9c179f11dd00f54cfe7b115269ef0dedeaddf5b88cde12ab6c2 created=2026-12-10T05:17:24.715014479Z

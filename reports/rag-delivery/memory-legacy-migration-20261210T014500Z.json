@@ -1,0 +1,126 @@
+{
+  "task": "memory-legacy-scope-migration",
+  "generated_at": "2026-12-10T01:41:28.306334+00:00",
+  "mode": "dry-run",
+  "database": {
+    "path": "/data/platform.db",
+    "size_bytes": 65474560
+  },
+  "policy": {
+    "allowed_mutations": [
+      "user_memories.agent_id",
+      "user_memories.scope_key"
+    ],
+    "untouched": [
+      "user_id",
+      "scope",
+      "workspace_id",
+      "status",
+      "content",
+      "fingerprint",
+      "revision",
+      "content_version",
+      "index_status",
+      "deleted_at",
+      "source_agent_id",
+      "source_session_id",
+      "updated_at"
+    ],
+    "forbidden": [
+      "cross-user moves",
+      "share_user/share_workspace changes",
+      "deletions",
+      "conflicted status changes",
+      "Qdrant writes",
+      "index generation changes"
+    ],
+    "evidence_criteria": {
+      "conversation_owner_matches_memory": true,
+      "conversation_agent_id_required": true,
+      "all_conversation_executions_single_agent_and_user": true,
+      "memory_agent_equals_execution_agent": true,
+      "message_execution_agent_agrees": true,
+      "max_nearest_execution_finish_delta_seconds": 600.0,
+      "target_scope_key_unique": true
+    }
+  },
+  "before": {
+    "legacy_total": 0,
+    "legacy_users": [],
+    "legacy_statuses": [],
+    "distribution": [
+      {
+        "scope": "agent",
+        "agent_id": "71612739-9fde-4eec-abed-5e88880e1fb8",
+        "scope_key": "agent:71612739-9fde-4eec-abed-5e88880e1fb8",
+        "status": "active",
+        "index_status": "pending",
+        "n": 33
+      },
+      {
+        "scope": "agent",
+        "agent_id": "37b2909b-77c0-446a-b986-524d6b5c68f9",
+        "scope_key": "agent:37b2909b-77c0-446a-b986-524d6b5c68f9",
+        "status": "deleted",
+        "index_status": "deleted",
+        "n": 24
+      },
+      {
+        "scope": "agent",
+        "agent_id": "b8c0bf9f-5738-4ac0-8a06-7d05a3c16cdb",
+        "scope_key": "agent:b8c0bf9f-5738-4ac0-8a06-7d05a3c16cdb",
+        "status": "active",
+        "index_status": "pending",
+        "n": 15
+      },
+      {
+        "scope": "agent",
+        "agent_id": "b8c0bf9f-5738-4ac0-8a06-7d05a3c16cdb",
+        "scope_key": "agent:b8c0bf9f-5738-4ac0-8a06-7d05a3c16cdb",
+        "status": "deleted",
+        "index_status": "deleted",
+        "n": 13
+      },
+      {
+        "scope": "agent",
+        "agent_id": "37b2909b-77c0-446a-b986-524d6b5c68f9",
+        "scope_key": "agent:37b2909b-77c0-446a-b986-524d6b5c68f9",
+        "status": "active",
+        "index_status": "pending",
+        "n": 4
+      },
+      {
+        "scope": "agent",
+        "agent_id": "036bb9b5-456e-4a6c-99c1-3fb7ba8d6855",
+        "scope_key": "agent:036bb9b5-456e-4a6c-99c1-3fb7ba8d6855",
+        "status": "deleted",
+        "index_status": "deleted",
+        "n": 2
+      },
+      {
+        "scope": "agent",
+        "agent_id": "b8c0bf9f-5738-4ac0-8a06-7d05a3c16cdb",
+        "scope_key": "agent:b8c0bf9f-5738-4ac0-8a06-7d05a3c16cdb",
+        "status": "conflicted",
+        "index_status": "pending",
+        "n": 1
+      }
+    ]
+  },
+  "summary": {
+    "certain": 0,
+    "suspect": 0,
+    "unknown": 0,
+    "blocked": 0,
+    "migrate": 0,
+    "leave": 0,
+    "targets": {}
+  },
+  "decisions": [],
+  "skipped": [],
+  "planned_updates": [],
+  "result": {
+    "applied": 0,
+    "reason": "no certain decisions"
+  }
+}

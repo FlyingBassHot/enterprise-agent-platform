@@ -228,6 +228,49 @@ class FilesService:
             await self.db.delete(row)
         await self.db.commit()
 
+    # ------------------------------------------------------- agent-side writes
+
+    @staticmethod
+    def invalidate_owner(owner_id: str) -> None:
+        """Force the next ``ensure_owner`` to rescan this owner's root."""
+
+        _SCANNED.discard((id(asyncio.get_running_loop()), owner_id))
+
+    @staticmethod
+    def invalidate_all() -> None:
+        _SCANNED.clear()
+
+    @classmethod
+    async def note_workspace_write(cls, actor: UserContext) -> None:
+        """Agent wrote into the owner's root; reconcile metadata on next read."""
+
+        cls.invalidate_owner(actor.user_id)
+
+    @classmethod
+    async def note_workspace_delete(cls, actor: UserContext) -> None:
+        """Agent removed files from the owner's root; reconcile on next read."""
+
+        cls.invalidate_owner(actor.user_id)
+
+    async def assert_workspace_quota(
+        self,
+        actor: UserContext,
+        relative_path: str,
+        new_size: int,
+        old_size: int = 0,
+    ) -> None:
+        """Raise when an agent write would push the owner over their quota."""
+
+        await self.ensure_owner(actor.user_id)
+        used = await self.repo.sum_file_sizes(actor.user_id)
+        used += await self.executions.sum_artifact_size(actor.user_id)
+        limit = await self._quota_limit(actor.user_id)
+        if used - old_size + max(new_size, 0) > limit:
+            raise PayloadTooLargeError(
+                "Storage quota exceeded; "
+                f"{relative_path or 'file'} does not fit in the remaining space"
+            )
+
     # ------------------------------------------------------------ authorization
 
     async def _resolve_owner(

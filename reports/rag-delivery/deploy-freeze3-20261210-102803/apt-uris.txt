@@ -1,0 +1,356 @@
+Reading package lists...
+Building dependency tree...
+Reading state information...
+The following additional packages will be installed:
+  coinor-libcbc3.1 coinor-libcgl1 coinor-libclp1 coinor-libcoinmp0
+  coinor-libcoinutils3v5 coinor-libosi1v5 dirmngr fontconfig fontconfig-config
+  fonts-dejavu-core fonts-dejavu-mono fonts-opensymbol gnupg gnupg-l10n gpg
+  gpg-agent gpgconf gpgsm iso-codes libabsl20240722 libabw-0.1-1
+  libarchive13t64 libargon2-1 libassuan9 libatomic1 libavahi-client3
+  libavahi-common-data libavahi-common3 libblas3 libboost-iostreams1.83.0
+  libboost-locale1.83.0 libboost-thread1.83.0 libbox2d2 libbrotli1 libcairo2
+  libcap2-bin libcdr-0.1-1 libclucene-contribs1t64 libclucene-core1t64
+  libcmis-0.6-6t64 libcolamd3 libcom-err2 libcups2t64 libcurl3t64-gnutls
+  libcurl4t64 libdatrie1 libdbus-1-3 libdconf1 libdeflate0 libdrm-amdgpu1
+  libdrm-common libdrm-intel1 libdrm2 libe-book-0.1-1 libedit2 libelf1t64
+  libeot0 libepoxy0 libepubgen-0.1-1 libetonyek-0.1-1 libexpat1
+  libexttextcat-2.0-0 libexttextcat-data libfontconfig1 libfreehand-0.1-1
+  libfreetype6 libfribidi0 libgbm1 libgcrypt20 libgfortran5 libgif7
+  libgl1-mesa-dri libglib2.0-0t64 libglvnd0 libglx-mesa0 libglx0
+  libgnutls30t64 libgomp1 libgpg-error0 libgpgme11t64 libgpgmepp6t64
+  libgraphite2-3 libgssapi-krb5-2 libgstreamer-plugins-base1.0-0
+  libgstreamer1.0-0 libharfbuzz-icu0 libharfbuzz-subset0 libharfbuzz0b
+  libhunspell-1.7-0 libhyphen0 libice6 libicu76 libidn2-0 libjbig0
+  libjpeg62-turbo libk5crypto3 libkeyutils1 libkrb5-3 libkrb5support0 libksba8
+  liblangtag-common liblangtag1 liblapack3 liblcms2-2 libldap2 libleptonica6
+  liblerc4 libllvm19 libltdl7 libmagic-mgc libmd4c-html0 libmd4c0 libmhash2
+  libmspub-0.1-1 libmwaw-0.3-3 libmythes-1.2-0 libnghttp2-14 libnghttp3-9
+  libngtcp2-16 libngtcp2-crypto-gnutls8 libnpth0t64 libnspr4 libnss3
+  libnumbertext-1.0-0 libnumbertext-data libodfgen-0.1-1 libopenjp2-7
+  liborc-0.4-0t64 libp11-kit0 libpagemaker-0.0-0 libpango-1.0-0
+  libpangocairo-1.0-0 libpangoft2-1.0-0 libpciaccess0 libpixman-1-0
+  libpng16-16t64 libpoppler147 libproc2-0 libpsl5t64 libqxp-0.0-0 libraptor2-0
+  librasqal3t64 librdf0t64 libreoffice-base-core libreoffice-common
+  libreoffice-core libreoffice-draw libreoffice-style-colibre
+  libreoffice-uiconfig-calc libreoffice-uiconfig-common
+  libreoffice-uiconfig-draw libreoffice-uiconfig-impress
+  libreoffice-uiconfig-writer librevenge-0.0-0 librtmp1 libsasl2-2
+  libsasl2-modules-db libsensors-config libsensors5 libsharpyuv0 libsm6
+  libssh2-1t64 libstaroffice-0.0-0 libsuitesparseconfig7 libtasn1-6
+  libtesseract5 libtext-charwidth-perl libtext-wrapi18n-perl libthai-data
+  libthai0 libtiff6 libunistring5 libuno-cppu3t64 libuno-cppuhelpergcc3-3t64
+  libuno-purpenvhelpergcc3-3t64 libuno-sal3t64 libuno-salhelpergcc3-3t64
+  libvisio-0.1-1 libvulkan1 libwayland-server0 libwebp7 libwebpmux3
+  libwpd-0.10-10 libwpg-0.3-3 libwps-0.4-4 libx11-6 libx11-data libx11-xcb1
+  libxau6 libxcb-dri3-0 libxcb-glx0 libxcb-present0 libxcb-randr0
+  libxcb-render0 libxcb-shm0 libxcb-sync1 libxcb-xfixes0 libxcb1 libxdmcp6
+  libxext6 libxinerama1 libxml2 libxmlsec1t64 libxmlsec1t64-nss libxrandr2
+  libxrender1 libxshmfence1 libxslt1.1 libxxf86vm1 libyajl2 libz3-4
+  libzmf-0.0-0 libzxcvbn0 libzxing3 mesa-libgallium pinentry-curses procps
+  sensible-utils tesseract-ocr-eng tesseract-ocr-osd ucf uno-libs-private ure
+  x11-common
+Suggested packages:
+  dbus-user-session libpam-systemd pinentry-gnome3 tor fonts-noto-cjk-extra
+  gpg-wks-server parcimonie xloadimage scdaemon tpm2daemon isoquery lrzip
+  cups-common rng-tools low-memory-monitor gnutls-bin krb5-doc krb5-user
+  libvisual-0.4-plugins gstreamer1.0-tools liblcms2-utils file pciutils
+  raptor2-utils rasqal-utils librdf-storage-mysql librdf-storage-postgresql
+  librdf-storage-sqlite librdf-storage-virtuoso redland-utils libreoffice-base
+  ocl-icd-libopencl1 | mesa-opencl-icd | beignet-opencl-icd access2base-doc
+  python3-scriptforge bluez fonts-crosextra-caladea fonts-crosextra-carlito
+  libreoffice-java-common default-jre | java-runtime | java8-runtime | jre
+  lm-sensors pinentry-doc
+Recommended packages:
+  gnupg-utils gpg-wks-client gpgv libpam-cap dbus libglib2.0-data
+  shared-mime-info xdg-user-dirs libgpg-error-l10n gstreamer1.0-plugins-base
+  hunspell-en-us | hunspell-dictionary | myspell-dictionary krb5-locales
+  libldap-common poppler-data publicsuffix xdg-utils fonts-liberation
+  | ttf-mscorefonts-installer apparmor python3-uno libpaper-utils afdko-bin
+  gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-plugins-bad
+  gstreamer1.0-libav libreoffice-math libsasl2-modules mesa-vulkan-drivers
+  | vulkan-icd psmisc linux-sysctl-defaults
+The following NEW packages will be installed:
+  coinor-libcbc3.1 coinor-libcgl1 coinor-libclp1 coinor-libcoinmp0
+  coinor-libcoinutils3v5 coinor-libosi1v5 dirmngr fontconfig fontconfig-config
+  fonts-dejavu-core fonts-dejavu-mono fonts-noto-cjk fonts-opensymbol gnupg
+  gnupg-l10n gpg gpg-agent gpgconf gpgsm iso-codes libabsl20240722
+  libabw-0.1-1 libarchive13t64 libargon2-1 libassuan9 libatomic1
+  libavahi-client3 libavahi-common-data libavahi-common3 libblas3
+  libboost-iostreams1.83.0 libboost-locale1.83.0 libboost-thread1.83.0
+  libbox2d2 libbrotli1 libcairo2 libcap2-bin libcdr-0.1-1
+  libclucene-contribs1t64 libclucene-core1t64 libcmis-0.6-6t64 libcolamd3
+  libcom-err2 libcups2t64 libcurl3t64-gnutls libcurl4t64 libdatrie1
+  libdbus-1-3 libdconf1 libdeflate0 libdrm-amdgpu1 libdrm-common libdrm-intel1
+  libdrm2 libe-book-0.1-1 libedit2 libelf1t64 libeot0 libepoxy0
+  libepubgen-0.1-1 libetonyek-0.1-1 libexpat1 libexttextcat-2.0-0
+  libexttextcat-data libfontconfig1 libfreehand-0.1-1 libfreetype6 libfribidi0
+  libgbm1 libgcrypt20 libgfortran5 libgif7 libgl1 libgl1-mesa-dri
+  libglib2.0-0t64 libglvnd0 libglx-mesa0 libglx0 libgnutls30t64 libgomp1
+  libgpg-error0 libgpgme11t64 libgpgmepp6t64 libgraphite2-3 libgssapi-krb5-2
+  libgstreamer-plugins-base1.0-0 libgstreamer1.0-0 libharfbuzz-icu0
+  libharfbuzz-subset0 libharfbuzz0b libhunspell-1.7-0 libhyphen0 libice6
+  libicu76 libidn2-0 libjbig0 libjpeg62-turbo libk5crypto3 libkeyutils1
+  libkrb5-3 libkrb5support0 libksba8 liblangtag-common liblangtag1 liblapack3
+  liblcms2-2 libldap2 libleptonica6 liblerc4 libllvm19 libltdl7 libmagic-mgc
+  libmagic1t64 libmd4c-html0 libmd4c0 libmhash2 libmspub-0.1-1 libmwaw-0.3-3
+  libmythes-1.2-0 libnghttp2-14 libnghttp3-9 libngtcp2-16
+  libngtcp2-crypto-gnutls8 libnpth0t64 libnspr4 libnss3 libnumbertext-1.0-0
+  libnumbertext-data libodfgen-0.1-1 libopenjp2-7 liborc-0.4-0t64 libp11-kit0
+  libpagemaker-0.0-0 libpango-1.0-0 libpangocairo-1.0-0 libpangoft2-1.0-0
+  libpciaccess0 libpixman-1-0 libpng16-16t64 libpoppler147 libproc2-0
+  libpsl5t64 libqxp-0.0-0 libraptor2-0 librasqal3t64 librdf0t64
+  libreoffice-base-core libreoffice-calc libreoffice-common libreoffice-core
+  libreoffice-draw libreoffice-impress libreoffice-style-colibre
+  libreoffice-uiconfig-calc libreoffice-uiconfig-common
+  libreoffice-uiconfig-draw libreoffice-uiconfig-impress
+  libreoffice-uiconfig-writer libreoffice-writer librevenge-0.0-0 librtmp1
+  libsasl2-2 libsasl2-modules-db libsensors-config libsensors5 libsharpyuv0
+  libsm6 libssh2-1t64 libstaroffice-0.0-0 libsuitesparseconfig7 libtasn1-6
+  libtesseract5 libtext-charwidth-perl libtext-wrapi18n-perl libthai-data
+  libthai0 libtiff6 libunistring5 libuno-cppu3t64 libuno-cppuhelpergcc3-3t64
+  libuno-purpenvhelpergcc3-3t64 libuno-sal3t64 libuno-salhelpergcc3-3t64
+  libvisio-0.1-1 libvulkan1 libwayland-server0 libwebp7 libwebpmux3
+  libwpd-0.10-10 libwpg-0.3-3 libwps-0.4-4 libx11-6 libx11-data libx11-xcb1
+  libxau6 libxcb-dri3-0 libxcb-glx0 libxcb-present0 libxcb-randr0
+  libxcb-render0 libxcb-shm0 libxcb-sync1 libxcb-xfixes0 libxcb1 libxdmcp6
+  libxext6 libxinerama1 libxml2 libxmlsec1t64 libxmlsec1t64-nss libxrandr2
+  libxrender1 libxshmfence1 libxslt1.1 libxxf86vm1 libyajl2 libz3-4
+  libzmf-0.0-0 libzxcvbn0 libzxing3 mesa-libgallium pinentry-curses
+  poppler-utils procps sensible-utils tesseract-ocr tesseract-ocr-chi-sim
+  tesseract-ocr-eng tesseract-ocr-osd ucf uno-libs-private ure x11-common
+0 upgraded, 233 newly installed, 0 to remove and 10 not upgraded.
+Need to get 268 MB of archives.
+After this operation, 875 MB of additional disk space will be used.
+'https://mirrors.aliyun.com/debian/pool/main/e/expat/libexpat1_2.9.0-1%7edeb13u1_amd64.deb' libexpat1_2.9.0-1~deb13u1_amd64.deb 125744 MD5Sum:bd8a27aab82e93501bb2028635c540cb
+'https://mirrors.aliyun.com/debian/pool/main/p/procps/libproc2-0_4.0.4-9_amd64.deb' libproc2-0_2%3a4.0.4-9_amd64.deb 65596 MD5Sum:c446e0ae1fbcab149c5b386d3a680e79
+'https://mirrors.aliyun.com/debian/pool/main/p/procps/procps_4.0.4-9_amd64.deb' procps_2%3a4.0.4-9_amd64.deb 882088 MD5Sum:7171002cf30cd38ddcd985332786d2e2
+'https://mirrors.aliyun.com/debian/pool/main/s/sensible-utils/sensible-utils_0.0.25_all.deb' sensible-utils_0.0.25_all.deb 24992 MD5Sum:1bc74983fca8bf2f6df6f871bca29d13
+'https://mirrors.aliyun.com/debian/pool/main/libt/libtext-charwidth-perl/libtext-charwidth-perl_0.04-11%2bb4_amd64.deb' libtext-charwidth-perl_0.04-11+b4_amd64.deb 9476 MD5Sum:646e425e08efc5adaf3d34ba44412f75
+'https://mirrors.aliyun.com/debian/pool/main/libt/libtext-wrapi18n-perl/libtext-wrapi18n-perl_0.06-10_all.deb' libtext-wrapi18n-perl_0.06-10_all.deb 8808 MD5Sum:b57a11d040f8e9055f8f2e83ed3dd70b
+'https://mirrors.aliyun.com/debian/pool/main/u/ucf/ucf_3.0052_all.deb' ucf_3.0052_all.deb 43296 MD5Sum:8d0a4645c9d089fbe2cb5fd9c6d8e14c
+'https://mirrors.aliyun.com/debian/pool/main/l/lapack/libblas3_3.12.1-6_amd64.deb' libblas3_3.12.1-6_amd64.deb 159604 MD5Sum:009269addf607682ff0a0def1acfbafe
+'https://mirrors.aliyun.com/debian/pool/main/g/gcc-14/libgfortran5_14.2.0-19_amd64.deb' libgfortran5_14.2.0-19_amd64.deb 836252 MD5Sum:4aa25c9245458f20151c1fa228d9209c
+'https://mirrors.aliyun.com/debian/pool/main/l/lapack/liblapack3_3.12.1-6_amd64.deb' liblapack3_3.12.1-6_amd64.deb 2446688 MD5Sum:070d94c9032ed79d6d1a7a3b992ac78c
+'https://mirrors.aliyun.com/debian/pool/main/c/coinutils/coinor-libcoinutils3v5_2.11.11%2bds-5_amd64.deb' coinor-libcoinutils3v5_2.11.11+ds-5_amd64.deb 459948 MD5Sum:2697eeb4df35d1beb10660a78b74d460
+'https://mirrors.aliyun.com/debian/pool/main/c/coinor-osi/coinor-libosi1v5_0.108.10%2bds-2_amd64.deb' coinor-libosi1v5_0.108.10+ds-2_amd64.deb 292820 MD5Sum:c24803255ff1b43757c778e376a0b75f
+'https://mirrors.aliyun.com/debian/pool/main/c/clp/coinor-libclp1_1.17.10%2bds-1_amd64.deb' coinor-libclp1_1.17.10+ds-1_amd64.deb 882720 MD5Sum:6b7564435b271fadafd1c9989d33d0f6
+'https://mirrors.aliyun.com/debian/pool/main/c/coinor-cgl/coinor-libcgl1_0.60.9%2bds-1_amd64.deb' coinor-libcgl1_0.60.9+ds-1_amd64.deb 425576 MD5Sum:f9663708240bb97374c2eb91a38e643a
+'https://mirrors.aliyun.com/debian/pool/main/c/coinor-cbc/coinor-libcbc3.1_2.10.12%2bds-1_amd64.deb' coinor-libcbc3.1_2.10.12+ds-1_amd64.deb 713524 MD5Sum:f2e1ce70109812f5c0a0ef8f81d9b0ca
+'https://mirrors.aliyun.com/debian/pool/main/c/coinmp/coinor-libcoinmp0_1.8.4%2bdfsg-2_amd64.deb' coinor-libcoinmp0_1.8.4+dfsg-2_amd64.deb 32544 MD5Sum:afb36605aa35397b9d5963cc940a5214
+'https://mirrors.aliyun.com/debian/pool/main/libg/libgpg-error/libgpg-error0_1.51-4_amd64.deb' libgpg-error0_1.51-4_amd64.deb 82108 MD5Sum:6421456dd84b8f477ec14ff504b3a7c4
+'https://mirrors.aliyun.com/debian/pool/main/liba/libassuan/libassuan9_3.0.2-2_amd64.deb' libassuan9_3.0.2-2_amd64.deb 61520 MD5Sum:905ecd7eec31cabebdf750f5bf6670f0
+'https://mirrors.aliyun.com/debian/pool/main/libg/libgcrypt20/libgcrypt20_1.11.0-7%2bdeb13u1_amd64.deb' libgcrypt20_1.11.0-7+deb13u1_amd64.deb 843104 MD5Sum:a6c779cfdca3327232966a8d9bdad748
+'https://mirrors.aliyun.com/debian/pool/main/g/gnupg2/gpgconf_2.4.7-21%2bdeb13u1%2bb5_amd64.deb' gpgconf_2.4.7-21+deb13u1+b5_amd64.deb 128880 MD5Sum:46a4a0bcc5e0e435aaefd02180316da8
+'https://mirrors.aliyun.com/debian/pool/main/libu/libunistring/libunistring5_1.3-2_amd64.deb' libunistring5_1.3-2_amd64.deb 476768 MD5Sum:954d362e7a674be8969e0c223782de72
+'https://mirrors.aliyun.com/debian/pool/main/libi/libidn2/libidn2-0_2.3.8-2_amd64.deb' libidn2-0_2.3.8-2_amd64.deb 109096 MD5Sum:c12f652b328832486b6992d355e52c29
+'https://mirrors.aliyun.com/debian/pool/main/p/p11-kit/libp11-kit0_0.25.5-3_amd64.deb' libp11-kit0_0.25.5-3_amd64.deb 425240 MD5Sum:d27fc7a8b7a7baac77b087b96d69d143
+'https://mirrors.aliyun.com/debian/pool/main/libt/libtasn1-6/libtasn1-6_4.20.0-2%2bdeb13u1_amd64.deb' libtasn1-6_4.20.0-2+deb13u1_amd64.deb 50112 MD5Sum:0dee8d137e0d8bbc8a57e721c13a5f66
+'https://mirrors.aliyun.com/debian/pool/main/g/gnutls28/libgnutls30t64_3.8.9-3%2bdeb13u4_amd64.deb' libgnutls30t64_3.8.9-3+deb13u4_amd64.deb 1469024 MD5Sum:ce391a9ff4974eba985481ee3eaf34a5
+'https://mirrors.aliyun.com/debian/pool/main/libk/libksba/libksba8_1.6.7-2%2bb1_amd64.deb' libksba8_1.6.7-2+b1_amd64.deb 136048 MD5Sum:c3c403d168dc06715353eea1d3604f0c
+'https://mirrors.aliyun.com/debian/pool/main/c/cyrus-sasl2/libsasl2-modules-db_2.1.28%2bdfsg1-9_amd64.deb' libsasl2-modules-db_2.1.28+dfsg1-9_amd64.deb 19768 MD5Sum:697b55318a5683646f3f4c637576f3f3
+'https://mirrors.aliyun.com/debian/pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28%2bdfsg1-9_amd64.deb' libsasl2-2_2.1.28+dfsg1-9_amd64.deb 57512 MD5Sum:35ad5deb812b880a16b7ae25bbfcc6b9
+'https://mirrors.aliyun.com/debian/pool/main/o/openldap/libldap2_2.6.10%2bdfsg-1_amd64.deb' libldap2_2.6.10+dfsg-1_amd64.deb 193576 MD5Sum:fdbf173c3f3056406044b3dedc2c1617
+'https://mirrors.aliyun.com/debian/pool/main/n/npth/libnpth0t64_1.8-3_amd64.deb' libnpth0t64_1.8-3_amd64.deb 23248 MD5Sum:b4b8799e53138b6d860f78e5b57cdf04
+'https://mirrors.aliyun.com/debian/pool/main/g/gnupg2/dirmngr_2.4.7-21%2bdeb13u1%2bb5_amd64.deb' dirmngr_2.4.7-21+deb13u1+b5_amd64.deb 383892 MD5Sum:23dc5d22da3cd1aaeace4b755374606c
+'https://mirrors.aliyun.com/debian/pool/main/b/brotli/libbrotli1_1.1.0-2%2bdeb13u1_amd64.deb' libbrotli1_1.1.0-2+deb13u1_amd64.deb 303640 MD5Sum:9737b755e49c8074b58c97ac137205e4
+'https://mirrors.aliyun.com/debian/pool/main/libp/libpng1.6/libpng16-16t64_1.6.48-1%2bdeb13u6_amd64.deb' libpng16-16t64_1.6.48-1+deb13u6_amd64.deb 283368 MD5Sum:1c23fe6862365c4720efe4dcb4f0fecb
+'https://mirrors.aliyun.com/debian/pool/main/f/freetype/libfreetype6_2.13.3%2bdfsg-1%2bdeb13u2_amd64.deb' libfreetype6_2.13.3+dfsg-1+deb13u2_amd64.deb 452256 MD5Sum:18a7d096d2308d71db47e103ac7f6359
+'https://mirrors.aliyun.com/debian/pool/main/f/fonts-dejavu/fonts-dejavu-mono_2.37-8_all.deb' fonts-dejavu-mono_2.37-8_all.deb 488808 MD5Sum:946eab8f7cb1e6313bb25975156f1714
+'https://mirrors.aliyun.com/debian/pool/main/f/fonts-dejavu/fonts-dejavu-core_2.37-8_all.deb' fonts-dejavu-core_2.37-8_all.deb 840460 MD5Sum:a1ef9f90a50918bc2430b08ec79dad1e
+'https://mirrors.aliyun.com/debian/pool/main/f/fontconfig/fontconfig-config_2.15.0-2.3_amd64.deb' fontconfig-config_2.15.0-2.3_amd64.deb 318308 MD5Sum:95f8ab94549d523b1a2739afefe99757
+'https://mirrors.aliyun.com/debian/pool/main/f/fontconfig/libfontconfig1_2.15.0-2.3_amd64.deb' libfontconfig1_2.15.0-2.3_amd64.deb 391576 MD5Sum:51964bf406139551c59047e6cbdd4940
+'https://mirrors.aliyun.com/debian/pool/main/f/fontconfig/fontconfig_2.15.0-2.3_amd64.deb' fontconfig_2.15.0-2.3_amd64.deb 463312 MD5Sum:c186e7685a219328fd50e7370038d2c5
+'https://mirrors.aliyun.com/debian/pool/main/f/fonts-noto-cjk/fonts-noto-cjk_20240730%2brepack1-1_all.deb' fonts-noto-cjk_1%3a20240730+repack1-1_all.deb 56674044 MD5Sum:976b4a468e7945cbc023d64e7f3c06dd
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/fonts-opensymbol_102.12%2bLibO26.8.3.1-0%2bdeb13u1_all.deb' fonts-opensymbol_4%3a102.12+LibO26.8.3.1-0+deb13u1_all.deb 136036 
+'https://mirrors.aliyun.com/debian/pool/main/g/gnupg2/gnupg-l10n_2.4.7-21%2bdeb13u1_all.deb' gnupg-l10n_2.4.7-21+deb13u1_all.deb 748620 MD5Sum:d6916f3a15c7ff13faacf22effe2f806
+'https://mirrors.aliyun.com/debian/pool/main/g/gnupg2/gpg_2.4.7-21%2bdeb13u1%2bb5_amd64.deb' gpg_2.4.7-21+deb13u1+b5_amd64.deb 636212 MD5Sum:6beac91b3dc64c703fab9cde63a81ecb
+'https://mirrors.aliyun.com/debian/pool/main/p/pinentry/pinentry-curses_1.3.1-2_amd64.deb' pinentry-curses_1.3.1-2_amd64.deb 86388 MD5Sum:ee9c1be603c92f77ac0f735154d013de
+'https://mirrors.aliyun.com/debian/pool/main/g/gnupg2/gpg-agent_2.4.7-21%2bdeb13u1%2bb5_amd64.deb' gpg-agent_2.4.7-21+deb13u1+b5_amd64.deb 271000 MD5Sum:737fbf02be327c55998ef05e31a0956f
+'https://mirrors.aliyun.com/debian/pool/main/g/gnupg2/gpgsm_2.4.7-21%2bdeb13u1%2bb5_amd64.deb' gpgsm_2.4.7-21+deb13u1+b5_amd64.deb 275832 MD5Sum:5fc539253456c4adf99372d04323c2b9
+'https://mirrors.aliyun.com/debian/pool/main/g/gnupg2/gnupg_2.4.7-21%2bdeb13u1_all.deb' gnupg_2.4.7-21+deb13u1_all.deb 417112 MD5Sum:e82a3393bd5bfe5db1fc9b3920c39609
+'https://mirrors.aliyun.com/debian/pool/main/i/iso-codes/iso-codes_4.18.0-1_all.deb' iso-codes_4.18.0-1_all.deb 3124584 MD5Sum:303b4e8d876b70d40710f602784d4fc9
+'https://mirrors.aliyun.com/debian/pool/main/a/abseil/libabsl20240722_20240722.0-4_amd64.deb' libabsl20240722_20240722.0-4_amd64.deb 491548 MD5Sum:5407414647aace5e70314f16ff0aeb99
+'https://mirrors.aliyun.com/debian/pool/main/libr/librevenge/librevenge-0.0-0_0.0.5-3%2bb2_amd64.deb' librevenge-0.0-0_0.0.5-3+b2_amd64.deb 295176 MD5Sum:60d84535a2ed2d3536f6c85a0637b242
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxml2/libxml2_2.12.7%2bdfsg%2breally2.9.14-2.1%2bdeb13u3_amd64.deb' libxml2_2.12.7+dfsg+really2.9.14-2.1+deb13u3_amd64.deb 699724 MD5Sum:381b30ad5e8669318c82153f776a0e40
+'https://mirrors.aliyun.com/debian/pool/main/liba/libabw/libabw-0.1-1_0.1.3-1%2bb2_amd64.deb' libabw-0.1-1_0.1.3-1+b2_amd64.deb 123632 MD5Sum:ea5bc3b81a7c7365979dca93bdb624b0
+'https://mirrors.aliyun.com/debian/pool/main/liba/libarchive/libarchive13t64_3.7.4-4%2bdeb13u1_amd64.deb' libarchive13t64_3.7.4-4+deb13u1_amd64.deb 350192 MD5Sum:83f24237c142f5f485720ad944e2d692
+'https://mirrors.aliyun.com/debian/pool/main/a/argon2/libargon2-1_0%7e20190702%2bdfsg-4%2bb2_amd64.deb' libargon2-1_0~20190702+dfsg-4+b2_amd64.deb 21432 MD5Sum:f40677c8297ab5d7d04f481c7940fda2
+'https://mirrors.aliyun.com/debian/pool/main/g/gcc-14/libatomic1_14.2.0-19_amd64.deb' libatomic1_14.2.0-19_amd64.deb 9308 MD5Sum:ac6daa5a9f8809b24584507f08e54de5
+'https://mirrors.aliyun.com/debian/pool/main/a/avahi/libavahi-common-data_0.8-16_amd64.deb' libavahi-common-data_0.8-16_amd64.deb 112284 MD5Sum:8936b03ecb290dc02cc3b6c546b9f7e8
+'https://mirrors.aliyun.com/debian/pool/main/a/avahi/libavahi-common3_0.8-16_amd64.deb' libavahi-common3_0.8-16_amd64.deb 44224 MD5Sum:9e3786375c17bb7fbaa5a6f61225df13
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/d/dbus/libdbus-1-3_1.16.6-0%2bdeb13u1_amd64.deb' libdbus-1-3_1.16.6-0+deb13u1_amd64.deb 180808 
+'https://mirrors.aliyun.com/debian/pool/main/a/avahi/libavahi-client3_0.8-16_amd64.deb' libavahi-client3_0.8-16_amd64.deb 48384 MD5Sum:45a207f75278c74820a830642f4cd532
+'https://mirrors.aliyun.com/debian/pool/main/b/boost1.83/libboost-iostreams1.83.0_1.83.0-4.2_amd64.deb' libboost-iostreams1.83.0_1.83.0-4.2_amd64.deb 253636 MD5Sum:6a76a396ba787f779edc9101b5c7c82c
+'https://mirrors.aliyun.com/debian/pool/main/b/boost1.83/libboost-thread1.83.0_1.83.0-4.2_amd64.deb' libboost-thread1.83.0_1.83.0-4.2_amd64.deb 269544 MD5Sum:91022e719737a2bffd2fb8eba55e2805
+'https://mirrors.aliyun.com/debian/pool/main/i/icu/libicu76_76.1-4_amd64.deb' libicu76_76.1-4_amd64.deb 9722072 MD5Sum:0108420129712229eade1cc128d04675
+'https://mirrors.aliyun.com/debian/pool/main/b/boost1.83/libboost-locale1.83.0_1.83.0-4.2_amd64.deb' libboost-locale1.83.0_1.83.0-4.2_amd64.deb 472572 MD5Sum:aae2a7ebc53b4da73d6b48478e1c8121
+'https://mirrors.aliyun.com/debian/pool/main/b/box2d/libbox2d2_2.4.1-3%2bb3_amd64.deb' libbox2d2_2.4.1-3+b3_amd64.deb 95960 MD5Sum:74a9a63d1709f23e749f97b28e8356c2
+'https://mirrors.aliyun.com/debian/pool/main/p/pixman/libpixman-1-0_0.44.0-3_amd64.deb' libpixman-1-0_0.44.0-3_amd64.deb 247888 MD5Sum:7e728eb855d27c47d9b26600f8d9fc7c
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxau/libxau6_1.0.11-1_amd64.deb' libxau6_1%3a1.0.11-1_amd64.deb 20392 MD5Sum:4aec39848ed84d35bdd168928d7a37a5
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxdmcp/libxdmcp6_1.1.5-1_amd64.deb' libxdmcp6_1%3a1.1.5-1_amd64.deb 27756 MD5Sum:94f9ea6d11adfdd4fa1469e8648f08ff
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxcb/libxcb1_1.17.0-2%2bb1_amd64.deb' libxcb1_1.17.0-2+b1_amd64.deb 144340 MD5Sum:ab87e347ccb5ae730863b6989ea47b34
+'https://mirrors.aliyun.com/debian/pool/main/libx/libx11/libx11-data_1.8.12-1_all.deb' libx11-data_2%3a1.8.12-1_all.deb 343072 MD5Sum:1c54a8670f2640f5cf999c5da9d5f88c
+'https://mirrors.aliyun.com/debian/pool/main/libx/libx11/libx11-6_1.8.12-1_amd64.deb' libx11-6_2%3a1.8.12-1_amd64.deb 815292 MD5Sum:723fec07f977145e0ed2c6ff8048a69d
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxcb/libxcb-render0_1.17.0-2%2bb1_amd64.deb' libxcb-render0_1.17.0-2+b1_amd64.deb 115100 MD5Sum:0a56f7419e9492e35132dea644873a13
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxcb/libxcb-shm0_1.17.0-2%2bb1_amd64.deb' libxcb-shm0_1.17.0-2+b1_amd64.deb 105284 MD5Sum:2cd4bb649ed04718953d9edee0746d09
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxext/libxext6_1.3.4-1%2bb3_amd64.deb' libxext6_2%3a1.3.4-1+b3_amd64.deb 50448 MD5Sum:5c21b254e638c96f172728b5fb816ef8
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxrender/libxrender1_0.9.12-1_amd64.deb' libxrender1_1%3a0.9.12-1_amd64.deb 27896 MD5Sum:ac7b3037243f273fda29a1d78fef7eec
+'https://mirrors.aliyun.com/debian/pool/main/c/cairo/libcairo2_1.18.4-1%2bb1_amd64.deb' libcairo2_1.18.4-1+b1_amd64.deb 537556 MD5Sum:33a0a47234f9b4a0d7c91b29d01d6db2
+'https://mirrors.aliyun.com/debian/pool/main/libc/libcap2/libcap2-bin_2.75-10%2bdeb13u1%2bb3_amd64.deb' libcap2-bin_1%3a2.75-10+deb13u1+b3_amd64.deb 36456 MD5Sum:b9a02f269f64c920ff253a6313d3888e
+'https://mirrors.aliyun.com/debian/pool/main/l/lcms2/liblcms2-2_2.16-2%2bdeb13u2_amd64.deb' liblcms2-2_2.16-2+deb13u2_amd64.deb 160264 MD5Sum:263113687b91aafa4e934fa16d91291b
+'https://mirrors.aliyun.com/debian/pool/main/libc/libcdr/libcdr-0.1-1_0.1.7-1%2bb3_amd64.deb' libcdr-0.1-1_0.1.7-1+b3_amd64.deb 407168 MD5Sum:0daaaadb2533a8578235f5a93c819891
+'https://mirrors.aliyun.com/debian/pool/main/c/clucene-core/libclucene-core1t64_2.3.3.4%2bdfsg-1.2%2bb1_amd64.deb' libclucene-core1t64_2.3.3.4+dfsg-1.2+b1_amd64.deb 512272 MD5Sum:e8f798d7dd55731b803870defefc9558
+'https://mirrors.aliyun.com/debian/pool/main/c/clucene-core/libclucene-contribs1t64_2.3.3.4%2bdfsg-1.2%2bb1_amd64.deb' libclucene-contribs1t64_2.3.3.4+dfsg-1.2+b1_amd64.deb 84372 MD5Sum:d02e8f40e827f909fc5e58a9ca2f6762
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/k/krb5/libkrb5support0_1.21.3-5%2bdeb13u2_amd64.deb' libkrb5support0_1.21.3-5+deb13u2_amd64.deb 33960 
+'https://mirrors.aliyun.com/debian/pool/main/e/e2fsprogs/libcom-err2_1.47.2-3%2bb12_amd64.deb' libcom-err2_1.47.2-3+b12_amd64.deb 25036 MD5Sum:273bb4a18c17c3ebc1eeda75cf1211fe
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/k/krb5/libk5crypto3_1.21.3-5%2bdeb13u2_amd64.deb' libk5crypto3_1.21.3-5+deb13u2_amd64.deb 82028 
+'https://mirrors.aliyun.com/debian/pool/main/k/keyutils/libkeyutils1_1.6.3-6_amd64.deb' libkeyutils1_1.6.3-6_amd64.deb 9456 MD5Sum:d94a241f2f7ab7edf5b6fb049fde8380
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/k/krb5/libkrb5-3_1.21.3-5%2bdeb13u2_amd64.deb' libkrb5-3_1.21.3-5+deb13u2_amd64.deb 328056 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/k/krb5/libgssapi-krb5-2_1.21.3-5%2bdeb13u2_amd64.deb' libgssapi-krb5-2_1.21.3-5+deb13u2_amd64.deb 139256 
+'https://mirrors.aliyun.com/debian/pool/main/n/nghttp2/libnghttp2-14_1.64.0-1.1%2bdeb13u2_amd64.deb' libnghttp2-14_1.64.0-1.1+deb13u2_amd64.deb 75412 MD5Sum:9bff9eb50bb122ae529c997744fab5ab
+'https://mirrors.aliyun.com/debian/pool/main/n/nghttp3/libnghttp3-9_1.8.0-1_amd64.deb' libnghttp3-9_1.8.0-1_amd64.deb 67656 MD5Sum:6b1f90e4153530a76878e9fde0244c66
+'https://mirrors.aliyun.com/debian/pool/main/libp/libpsl/libpsl5t64_0.21.2-1.1%2bb1_amd64.deb' libpsl5t64_0.21.2-1.1+b1_amd64.deb 57188 MD5Sum:09aa06d971ce5ff6d02b452c0e1f15f9
+'https://mirrors.aliyun.com/debian/pool/main/r/rtmpdump/librtmp1_2.4%2b20151223.gitfa8646d.1-2%2bb5_amd64.deb' librtmp1_2.4+20151223.gitfa8646d.1-2+b5_amd64.deb 58840 MD5Sum:355aeaaf937d70dcc873a458f6244c6e
+'https://mirrors.aliyun.com/debian/pool/main/libs/libssh2/libssh2-1t64_1.11.1-1%2bdeb13u2_amd64.deb' libssh2-1t64_1.11.1-1+deb13u2_amd64.deb 245240 MD5Sum:be952cf8c3cec0f7f280602d4ed8650a
+'https://mirrors.aliyun.com/debian/pool/main/c/curl/libcurl4t64_8.14.1-2%2bdeb13u7_amd64.deb' libcurl4t64_8.14.1-2+deb13u7_amd64.deb 391640 MD5Sum:8b8f269811a5d52b768649ac61316829
+'https://mirrors.aliyun.com/debian/pool/main/libc/libcmis/libcmis-0.6-6t64_0.6.2-2.1%2bb1_amd64.deb' libcmis-0.6-6t64_0.6.2-2.1+b1_amd64.deb 442248 MD5Sum:eccb07543fdafb86f5acd15947a984cb
+'https://mirrors.aliyun.com/debian/pool/main/g/gcc-14/libgomp1_14.2.0-19_amd64.deb' libgomp1_14.2.0-19_amd64.deb 137148 MD5Sum:802973e7a4112ca440303b5beecfede6
+'https://mirrors.aliyun.com/debian/pool/main/s/suitesparse/libsuitesparseconfig7_7.10.1%2bdfsg-1_amd64.deb' libsuitesparseconfig7_1%3a7.10.1+dfsg-1_amd64.deb 32260 MD5Sum:8b7df53710c94608bb85a04bd4253ebe
+'https://mirrors.aliyun.com/debian/pool/main/s/suitesparse/libcolamd3_7.10.1%2bdfsg-1_amd64.deb' libcolamd3_1%3a7.10.1+dfsg-1_amd64.deb 40996 MD5Sum:ad21a64307e792b0457a8256346aef49
+'https://mirrors.aliyun.com/debian/pool/main/c/cups/libcups2t64_2.4.10-3%2bdeb13u2_amd64.deb' libcups2t64_2.4.10-3+deb13u2_amd64.deb 251548 MD5Sum:e477256eb77db3edb891cf04d6268f97
+'https://mirrors.aliyun.com/debian/pool/main/n/ngtcp2/libngtcp2-16_1.11.0-1%2bdeb13u1_amd64.deb' libngtcp2-16_1.11.0-1+deb13u1_amd64.deb 131904 MD5Sum:73c7dc70b69796219facc3d77a092303
+'https://mirrors.aliyun.com/debian/pool/main/n/ngtcp2/libngtcp2-crypto-gnutls8_1.11.0-1%2bdeb13u1_amd64.deb' libngtcp2-crypto-gnutls8_1.11.0-1+deb13u1_amd64.deb 29524 MD5Sum:085da7b6511e5afdbbd1b33f59054431
+'https://mirrors.aliyun.com/debian/pool/main/c/curl/libcurl3t64-gnutls_8.14.1-2%2bdeb13u7_amd64.deb' libcurl3t64-gnutls_8.14.1-2+deb13u7_amd64.deb 384636 MD5Sum:2236f74408884d9554a0c8e49008b2be
+'https://mirrors.aliyun.com/debian/pool/main/libd/libdatrie/libdatrie1_0.2.13-3%2bb1_amd64.deb' libdatrie1_0.2.13-3+b1_amd64.deb 38132 MD5Sum:c6aacfaf094c1405f6470db80a2a48aa
+'https://mirrors.aliyun.com/debian/pool/main/g/glib2.0/libglib2.0-0t64_2.84.4-3%7edeb13u5_amd64.deb' libglib2.0-0t64_2.84.4-3~deb13u5_amd64.deb 1521120 MD5Sum:6db85a1a1278c564c400ac1bcfccb37f
+'https://mirrors.aliyun.com/debian/pool/main/d/dconf/libdconf1_0.40.0-5_amd64.deb' libdconf1_0.40.0-5_amd64.deb 41796 MD5Sum:a4f7205e9b5f3b3a0b1db28ff45f717b
+'https://mirrors.aliyun.com/debian/pool/main/libd/libdeflate/libdeflate0_1.23-2_amd64.deb' libdeflate0_1.23-2_amd64.deb 47344 MD5Sum:7c4b5c0d85726d2d9475d48d3587c775
+'https://mirrors.aliyun.com/debian/pool/main/libd/libdrm/libdrm-common_2.4.124-2_all.deb' libdrm-common_2.4.124-2_all.deb 8288 MD5Sum:d88988b4eefb036b42c8e3fa8afa74b6
+'https://mirrors.aliyun.com/debian/pool/main/libd/libdrm/libdrm2_2.4.124-2_amd64.deb' libdrm2_2.4.124-2_amd64.deb 39032 MD5Sum:f5b2af6ff63fe9260f7765a20920c3db
+'https://mirrors.aliyun.com/debian/pool/main/libd/libdrm/libdrm-amdgpu1_2.4.124-2_amd64.deb' libdrm-amdgpu1_2.4.124-2_amd64.deb 22632 MD5Sum:340c0476be782374cc6686b503540145
+'https://mirrors.aliyun.com/debian/pool/main/libp/libpciaccess/libpciaccess0_0.17-3%2bb3_amd64.deb' libpciaccess0_0.17-3+b3_amd64.deb 51920 MD5Sum:cf5bbdf3fd7e3b6026f6380553ce2c0a
+'https://mirrors.aliyun.com/debian/pool/main/libd/libdrm/libdrm-intel1_2.4.124-2_amd64.deb' libdrm-intel1_2.4.124-2_amd64.deb 64104 MD5Sum:90e77d96c766f817f511e960788b8b7f
+'https://mirrors.aliyun.com/debian/pool/main/libl/liblangtag/liblangtag-common_0.6.7-1_all.deb' liblangtag-common_0.6.7-1_all.deb 190556 MD5Sum:f6874f8d88099673cd2bf51c86aa49b7
+'https://mirrors.aliyun.com/debian/pool/main/libl/liblangtag/liblangtag1_0.6.7-1%2bb2_amd64.deb' liblangtag1_0.6.7-1+b2_amd64.deb 51168 MD5Sum:8c2e381adafe7d87f9dfb7bc558e6a88
+'https://mirrors.aliyun.com/debian/pool/main/libe/libe-book/libe-book-0.1-1_0.1.3-2%2bb4_amd64.deb' libe-book-0.1-1_0.1.3-2+b4_amd64.deb 205264 MD5Sum:3b3925f96f6e092472eb95f0375a2155
+'https://mirrors.aliyun.com/debian/pool/main/libe/libedit/libedit2_3.1-20250104-1_amd64.deb' libedit2_3.1-20250104-1_amd64.deb 93832 MD5Sum:fd7269ccbfb9da8080f776e1d96823c0
+'https://mirrors.aliyun.com/debian/pool/main/e/elfutils/libelf1t64_0.192-4_amd64.deb' libelf1t64_0.192-4_amd64.deb 189408 MD5Sum:906aacb5a1d743e4945a8690fb5fd59b
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libe/libeot/libeot0_0.01-5%2bdeb13u1_amd64.deb' libeot0_0.01-5+deb13u1_amd64.deb 27132 
+'https://mirrors.aliyun.com/debian/pool/main/libe/libepoxy/libepoxy0_1.5.10-2_amd64.deb' libepoxy0_1.5.10-2_amd64.deb 192728 MD5Sum:52cae0e09aebf07b65af50da00027e2f
+'https://mirrors.aliyun.com/debian/pool/main/libe/libepubgen/libepubgen-0.1-1_0.1.1-1%2bb2_amd64.deb' libepubgen-0.1-1_0.1.1-1+b2_amd64.deb 156140 MD5Sum:8adabd6424f6e36e9e417753bf6d29db
+'https://mirrors.aliyun.com/debian/pool/main/libe/libetonyek/libetonyek-0.1-1_0.1.12-1_amd64.deb' libetonyek-0.1-1_0.1.12-1_amd64.deb 840380 MD5Sum:7e53034b29d76582cb9d040c9bba6b78
+'https://mirrors.aliyun.com/debian/pool/main/libe/libexttextcat/libexttextcat-data_3.4.7-1_all.deb' libexttextcat-data_3.4.7-1_all.deb 175944 MD5Sum:f79e28f3adf21eb1de64f585b4eb11ee
+'https://mirrors.aliyun.com/debian/pool/main/libe/libexttextcat/libexttextcat-2.0-0_3.4.7-1%2bb1_amd64.deb' libexttextcat-2.0-0_3.4.7-1+b1_amd64.deb 14260 MD5Sum:93377ba87d850ef6030d91338e4e249d
+'https://mirrors.aliyun.com/debian/pool/main/libf/libfreehand/libfreehand-0.1-1_0.1.2-3_amd64.deb' libfreehand-0.1-1_0.1.2-3_amd64.deb 267480 MD5Sum:0627ea533331ec649e2ee331409d9f18
+'https://mirrors.aliyun.com/debian/pool/main/f/fribidi/libfribidi0_1.0.16-1_amd64.deb' libfribidi0_1.0.16-1_amd64.deb 26484 MD5Sum:c9ab7bfcaf0a0aac06818ca8d52414cd
+'https://mirrors.aliyun.com/debian/pool/main/w/wayland/libwayland-server0_1.23.1-3_amd64.deb' libwayland-server0_1.23.1-3_amd64.deb 34432 MD5Sum:56d202e0f34b4571a0a16427f818e43f
+'https://mirrors.aliyun.com/debian/pool/main/z/z3/libz3-4_4.13.3-1_amd64.deb' libz3-4_4.13.3-1_amd64.deb 8560036 MD5Sum:1c9abad2a783eb84b1898e06fd260f82
+'https://mirrors.aliyun.com/debian/pool/main/l/llvm-toolchain-19/libllvm19_19.1.7-3%2bb1_amd64.deb' libllvm19_1%3a19.1.7-3+b1_amd64.deb 25978316 MD5Sum:46d9b011e2daeb518da6dd49e8d81170
+'https://mirrors.aliyun.com/debian/pool/main/l/lm-sensors/libsensors-config_3.6.2-2_all.deb' libsensors-config_1%3a3.6.2-2_all.deb 16236 MD5Sum:9d468823435bd29c9fe580b1db754ae3
+'https://mirrors.aliyun.com/debian/pool/main/l/lm-sensors/libsensors5_3.6.2-2_amd64.deb' libsensors5_1%3a3.6.2-2_amd64.deb 37492 MD5Sum:641055c30e7159c6504b7b945d7c01e7
+'https://mirrors.aliyun.com/debian/pool/main/libx/libx11/libx11-xcb1_1.8.12-1_amd64.deb' libx11-xcb1_2%3a1.8.12-1_amd64.deb 247128 MD5Sum:4b35848e6933d3c1dcde949ef8c070b4
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxcb/libxcb-dri3-0_1.17.0-2%2bb1_amd64.deb' libxcb-dri3-0_1.17.0-2+b1_amd64.deb 106892 MD5Sum:36f8da27acb0ce45dcec66c7a5db5bbe
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxcb/libxcb-present0_1.17.0-2%2bb1_amd64.deb' libxcb-present0_1.17.0-2+b1_amd64.deb 105612 MD5Sum:faf7455c8a5ae14d1334088474f06ca9
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxcb/libxcb-randr0_1.17.0-2%2bb1_amd64.deb' libxcb-randr0_1.17.0-2+b1_amd64.deb 116736 MD5Sum:f85b0abba4ba40ab6cc4e900ed6ae436
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxcb/libxcb-sync1_1.17.0-2%2bb1_amd64.deb' libxcb-sync1_1.17.0-2+b1_amd64.deb 108688 MD5Sum:8a09019f592e618eba82acb4e86cccc9
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxcb/libxcb-xfixes0_1.17.0-2%2bb1_amd64.deb' libxcb-xfixes0_1.17.0-2+b1_amd64.deb 109288 MD5Sum:2edb431d6ebcebbdaab224f97a2aedc2
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxshmfence/libxshmfence1_1.3.3-1_amd64.deb' libxshmfence1_1.3.3-1_amd64.deb 10884 MD5Sum:5960dbe12a2b1a278dca22453be659b6
+'https://mirrors.aliyun.com/debian/pool/main/m/mesa/mesa-libgallium_25.0.7-2%2bdeb13u1_amd64.deb' mesa-libgallium_25.0.7-2+deb13u1_amd64.deb 9630224 MD5Sum:b0e449b27b77918abfb89d1de90c8cc8
+'https://mirrors.aliyun.com/debian/pool/main/m/mesa/libgbm1_25.0.7-2%2bdeb13u1_amd64.deb' libgbm1_25.0.7-2+deb13u1_amd64.deb 44592 MD5Sum:08fc4af786f5d93877c51babe7134c5f
+'https://mirrors.aliyun.com/debian/pool/main/g/giflib/libgif7_5.2.2-1%2bdeb13u1_amd64.deb' libgif7_5.2.2-1+deb13u1_amd64.deb 44052 MD5Sum:b32a7f65ceaed3e3ce40abc20d3c3d2b
+'https://mirrors.aliyun.com/debian/pool/main/libg/libglvnd/libglvnd0_1.7.0-1%2bb2_amd64.deb' libglvnd0_1.7.0-1+b2_amd64.deb 51960 MD5Sum:edae38858e1a62866ca6b73fa24dbb24
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxcb/libxcb-glx0_1.17.0-2%2bb1_amd64.deb' libxcb-glx0_1.17.0-2+b1_amd64.deb 122380 MD5Sum:7be8d227e8bba4a66b15072095b5c350
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxxf86vm/libxxf86vm1_1.1.4-1%2bb4_amd64.deb' libxxf86vm1_1%3a1.1.4-1+b4_amd64.deb 19320 MD5Sum:db85cd6bd42d89ccc1027b4846c10295
+'https://mirrors.aliyun.com/debian/pool/main/v/vulkan-loader/libvulkan1_1.4.309.0-1_amd64.deb' libvulkan1_1.4.309.0-1_amd64.deb 130128 MD5Sum:9e06e13d05fb085333282be777ffbc33
+'https://mirrors.aliyun.com/debian/pool/main/m/mesa/libgl1-mesa-dri_25.0.7-2%2bdeb13u1_amd64.deb' libgl1-mesa-dri_25.0.7-2+deb13u1_amd64.deb 46240 MD5Sum:6d88ad70feebab7182f9202b5d1f50f0
+'https://mirrors.aliyun.com/debian/pool/main/m/mesa/libglx-mesa0_25.0.7-2%2bdeb13u1_amd64.deb' libglx-mesa0_25.0.7-2+deb13u1_amd64.deb 143408 MD5Sum:0bb8d66a738463d614a9702e88b5dde9
+'https://mirrors.aliyun.com/debian/pool/main/libg/libglvnd/libglx0_1.7.0-1%2bb2_amd64.deb' libglx0_1.7.0-1+b2_amd64.deb 34892 MD5Sum:98651dd8a213bb8bc7b3267a4a426649
+'https://mirrors.aliyun.com/debian/pool/main/libg/libglvnd/libgl1_1.7.0-1%2bb2_amd64.deb' libgl1_1.7.0-1+b2_amd64.deb 89504 MD5Sum:b6cfc89725c0f9a5ab99fe1b73ced720
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/g/gpgme1.0/libgpgme11t64_1.24.2-3%2bdeb13u1_amd64.deb' libgpgme11t64_1.24.2-3+deb13u1_amd64.deb 345644 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/g/gpgme1.0/libgpgmepp6t64_1.24.2-3%2bdeb13u1_amd64.deb' libgpgmepp6t64_1.24.2-3+deb13u1_amd64.deb 340920 
+'https://mirrors.aliyun.com/debian/pool/main/g/graphite2/libgraphite2-3_1.3.14-2%2bdeb13u1_amd64.deb' libgraphite2-3_1.3.14-2+deb13u1_amd64.deb 75172 MD5Sum:88afc62ee0e94eedec7c371d167f596a
+'https://mirrors.aliyun.com/debian/pool/main/g/gstreamer1.0/libgstreamer1.0-0_1.26.2-2_amd64.deb' libgstreamer1.0-0_1.26.2-2_amd64.deb 1421116 MD5Sum:e3b03b6b5cbb0a61ec6f9de077209a16
+'https://mirrors.aliyun.com/debian/pool/main/o/orc/liborc-0.4-0t64_0.4.41-1_amd64.deb' liborc-0.4-0t64_1%3a0.4.41-1_amd64.deb 189604 MD5Sum:eb8cb73a7da1c4476fb28830c1e1c627
+'https://mirrors.aliyun.com/debian/pool/main/g/gst-plugins-base1.0/libgstreamer-plugins-base1.0-0_1.26.2-1%2bdeb13u2_amd64.deb' libgstreamer-plugins-base1.0-0_1.26.2-1+deb13u2_amd64.deb 996672 MD5Sum:e0d3f09cca331cc887595c2af4d25d1d
+'https://mirrors.aliyun.com/debian/pool/main/h/harfbuzz/libharfbuzz0b_10.2.0-1%2bdeb13u1_amd64.deb' libharfbuzz0b_10.2.0-1+deb13u1_amd64.deb 478952 MD5Sum:322bb1f99d1f8c25a0a5e1092d10ad85
+'https://mirrors.aliyun.com/debian/pool/main/h/harfbuzz/libharfbuzz-icu0_10.2.0-1%2bdeb13u1_amd64.deb' libharfbuzz-icu0_10.2.0-1+deb13u1_amd64.deb 15452 MD5Sum:fc8494eb43ae921fadf6b09296e0bc23
+'https://mirrors.aliyun.com/debian/pool/main/h/harfbuzz/libharfbuzz-subset0_10.2.0-1%2bdeb13u1_amd64.deb' libharfbuzz-subset0_10.2.0-1+deb13u1_amd64.deb 559548 MD5Sum:3ac54bf81e26ade237e5a841630016a2
+'https://mirrors.aliyun.com/debian/pool/main/h/hunspell/libhunspell-1.7-0_1.7.2%2breally1.7.2-10%2bb4_amd64.deb' libhunspell-1.7-0_1.7.2+really1.7.2-10+b4_amd64.deb 236980 MD5Sum:d597b0f23a9c65fd2e441bd9fc619722
+'https://mirrors.aliyun.com/debian/pool/main/h/hyphen/libhyphen0_2.8.8-7%2bb2_amd64.deb' libhyphen0_2.8.8-7+b2_amd64.deb 30664 MD5Sum:11c82a753289306e7a2956a51002eebd
+'https://mirrors.aliyun.com/debian/pool/main/x/xorg/x11-common_7.7%2b24%2bdeb13u1_all.deb' x11-common_1%3a7.7+24+deb13u1_all.deb 216864 MD5Sum:42a54bbde764cb159b09a596ce8ac685
+'https://mirrors.aliyun.com/debian/pool/main/libi/libice/libice6_1.1.1-1_amd64.deb' libice6_2%3a1.1.1-1_amd64.deb 65376 MD5Sum:4505f32fea598b20a8cb5adadd0c49f3
+'https://mirrors.aliyun.com/debian/pool/main/j/jbigkit/libjbig0_2.1-6.1%2bb2_amd64.deb' libjbig0_2.1-6.1+b2_amd64.deb 32116 MD5Sum:590134f899b900c7c9f8f87cf750ea63
+'https://mirrors.aliyun.com/debian/pool/main/libj/libjpeg-turbo/libjpeg62-turbo_2.1.5-4_amd64.deb' libjpeg62-turbo_1%3a2.1.5-4_amd64.deb 168152 MD5Sum:529794778276370a5b4830dbd8481747
+'https://mirrors.aliyun.com/debian/pool/main/o/openjpeg2/libopenjp2-7_2.5.3-2.1%7edeb13u2_amd64.deb' libopenjp2-7_2.5.3-2.1~deb13u2_amd64.deb 204616 MD5Sum:07e72f2421f5a7f6692e7ca04b879709
+'https://mirrors.aliyun.com/debian/pool/main/l/lerc/liblerc4_4.0.0%2bds-5_amd64.deb' liblerc4_4.0.0+ds-5_amd64.deb 182976 MD5Sum:8c5933a75125eed15b466c16bf201bfa
+'https://mirrors.aliyun.com/debian/pool/main/libw/libwebp/libsharpyuv0_1.5.0-0.1_amd64.deb' libsharpyuv0_1.5.0-0.1_amd64.deb 115612 MD5Sum:438d9fd296a1102dfa7f001641d8857a
+'https://mirrors.aliyun.com/debian/pool/main/libw/libwebp/libwebp7_1.5.0-0.1_amd64.deb' libwebp7_1.5.0-0.1_amd64.deb 317856 MD5Sum:bf682e1e438b4927c3807cad4ca6c1a9
+'https://mirrors.aliyun.com/debian/pool/main/t/tiff/libtiff6_4.7.0-3%2bdeb13u3_amd64.deb' libtiff6_4.7.0-3+deb13u3_amd64.deb 345492 MD5Sum:22c223cc85d0ec5c73daf59cf1a9b928
+'https://mirrors.aliyun.com/debian/pool/main/libw/libwebp/libwebpmux3_1.5.0-0.1_amd64.deb' libwebpmux3_1.5.0-0.1_amd64.deb 126140 MD5Sum:ce411829b540c56881f7cb6cfff1d558
+'https://mirrors.aliyun.com/debian/pool/main/l/leptonlib/libleptonica6_1.84.1-4_amd64.deb' libleptonica6_1.84.1-4_amd64.deb 1065804 MD5Sum:af652a0a5daa1d815a6672b662f6638c
+'https://mirrors.aliyun.com/debian/pool/main/libt/libtool/libltdl7_2.5.4-4_amd64.deb' libltdl7_2.5.4-4_amd64.deb 415648 MD5Sum:74f1031b3bb67ba2d0395689fb05d7b0
+'https://mirrors.aliyun.com/debian/pool/main/f/file/libmagic-mgc_5.46-5_amd64.deb' libmagic-mgc_1%3a5.46-5_amd64.deb 337800 MD5Sum:8da55a327bbd532ce7b78c1aeacd1ec9
+'https://mirrors.aliyun.com/debian/pool/main/f/file/libmagic1t64_5.46-5_amd64.deb' libmagic1t64_1%3a5.46-5_amd64.deb 109312 MD5Sum:83a3a06a0d2d58dce689b3fc03fed596
+'https://mirrors.aliyun.com/debian/pool/main/m/md4c/libmd4c0_0.5.2-2%2bb1_amd64.deb' libmd4c0_0.5.2-2+b1_amd64.deb 48968 MD5Sum:caeae92239c7bf29f11944557c6eb5f2
+'https://mirrors.aliyun.com/debian/pool/main/m/md4c/libmd4c-html0_0.5.2-2%2bb1_amd64.deb' libmd4c-html0_0.5.2-2+b1_amd64.deb 38476 MD5Sum:6789f7821881c7c2e3aac08bdbd978ce
+'https://mirrors.aliyun.com/debian/pool/main/m/mhash/libmhash2_0.9.9.9-10_amd64.deb' libmhash2_0.9.9.9-10_amd64.deb 92436 MD5Sum:4aaa2d6d74f57621aaf3d7f48a4d3909
+'https://mirrors.aliyun.com/debian/pool/main/libm/libmspub/libmspub-0.1-1_0.1.4-3%2bb5_amd64.deb' libmspub-0.1-1_0.1.4-3+b5_amd64.deb 179260 MD5Sum:057fbeedf952d2f975256c34778f7f53
+'https://mirrors.aliyun.com/debian/pool/main/libm/libmwaw/libmwaw-0.3-3_0.3.22-1%2bb2_amd64.deb' libmwaw-0.3-3_0.3.22-1+b2_amd64.deb 2839816 MD5Sum:71d1a77020123760a77cec0d179e007e
+'https://mirrors.aliyun.com/debian/pool/main/m/mythes/libmythes-1.2-0_1.2.5-1%2bb2_amd64.deb' libmythes-1.2-0_2%3a1.2.5-1+b2_amd64.deb 10824 MD5Sum:42c5c00f2d493cea3d16801658f4722e
+'https://mirrors.aliyun.com/debian/pool/main/n/nspr/libnspr4_4.36-1_amd64.deb' libnspr4_2%3a4.36-1_amd64.deb 109800 MD5Sum:dc825d7a7868119890f38608de1b5e21
+'https://mirrors.aliyun.com/debian/pool/main/n/nss/libnss3_3.110-1%2bdeb13u5_amd64.deb' libnss3_2%3a3.110-1+deb13u5_amd64.deb 1392784 MD5Sum:33e3f69e286c92365b758566bf099e66
+'https://mirrors.aliyun.com/debian/pool/main/libn/libnumbertext/libnumbertext-data_1.0.11-4_all.deb' libnumbertext-data_1.0.11-4_all.deb 70424 MD5Sum:56869c3b948211c728c5ea66539252e3
+'https://mirrors.aliyun.com/debian/pool/main/libn/libnumbertext/libnumbertext-1.0-0_1.0.11-4%2bb2_amd64.deb' libnumbertext-1.0-0_1.0.11-4+b2_amd64.deb 109064 MD5Sum:f56f37b379214e09a2ed7dc4f682e1e9
+'https://mirrors.aliyun.com/debian/pool/main/libo/libodfgen/libodfgen-0.1-1_0.1.8-2%2bb2_amd64.deb' libodfgen-0.1-1_0.1.8-2+b2_amd64.deb 312584 MD5Sum:918a4451e190d0d6424d971ff0b11f15
+'https://mirrors.aliyun.com/debian/pool/main/libp/libpagemaker/libpagemaker-0.0-0_0.0.4-1%2bb2_amd64.deb' libpagemaker-0.0-0_0.0.4-1+b2_amd64.deb 81944 MD5Sum:d1ecc30e5c8067b86e950f65cfc25d98
+'https://mirrors.aliyun.com/debian/pool/main/libt/libthai/libthai-data_0.1.29-2_all.deb' libthai-data_0.1.29-2_all.deb 167504 MD5Sum:dcad33696efc1f34f13945164a42e5df
+'https://mirrors.aliyun.com/debian/pool/main/libt/libthai/libthai0_0.1.29-2%2bb1_amd64.deb' libthai0_0.1.29-2+b1_amd64.deb 49420 MD5Sum:cafac6592587bb71121a5f5f96306a19
+'https://mirrors.aliyun.com/debian/pool/main/p/pango1.0/libpango-1.0-0_1.56.3-1_amd64.deb' libpango-1.0-0_1.56.3-1_amd64.deb 226324 MD5Sum:eccf5128c85bb458dcf7b2066ccea70e
+'https://mirrors.aliyun.com/debian/pool/main/p/pango1.0/libpangoft2-1.0-0_1.56.3-1_amd64.deb' libpangoft2-1.0-0_1.56.3-1_amd64.deb 55568 MD5Sum:f5fa1850c216771c9d9a591787222f41
+'https://mirrors.aliyun.com/debian/pool/main/p/pango1.0/libpangocairo-1.0-0_1.56.3-1_amd64.deb' libpangocairo-1.0-0_1.56.3-1_amd64.deb 35748 MD5Sum:0f688eab8250ca56fc7a5249acc12acd
+'https://mirrors.aliyun.com/debian/pool/main/p/poppler/libpoppler147_25.03.0-5%2bdeb13u4_amd64.deb' libpoppler147_25.03.0-5+deb13u4_amd64.deb 2036064 MD5Sum:85a124f7fd20122d5eb5f2a30a75a051
+'https://mirrors.aliyun.com/debian/pool/main/libq/libqxp/libqxp-0.0-0_0.0.2-1%2bb4_amd64.deb' libqxp-0.0-0_0.0.2-1+b4_amd64.deb 128204 MD5Sum:8b1ff363764a715034e0fecaf2f1fdfe
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxslt/libxslt1.1_1.1.35-1.2%2bdeb13u3_amd64.deb' libxslt1.1_1.1.35-1.2+deb13u3_amd64.deb 233128 MD5Sum:b51d6b912a7c65c7a0d7eda2cffa7881
+'https://mirrors.aliyun.com/debian/pool/main/y/yajl/libyajl2_2.1.0-5%2bb2_amd64.deb' libyajl2_2.1.0-5+b2_amd64.deb 23340 MD5Sum:673d40591d089485358604ae174ef5d2
+'https://mirrors.aliyun.com/debian/pool/main/r/raptor2/libraptor2-0_2.0.16-6_amd64.deb' libraptor2-0_2.0.16-6_amd64.deb 176844 MD5Sum:14912d436fc1f2d174a3bd37050e140d
+'https://mirrors.aliyun.com/debian/pool/main/r/rasqal/librasqal3t64_0.9.33-2.1%2bb2_amd64.deb' librasqal3t64_0.9.33-2.1+b2_amd64.deb 190772 MD5Sum:9e30dc83e22f685e4182c1f43935bfa4
+'https://mirrors.aliyun.com/debian/pool/main/r/redland/librdf0t64_1.0.17-4%2bb1_amd64.deb' librdf0t64_1.0.17-4+b1_amd64.deb 106632 MD5Sum:d25c79bce174ba519c3cdd85383c32fc
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libreoffice-style-colibre_26.8.3.1-0%2bdeb13u1_all.deb' libreoffice-style-colibre_4%3a26.8.3.1-0+deb13u1_all.deb 7371736 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libreoffice-uiconfig-common_26.8.3.1-0%2bdeb13u1_all.deb' libreoffice-uiconfig-common_4%3a26.8.3.1-0+deb13u1_all.deb 397976 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libuno-sal3t64_26.8.3.1-0%2bdeb13u1_amd64.deb' libuno-sal3t64_4%3a26.8.3.1-0+deb13u1_amd64.deb 219592 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libuno-salhelpergcc3-3t64_26.8.3.1-0%2bdeb13u1_amd64.deb' libuno-salhelpergcc3-3t64_4%3a26.8.3.1-0+deb13u1_amd64.deb 62748 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libuno-cppu3t64_26.8.3.1-0%2bdeb13u1_amd64.deb' libuno-cppu3t64_4%3a26.8.3.1-0+deb13u1_amd64.deb 127188 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/uno-libs-private_26.8.3.1-0%2bdeb13u1_amd64.deb' uno-libs-private_4%3a26.8.3.1-0+deb13u1_amd64.deb 247056 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libuno-cppuhelpergcc3-3t64_26.8.3.1-0%2bdeb13u1_amd64.deb' libuno-cppuhelpergcc3-3t64_4%3a26.8.3.1-0+deb13u1_amd64.deb 327060 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libuno-purpenvhelpergcc3-3t64_26.8.3.1-0%2bdeb13u1_amd64.deb' libuno-purpenvhelpergcc3-3t64_4%3a26.8.3.1-0+deb13u1_amd64.deb 59392 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/ure_26.8.3.1-0%2bdeb13u1_amd64.deb' ure_4%3a26.8.3.1-0+deb13u1_amd64.deb 1267212 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libreoffice-common_26.8.3.1-0%2bdeb13u1_all.deb' libreoffice-common_4%3a26.8.3.1-0+deb13u1_all.deb 21652268 
+'https://mirrors.aliyun.com/debian/pool/main/libs/libsm/libsm6_1.2.6-1_amd64.deb' libsm6_2%3a1.2.6-1_amd64.deb 37264 MD5Sum:1c06ea44170b1e8ced12ea23d9c89d5c
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxinerama/libxinerama1_1.1.4-3%2bb4_amd64.deb' libxinerama1_2%3a1.1.4-3+b4_amd64.deb 15992 MD5Sum:d4db0cfb78b339e0e43fff74b16d67f1
+'https://mirrors.aliyun.com/debian/pool/main/x/xmlsec1/libxmlsec1t64_1.2.41-1%2bb1_amd64.deb' libxmlsec1t64_1.2.41-1+b1_amd64.deb 154912 MD5Sum:beb0b1bd65938273346bf404e2a65665
+'https://mirrors.aliyun.com/debian/pool/main/x/xmlsec1/libxmlsec1t64-nss_1.2.41-1%2bb1_amd64.deb' libxmlsec1t64-nss_1.2.41-1+b1_amd64.deb 65980 MD5Sum:4b6e869563e745bbe93dc558f14896ec
+'https://mirrors.aliyun.com/debian/pool/main/libx/libxrandr/libxrandr2_1.5.4-1%2bb3_amd64.deb' libxrandr2_2%3a1.5.4-1+b3_amd64.deb 36312 MD5Sum:8e8011a0428fa68750d3eab1673066ac
+'https://mirrors.aliyun.com/debian/pool/main/z/zxcvbn-c/libzxcvbn0_2.5%2bdfsg-2%2bb2_amd64.deb' libzxcvbn0_2.5+dfsg-2+b2_amd64.deb 859604 MD5Sum:1b6a112c9da303c40d98160a26f63140
+'https://mirrors.aliyun.com/debian/pool/main/z/zxing-cpp/libzxing3_2.3.0-4_amd64.deb' libzxing3_2.3.0-4_amd64.deb 606500 MD5Sum:16e4a2e346daa8e0f6bef29287b7d160
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libreoffice-core_26.8.3.1-0%2bdeb13u1_amd64.deb' libreoffice-core_4%3a26.8.3.1-0+deb13u1_amd64.deb 34605696 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libreoffice-base-core_26.8.3.1-0%2bdeb13u1_amd64.deb' libreoffice-base-core_4%3a26.8.3.1-0+deb13u1_amd64.deb 808640 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libreoffice-uiconfig-calc_26.8.3.1-0%2bdeb13u1_all.deb' libreoffice-uiconfig-calc_4%3a26.8.3.1-0+deb13u1_all.deb 225612 
+'https://mirrors.aliyun.com/debian/pool/main/libs/libstaroffice/libstaroffice-0.0-0_0.0.7-1%2bb2_amd64.deb' libstaroffice-0.0-0_0.0.7-1+b2_amd64.deb 735280 MD5Sum:07f38264d533a50a661922a12b155446
+'https://mirrors.aliyun.com/debian/pool/main/libw/libwps/libwps-0.4-4_0.4.14-2%2bb2_amd64.deb' libwps-0.4-4_0.4.14-2+b2_amd64.deb 912788 MD5Sum:53a7666dd5ad997bdc5ace4115540579
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libreoffice-calc_26.8.3.1-0%2bdeb13u1_amd64.deb' libreoffice-calc_4%3a26.8.3.1-0+deb13u1_amd64.deb 8582684 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libreoffice-uiconfig-draw_26.8.3.1-0%2bdeb13u1_all.deb' libreoffice-uiconfig-draw_4%3a26.8.3.1-0+deb13u1_all.deb 126040 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libreoffice-uiconfig-impress_26.8.3.1-0%2bdeb13u1_all.deb' libreoffice-uiconfig-impress_4%3a26.8.3.1-0+deb13u1_all.deb 185424 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libv/libvisio/libvisio-0.1-1_0.1.7-1%2bdeb13u1_amd64.deb' libvisio-0.1-1_0.1.7-1+deb13u1_amd64.deb 316316 
+'https://mirrors.aliyun.com/debian/pool/main/libw/libwpd/libwpd-0.10-10_0.10.3-2%2bb2_amd64.deb' libwpd-0.10-10_0.10.3-2+b2_amd64.deb 262988 MD5Sum:5aa8a40e28397e15072ed514c62274af
+'https://mirrors.aliyun.com/debian/pool/main/libw/libwpg/libwpg-0.3-3_0.3.4-3%2bb2_amd64.deb' libwpg-0.3-3_0.3.4-3+b2_amd64.deb 81328 MD5Sum:72d0a207c906bec7bd1825a94143cfe9
+'https://mirrors.aliyun.com/debian/pool/main/libz/libzmf/libzmf-0.0-0_0.0.2-1%2bb9_amd64.deb' libzmf-0.0-0_0.0.2-1+b9_amd64.deb 86880 MD5Sum:6e1703c8d2e935e1ca6c7c273aeede5d
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libreoffice-draw_26.8.3.1-0%2bdeb13u1_amd64.deb' libreoffice-draw_4%3a26.8.3.1-0+deb13u1_amd64.deb 3120668 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libreoffice-impress_26.8.3.1-0%2bdeb13u1_amd64.deb' libreoffice-impress_4%3a26.8.3.1-0+deb13u1_amd64.deb 749256 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libreoffice-uiconfig-writer_26.8.3.1-0%2bdeb13u1_all.deb' libreoffice-uiconfig-writer_4%3a26.8.3.1-0+deb13u1_all.deb 297716 
+'https://mirrors.aliyun.com/debian-security/pool/updates/main/libr/libreoffice/libreoffice-writer_26.8.3.1-0%2bdeb13u1_amd64.deb' libreoffice-writer_4%3a26.8.3.1-0+deb13u1_amd64.deb 10090916 
+'https://mirrors.aliyun.com/debian/pool/main/t/tesseract/libtesseract5_5.5.0-1%2bb1_amd64.deb' libtesseract5_5.5.0-1+b1_amd64.deb 1416872 MD5Sum:12448eef2f7688e4f5e2eb26e68b6b9a
+'https://mirrors.aliyun.com/debian/pool/main/p/poppler/poppler-utils_25.03.0-5%2bdeb13u4_amd64.deb' poppler-utils_25.03.0-5+deb13u4_amd64.deb 213460 MD5Sum:2952807065a4fc499144cdc2bfd18a97
+'https://mirrors.aliyun.com/debian/pool/main/t/tesseract-lang/tesseract-ocr-eng_4.1.0-2_all.deb' tesseract-ocr-eng_1%3a4.1.0-2_all.deb 1593640 MD5Sum:496001dc0df6b4ebf7cb5c0560abe921
+'https://mirrors.aliyun.com/debian/pool/main/t/tesseract-lang/tesseract-ocr-osd_4.1.0-2_all.deb' tesseract-ocr-osd_1%3a4.1.0-2_all.deb 2992152 MD5Sum:575467104299f7beb8c1428eaac76d92
+'https://mirrors.aliyun.com/debian/pool/main/t/tesseract/tesseract-ocr_5.5.0-1%2bb1_amd64.deb' tesseract-ocr_5.5.0-1+b1_amd64.deb 438996 MD5Sum:80d12586bbfc940fe7aa61b1c787527a
+'https://mirrors.aliyun.com/debian/pool/main/t/tesseract-lang/tesseract-ocr-chi-sim_4.1.0-2_all.deb' tesseract-ocr-chi-sim_1%3a4.1.0-2_all.deb 1636436 MD5Sum:f071ed1122ce57cc50fa6d176f588ff7

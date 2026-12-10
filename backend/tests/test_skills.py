@@ -68,12 +68,12 @@ def actor(*permissions: str, superuser: bool = False) -> UserContext:
         username="skill-tester",
         display_name="Skill Tester",
         is_superuser=superuser,
-        roles=["admin"] if superuser else ["viewer"],
+        roles=["admin"] if superuser else ["user"],
         permissions=set(permissions),
     )
 
 
-ADMIN = actor(superuser=True)
+ADMIN = actor("*", superuser=True)
 
 
 def install_fixture(root: Path, name: str) -> Path:
@@ -303,7 +303,7 @@ async def test_enable_requires_existing_tools(db, tmp_path: Path) -> None:
     await add_tool(db, "risk_scan")
     enabled = await service.set_enabled(skill.id, True, ADMIN)
     assert enabled.enabled is True
-    # Resync keeps the operator's enabled decision.
+    # Resync keeps the user's enabled decision.
     assert (await service.sync(ADMIN))[0].enabled is True
 
     disabled = await service.set_enabled(skill.id, False, ADMIN)
@@ -595,24 +595,24 @@ async def test_skill_api_display_name(client: AsyncClient, admin: dict[str, str]
     ] == "bank_transaction_audit"
 
 
-async def test_skill_api_requires_write_permission(
+async def test_skill_api_denies_user_role(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    username = f"skill-dev-{uuid4().hex[:8]}"
+    username = f"skill-user-{uuid4().hex[:8]}"
     response = await client.post(
         f"{API_PREFIX}/users",
         headers=admin,
         json={
             "username": username,
-            "password": "developer-pass-123",
-            "role_names": ["developer"],
+            "password": "user-pass-123",
+            "role_names": ["user"],
         },
     )
     assert response.status_code == 201, response.text
-    headers = await _login(client, username, "developer-pass-123")
+    headers = await _login(client, username, "user-pass-123")
 
-    # Developers can read skills but cannot sync, toggle, or rename them.
-    assert (await client.get(SKILLS_API, headers=headers)).status_code == 200
+    # Plain users have no Skill permission at all: read, sync and rename fail.
+    assert (await client.get(SKILLS_API, headers=headers)).status_code == 403
     assert (await client.post(f"{SKILLS_API}/sync", headers=headers)).status_code == 403
     assert (await client.post(f"{SKILLS_API}/sync", headers=admin)).status_code == 200
     skills = (await client.get(SKILLS_API, headers=admin)).json()

@@ -26,8 +26,10 @@ from app.modules.jobs.outbox import (
 )
 from app.modules.knowledge.ingestion import DocumentIngestor, IngestionOutcome
 from app.modules.knowledge.ingestion_vision import VisionMarkdownExtractor
+from app.modules.knowledge.models import DocumentChunk
 from app.modules.knowledge.storage_models import UserStoredObject
 from app.modules.knowledge.storage_service import UserObjectStore
+from app.modules.retrieval.indexer import KnowledgeIndexer
 
 logger = get_logger(__name__)
 
@@ -103,6 +105,18 @@ async def enqueue_index(
 def _version(ctx: JobContext) -> int:
     value = ctx.payload.get("version") or ctx.payload.get("target_version") or 1
     return max(1, int(value))
+
+
+def _optional_version(ctx: JobContext) -> int | None:
+    """payload version for a version-scoped delete; ``None`` means all versions."""
+
+    value = ctx.payload.get("version")
+    if value is None:
+        value = ctx.payload.get("target_version")
+    if value is None or value == "":
+        return None
+    version = int(value)
+    return version if version > 0 else None
 
 
 def _document_id(ctx: JobContext) -> str:
@@ -208,11 +222,49 @@ async def handle_document_index(ctx: JobContext) -> dict[str, Any]:
 
 async def handle_index_delete(ctx: JobContext) -> dict[str, Any]:
     ctx.raise_if_stopped()
+    document_id = _document_id(ctx)
+    version = _optional_version(ctx)
     async with ctx.session_factory() as db:
-        deleted = await DocumentIngestor(db).delete_version_index(
-            _document_id(ctx), _version(ctx)
+        # Qdrant first: a failure leaves SQL chunks in place and the job retries;
+        # a retry repeats the Qdrant filter delete (idempotent) before SQL.
+        vector = await KnowledgeIndexer(db).delete_document_points(
+            document_id, version=version
         )
-    return {"status": "deleted", "deleted_chunks": deleted}
+        ingestor = DocumentIngestor(db)
+        deleted = await _delete_sql_versions(db, ingestor, document_id, version)
+    result: dict[str, Any] = {
+        "status": "deleted" if vector.get("deleted") else "skipped",
+        "document_id": document_id,
+        "version": version,
+        "deleted_chunks": deleted,
+        "qdrant": vector,
+    }
+    if not vector.get("deleted"):
+        result["reason"] = vector.get("reason", "")
+    return result
+
+
+async def _delete_sql_versions(
+    db: AsyncSession,
+    ingestor: DocumentIngestor,
+    document_id: str,
+    version: int | None,
+) -> int:
+    if version is not None:
+        return await ingestor.delete_version_index(document_id, version)
+    versions = list(
+        (
+            await db.scalars(
+                select(DocumentChunk.version)
+                .where(DocumentChunk.document_id == document_id)
+                .distinct()
+            )
+        ).all()
+    )
+    deleted = 0
+    for item in versions:
+        deleted += await ingestor.delete_version_index(document_id, int(item))
+    return deleted
 
 
 async def handle_storage_cleanup(ctx: JobContext) -> dict[str, Any]:

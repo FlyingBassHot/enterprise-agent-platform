@@ -56,6 +56,8 @@ async def test_available_models_filters_unusable_configs(
     items = response.json()
     ids = {item["id"] for item in items}
     assert usable["id"] in ids
+    usable_item = next(item for item in items if item["id"] == usable["id"])
+    assert usable_item["provider_name"] == "available-provider"
     assert "disabled-model" not in {item["name"] for item in items}
     assert "no-tools-model" not in {item["name"] for item in items}
     assert all("api_key" not in item for item in items)

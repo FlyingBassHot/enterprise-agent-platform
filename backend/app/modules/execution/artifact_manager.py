@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_settings
 from app.core.contracts import ToolContext
-from app.core.exceptions import PermissionDeniedError, ToolError
+from app.core.exceptions import ToolError
 from app.core.ids import new_id
 from app.core.logging import get_logger
 from app.infrastructure.database.session import get_session_factory
@@ -203,8 +203,16 @@ class ArtifactManager:
             execution = await db.get(AgentExecution, ctx.execution_id)
             if execution is None:
                 raise ToolError("执行记录不存在，无法创建文件")
-            if not ctx.user.is_superuser and execution.user_id != ctx.user.user_id:
-                raise PermissionDeniedError("No access to this execution")
+            if execution.user_id != ctx.user.user_id:
+                from app.modules.permission.service import PermissionService
+
+                await PermissionService(db).require_resource_access(
+                    ctx.user,
+                    resource_type="execution",
+                    resource_id=execution.id,
+                    action="write",
+                    owner_id=execution.user_id,
+                )
             execution_id = execution.id
             repo = ExecutionRepository(db)
             existing = None

@@ -32,11 +32,17 @@ from tests.test_runtime import (
 API = "/api/v1"
 
 
-async def published_agent_id(client: AsyncClient, admin: dict[str, str]) -> str:
+async def published_agent_id(
+    client: AsyncClient, admin: dict[str, str], **config_overrides
+) -> str:
     config_id = await create_model_config(client, admin)
     bundle = await create_prompt(client, admin)
     agent = await create_agent(
-        client, admin, config_id=config_id, prompt_id=bundle["prompt"]["id"]
+        client,
+        admin,
+        config_id=config_id,
+        prompt_id=bundle["prompt"]["id"],
+        **config_overrides,
     )
     published = await client.post(f"{API}/agents/{agent['id']}/publish", headers=admin)
     assert published.status_code == 200, published.text
@@ -196,20 +202,20 @@ async def _create_execution(
     return response.json()
 
 
-async def _create_viewer(client: AsyncClient, admin: dict[str, str]) -> dict[str, str]:
-    username = f"viewer_{uuid.uuid4().hex[:8]}"
+async def _create_member(client: AsyncClient, admin: dict[str, str]) -> dict[str, str]:
+    username = f"member_{uuid.uuid4().hex[:8]}"
     response = await client.post(
         f"{API}/users",
         headers=admin,
         json={
             "username": username,
-            "password": "viewer-pass-123",
-            "role_names": ["viewer"],
+            "password": "member-pass-123",
+            "role_names": ["user"],
         },
     )
     assert response.status_code == 201, response.text
     login = await client.post(
-        f"{API}/auth/login", json={"username": username, "password": "viewer-pass-123"}
+        f"{API}/auth/login", json={"username": username, "password": "member-pass-123"}
     )
     assert login.status_code == 200, login.text
     return {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -314,9 +320,9 @@ async def test_execution_compactions_are_persisted_and_scoped(
     assert entries[0]["boundary_index"] == 3
     assert entries[0]["tokens_after"] < entries[0]["tokens_before"]
 
-    viewer = await _create_viewer(client, admin)
+    member = await _create_member(client, admin)
     denied = await client.get(
-        f"{API}/executions/{execution['id']}/compactions", headers=viewer
+        f"{API}/executions/{execution['id']}/compactions", headers=member
     )
     assert denied.status_code == 403
 
@@ -438,9 +444,9 @@ async def test_artifact_upload_meta_and_download(
     )
     assert rejected.status_code == 422, rejected.text
 
-    viewer = await _create_viewer(client, admin)
+    member = await _create_member(client, admin)
     forbidden = await client.get(
-        f"{API}/artifacts/{artifact['id']}/meta", headers=viewer
+        f"{API}/artifacts/{artifact['id']}/meta", headers=member
     )
     assert forbidden.status_code == 403, forbidden.text
 
@@ -452,29 +458,31 @@ async def test_non_owner_cannot_read_execution(
     execution = await _create_execution(client, admin, input="owned by admin")
     await _wait_for_status(client, admin, execution["id"], {"completed"})
 
-    viewer = await _create_viewer(client, admin)
-    denied = await client.get(f"{API}/executions/{execution['id']}", headers=viewer)
+    member = await _create_member(client, admin)
+    denied = await client.get(f"{API}/executions/{execution['id']}", headers=member)
     assert denied.status_code == 403, denied.text
 
-    listed = await client.get(f"{API}/executions", headers=viewer)
+    listed = await client.get(f"{API}/executions", headers=member)
     assert listed.status_code == 200
     assert all(item["id"] != execution["id"] for item in listed.json())
 
     events = await client.get(
-        f"{API}/executions/{execution['id']}/events", headers=viewer
+        f"{API}/executions/{execution['id']}/events", headers=member
     )
     assert events.status_code == 403
 
 
 async def test_permission_checks_are_enforced(
-    client: AsyncClient, admin: dict[str, str], install_runtime
+    client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    install_runtime()
-    viewer = await _create_viewer(client, admin)
+    # A published agent requiring a permission the user role lacks is rejected
+    # for a plain user, even though the user holds executions:write.
+    agent_id = await published_agent_id(client, admin)
+    member = await _create_member(client, admin)
     response = await client.post(
         f"{API}/executions",
-        headers=viewer,
-        json={"agent_id": "agent-1", "input": "nope"},
+        headers=member,
+        json={"agent_id": agent_id, "input": "nope"},
     )
     assert response.status_code == 403, response.text
 
@@ -850,9 +858,10 @@ async def test_custom_conversation_title_is_not_overwritten(
     from app.modules.execution.repository import ExecutionRepository
 
     snapshot = make_snapshot()
+    owner = (await client.get(f"{API}/auth/me", headers=admin)).json()
     conversation = await ExecutionRepository(db).create_conversation(
         agent_id=snapshot.agent_id,
-        user_id="someone",
+        user_id=owner["id"],
         title="自定义标题",
     )
     await db.commit()

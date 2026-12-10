@@ -573,8 +573,19 @@ class _WorkflowExecutor:
                 raise PermissionError(
                     f"agent node {node.id} requires permissions: {', '.join(missing)}"
                 )
-        if snapshot.allowed_roles and not self.user.is_superuser:
-            if not set(snapshot.allowed_roles).intersection(self.user.roles):
+        if snapshot.allowed_roles:
+            # Same audience rule as AgentService.require_snapshot_access:
+            # admin/user are the only meaningful roles, an empty list means
+            # unrestricted, and retired role names fail closed to admins.
+            from app.modules.agent.service import AGENT_ALLOWED_ROLES
+
+            allowed = set(snapshot.allowed_roles)
+            if allowed - AGENT_ALLOWED_ROLES:
+                if "admin" not in self.user.roles:
+                    raise PermissionError(
+                        f"agent node {node.id} uses retired roles; only admins may run it"
+                    )
+            elif not allowed.intersection(self.user.roles):
                 raise PermissionError(
                     f"agent node {node.id} role is not allowed to run the agent"
                 )

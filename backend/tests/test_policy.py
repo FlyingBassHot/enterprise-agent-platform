@@ -94,6 +94,50 @@ def test_tool_access_decision_matrix() -> None:
         granted=False,
     ).code == "permission_denied"
 
+    denied = decide_tool_access(
+        enabled=True,
+        required_scopes=["audit:read"],
+        has_all_scopes=True,
+        granted=True,
+        denied=True,
+    )
+    assert denied.effect is PolicyEffect.DENY
+    assert denied.code == "tool_denied"
+
+
+def test_personal_workspace_file_writes_skip_high_risk_approval() -> None:
+    for name in ("platform_write_file", "platform_replace_in_file"):
+        allowed = decide_tool_call(
+            _descriptor(name=name, risk_level="high"),
+            bound=True,
+            personal_workspace=True,
+        )
+        assert allowed.effect is PolicyEffect.ALLOW, name
+
+    shared = decide_tool_call(
+        _descriptor(name="platform_write_file", risk_level="high"), bound=True
+    )
+    assert shared.effect is PolicyEffect.REQUIRE_APPROVAL
+    assert shared.code == "approval_required_risk"
+
+    personal_delete = decide_tool_call(
+        _descriptor(name="platform_delete_file", risk_level="high"),
+        bound=True,
+        personal_workspace=True,
+    )
+    assert personal_delete.effect is PolicyEffect.REQUIRE_APPROVAL
+    assert personal_delete.code == "approval_required_risk"
+
+
+def test_personal_workspace_does_not_waive_other_high_risk_tools() -> None:
+    decision = decide_tool_call(
+        _descriptor(name="platform_run_code", risk_level="high"),
+        bound=True,
+        personal_workspace=True,
+    )
+    assert decision.effect is PolicyEffect.REQUIRE_APPROVAL
+    assert decision.code == "approval_required_risk"
+
 
 def test_agent_policy_cannot_weaken_platform_floor() -> None:
     decision = decide_tool_approval(
@@ -128,7 +172,7 @@ async def test_tool_service_denies_missing_scope_with_structured_code(
     await db.commit()
 
     user = UserContext(
-        user_id="u-2", username="viewer", permissions={"tools:execute"}
+        user_id="u-2", username="viewer", permissions=set()
     )
     result = await ToolService(db).execute(
         ToolInvocation(tool_name="guarded", arguments={}, user_id="u-2"), user

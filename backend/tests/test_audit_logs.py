@@ -24,14 +24,20 @@ from app.modules.audit_log.router import router as audit_router
 from app.modules.audit_log.schemas import AuditLogOut
 from app.modules.audit_log.service import MAX_DETAILS_CHARS, MAX_LIMIT, AuditService
 
-ADMIN = UserContext(user_id="admin-1", username="admin", is_superuser=True)
-DEVELOPER = UserContext(
-    user_id="dev-1",
-    username="developer",
-    roles=["developer"],
+ADMIN = UserContext(
+    user_id="admin-1",
+    username="admin",
+    is_superuser=True,
+    roles=["admin"],
+    permissions={"audit:logs:read"},
+)
+MEMBER = UserContext(
+    user_id="member-1",
+    username="member",
+    roles=["user"],
     permissions={"agents:read", "agents:write", "audit:read"},
 )
-VIEWER = UserContext(user_id="viewer-1", username="viewer", roles=["viewer"])
+OTHER = UserContext(user_id="other-1", username="other", roles=["user"])
 
 
 @pytest.fixture(autouse=True)
@@ -319,7 +325,7 @@ async def test_read_requires_audit_logs_permission(db: Any) -> None:
     out = await AuditService(db).record(action="test.permissions")
     service = AuditService(db)
 
-    for actor in (VIEWER, DEVELOPER):
+    for actor in (MEMBER, OTHER):
         with pytest.raises(PermissionDeniedError):
             await service.list_logs(actor)
         with pytest.raises(PermissionDeniedError):
@@ -379,10 +385,10 @@ async def test_api_list_and_get_masks_secrets(db: Any) -> None:
         assert (await http.get("/api/v1/audit-logs", params={"result": "maybe"})).status_code == 422
 
 
-async def test_api_forbidden_for_developer_and_viewer(db: Any) -> None:
+async def test_api_forbidden_for_non_admin(db: Any) -> None:
     seeded = await AuditService(db).record(action="test.api_forbidden")
 
-    for actor in (DEVELOPER, VIEWER):
+    for actor in (MEMBER, OTHER):
         async with _client(_audit_app(actor)) as http:
             listed = await http.get("/api/v1/audit-logs")
             assert listed.status_code == 403

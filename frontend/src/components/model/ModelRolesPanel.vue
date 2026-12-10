@@ -36,9 +36,57 @@ const ROLE_HINTS: Record<string, string> = {
 interface RoleDraft {
   configId: string
   enabled: boolean
-  embeddingDimensions: number | null
-  maxInputTokens: number | null
-  batchSize: number | null
+  embeddingDimensions: number | string | null
+  maxInputTokens: number | string | null
+  batchSize: number | string | null
+}
+
+// Only the embedding role consumes these parameters (retrieval/roles.py);
+// other roles take their context limits from the model config capabilities.
+const EMBEDDING_DIMENSION_OPTIONS = [512, 768, 1024, 1536, 2048, 3072, 4096]
+const MAX_INPUT_TOKEN_OPTIONS = [2048, 4096, 8192, 16384, 32768]
+const BATCH_SIZE_OPTIONS = [8, 16, 32, 64, 128]
+const DEFAULT_EMBEDDING_DIMENSION = 1536
+const DEFAULT_MAX_INPUT_TOKENS = 8192
+const DEFAULT_BATCH_SIZE = 32
+const DIMENSION_BY_MODEL: Array<[string, number]> = [
+  ['text-embedding-3-large', 3072],
+  ['text-embedding-3-small', 1536],
+  ['qwen3-embedding-8b', 4096],
+  ['qwen3-embedding-4b', 2560],
+  ['qwen3-embedding-0.6b', 1024],
+  ['bge-m3', 1024],
+  ['bge-large', 1024],
+  ['nomic-embed', 768],
+  ['gemini-embedding', 3072],
+]
+
+function positiveInt(value: number | string | null | undefined): number | null {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : null
+}
+
+function numericOptions(base: number[], current: number | string | null): number[] {
+  const options = [...base]
+  const value = positiveInt(current)
+  if (value !== null && !options.includes(value)) options.push(value)
+  return options.sort((a, b) => a - b)
+}
+
+function recommendedDimension(configId: string): number {
+  const config = configs.value.find((item) => item.id === configId)
+  if (!config) return DEFAULT_EMBEDDING_DIMENSION
+  const sources = [
+    config.extra as Record<string, unknown>,
+    config.capabilities as unknown as Record<string, unknown>,
+  ]
+  for (const source of sources) {
+    const declared = positiveInt(source?.embedding_dimensions as number | undefined)
+    if (declared !== null) return declared
+  }
+  const name = `${config.model_name} ${config.name}`.toLowerCase()
+  const matched = DIMENSION_BY_MODEL.find(([needle]) => name.includes(needle))
+  return matched ? matched[1] : DEFAULT_EMBEDDING_DIMENSION
 }
 
 const roles = ref<ModelRoleInfo[]>([])
@@ -86,13 +134,26 @@ function emptyConfigLabel(role: ModelRoleInfo): string {
 }
 
 function initDraft(role: ModelRoleInfo) {
+  const embedding = role.role === 'embedding'
   drafts[role.role] = {
     configId: role.direct_config_id || '',
     enabled: role.enabled,
-    embeddingDimensions: role.embedding_dimensions,
-    maxInputTokens: role.max_input_tokens,
-    batchSize: role.batch_size,
+    embeddingDimensions: embedding
+      ? positiveInt(role.embedding_dimensions) ??
+        recommendedDimension(role.direct_config_id || '')
+      : null,
+    maxInputTokens: embedding
+      ? positiveInt(role.max_input_tokens) ?? DEFAULT_MAX_INPUT_TOKENS
+      : null,
+    batchSize: embedding
+      ? positiveInt(role.batch_size) ?? DEFAULT_BATCH_SIZE
+      : null,
   }
+}
+
+function onConfigChange(role: ModelRoleInfo) {
+  if (role.role !== 'embedding') return
+  draftFor(role).embeddingDimensions = recommendedDimension(draftFor(role).configId)
 }
 
 function draftFor(role: ModelRoleInfo): RoleDraft {
@@ -100,14 +161,28 @@ function draftFor(role: ModelRoleInfo): RoleDraft {
   return drafts[role.role]
 }
 
+function sameNumber(
+  value: number | string | null,
+  server: number | null,
+  fallback = 0,
+): boolean {
+  return (positiveInt(value) ?? 0) === (server ?? fallback)
+}
+
 function isDirty(role: ModelRoleInfo): boolean {
   const draft = draftFor(role)
+  if (role.role !== 'embedding') {
+    return (
+      draft.configId !== (role.direct_config_id || '') ||
+      draft.enabled !== role.enabled
+    )
+  }
   return (
     draft.configId !== (role.direct_config_id || '') ||
     draft.enabled !== role.enabled ||
-    draft.embeddingDimensions !== role.embedding_dimensions ||
-    draft.maxInputTokens !== role.max_input_tokens ||
-    draft.batchSize !== role.batch_size
+    !sameNumber(draft.embeddingDimensions, role.embedding_dimensions) ||
+    !sameNumber(draft.maxInputTokens, role.max_input_tokens, DEFAULT_MAX_INPUT_TOKENS) ||
+    !sameNumber(draft.batchSize, role.batch_size, DEFAULT_BATCH_SIZE)
   )
 }
 
@@ -141,13 +216,27 @@ async function save(role: ModelRoleInfo) {
   }
   savingRole.value = role.role
   try {
+    const embedding = role.role === 'embedding'
+    const dimension = embedding
+      ? positiveInt(draft.embeddingDimensions) ??
+        recommendedDimension(draft.configId)
+      : null
+    const maxInputTokens = embedding
+      ? positiveInt(draft.maxInputTokens) ?? DEFAULT_MAX_INPUT_TOKENS
+      : null
+    const batchSize = embedding
+      ? positiveInt(draft.batchSize) ?? DEFAULT_BATCH_SIZE
+      : null
     const updated = await modelRolesApi.set(role.role, {
       config_id: draft.configId || null,
       enabled: draft.enabled,
-      embedding_dimensions: draft.embeddingDimensions,
-      max_input_tokens: draft.maxInputTokens,
-      batch_size: draft.batchSize,
+      embedding_dimensions: dimension,
+      max_input_tokens: maxInputTokens,
+      batch_size: batchSize,
     })
+    draft.embeddingDimensions = dimension
+    draft.maxInputTokens = maxInputTokens
+    draft.batchSize = batchSize
     const index = roles.value.findIndex((item) => item.role === role.role)
     if (index >= 0) roles.value[index] = updated
     initDraft(updated)
@@ -237,111 +326,155 @@ onMounted(load)
       <el-button link type="primary" @click="load">重试</el-button>
     </el-alert>
 
-    <el-table v-loading="loading" :data="sortedRoles" row-key="role" class="role-table">
-      <el-table-column label="角色" width="130">
-        <template #default="{ row }">
-          <div class="role-name">
+    <div v-loading="loading" class="record-list">
+      <div v-for="row in sortedRoles" :key="row.role" class="record-row">
+        <div class="record-main">
+          <div class="record-title">
             <strong>{{ roleLabel(row) }}</strong>
             <el-tag v-if="row.optional" size="small" effect="plain" round>可选</el-tag>
-          </div>
-          <div class="muted role-key mono">{{ row.role }}</div>
-        </template>
-      </el-table-column>
-
-      <el-table-column label="绑定模型配置" min-width="260">
-        <template #default="{ row }">
-          <el-select
-            v-model="draftFor(row).configId"
-            clearable
-            filterable
-            :disabled="!canWrite"
-            :placeholder="emptyConfigLabel(row)"
-            class="config-select"
-          >
-            <el-option
-              v-if="isEmptyConfigAllowed(row)"
-              :label="emptyConfigLabel(row)"
-              value=""
-            />
-            <el-option
-              v-for="config in enabledConfigs"
-              :key="config.id"
-              :label="configLabel(config)"
-              :value="config.id"
-            />
-          </el-select>
-          <div class="muted role-hint">{{ roleHint(row) }}</div>
-          <div v-if="row.inherited_from" class="muted inherited">
-            继承自 {{ row.inherited_from }}：{{ row.config_name || '-' }}
-          </div>
-        </template>
-      </el-table-column>
-
-      <el-table-column label="状态" width="150">
-        <template #default="{ row }">
-          <el-tag
-            size="small"
-            effect="light"
-            round
-            :type="row.available ? 'success' : row.optional ? 'info' : 'danger'"
-          >
-            {{ row.available ? '可用' : row.optional ? '未启用' : '不可用' }}
-          </el-tag>
-          <div class="muted mono small">
-            {{ row.provider_type || '-' }} / {{ row.model_name || '-' }}
-          </div>
-          <div v-if="row.issues.length" class="issues">
-            <div v-for="issue in row.issues" :key="issue" class="issue">{{ issue }}</div>
-          </div>
-        </template>
-      </el-table-column>
-
-      <el-table-column label="参数" width="190">
-        <template #default="{ row }">
-          <div class="param-row">
-            <span class="muted">维度</span>
-            <el-input-number
-              v-model="draftFor(row).embeddingDimensions"
-              :min="1"
-              :max="65536"
-              :controls="false"
+            <span class="muted mono role-key">{{ row.role }}</span>
+            <el-tag
               size="small"
-              class="param-input"
-            />
+              effect="light"
+              round
+              :type="row.available ? 'success' : row.optional ? 'info' : 'danger'"
+            >
+              {{ row.available ? '可用' : row.optional ? '未启用' : '不可用' }}
+            </el-tag>
           </div>
-          <div class="param-row">
-            <span class="muted">输入上限</span>
-            <el-input-number
-              v-model="draftFor(row).maxInputTokens"
-              :min="1"
-              :max="10000000"
-              :controls="false"
-              size="small"
-              class="param-input"
-            />
-          </div>
-          <div class="param-row">
-            <span class="muted">批量</span>
-            <el-input-number
-              v-model="draftFor(row).batchSize"
-              :min="1"
-              :max="4096"
-              :controls="false"
-              size="small"
-              class="param-input"
-            />
-          </div>
-        </template>
-      </el-table-column>
 
-      <el-table-column label="启用" width="70">
-        <template #default="{ row }">
+          <div class="role-binding">
+            <el-select
+              v-model="draftFor(row).configId"
+              clearable
+              filterable
+              :disabled="!canWrite"
+              :placeholder="emptyConfigLabel(row)"
+              class="config-select"
+              @change="onConfigChange(row)"
+            >
+              <el-option
+                v-if="isEmptyConfigAllowed(row)"
+                :label="emptyConfigLabel(row)"
+                value=""
+              />
+              <el-option
+                v-for="config in enabledConfigs"
+                :key="config.id"
+                :label="configLabel(config)"
+                :value="config.id"
+              />
+            </el-select>
+            <div class="muted role-hint">{{ roleHint(row) }}</div>
+            <div v-if="row.inherited_from" class="muted inherited">
+              继承自 {{ row.inherited_from }}：{{ row.config_name || '-' }}
+            </div>
+          </div>
+
+          <div class="record-attrs">
+            <span class="record-attr">
+              <span class="muted">模型</span>
+              <span class="mono">{{ row.provider_type || '-' }} / {{ row.model_name || '-' }}</span>
+            </span>
+            <span v-if="row.issues.length" class="issue">{{ row.issues.join('；') }}</span>
+          </div>
+
+          <div v-if="row.role === 'embedding'" class="role-params">
+            <div class="param-row">
+              <span class="param-label muted">维度</span>
+              <el-select
+                v-model="draftFor(row).embeddingDimensions"
+                filterable
+                allow-create
+                default-first-option
+                :disabled="!canWrite"
+                size="small"
+                class="param-input"
+                placeholder="必填"
+              >
+                <el-option
+                  v-for="dim in numericOptions(
+                    EMBEDDING_DIMENSION_OPTIONS,
+                    draftFor(row).embeddingDimensions,
+                  )"
+                  :key="dim"
+                  :label="`${dim}`"
+                  :value="dim"
+                />
+              </el-select>
+              <span class="param-help muted">
+                向量维度，必须与模型实际输出一致；影响索引与查询向量是否兼容。
+              </span>
+            </div>
+            <div class="param-row">
+              <span class="param-label muted">输入上限</span>
+              <el-select
+                v-model="draftFor(row).maxInputTokens"
+                filterable
+                allow-create
+                default-first-option
+                :disabled="!canWrite"
+                size="small"
+                class="param-input"
+              >
+                <el-option
+                  v-for="tokens in numericOptions(
+                    MAX_INPUT_TOKEN_OPTIONS,
+                    draftFor(row).maxInputTokens,
+                  )"
+                  :key="tokens"
+                  :label="`${tokens} tokens`"
+                  :value="tokens"
+                />
+              </el-select>
+              <span class="param-help muted">
+                单条文本送模型前的 token 截断阈值（按 1 token ≈ 4 字符换算），防止超长报错和额外计费。
+              </span>
+            </div>
+            <div class="param-row">
+              <span class="param-label muted">批量</span>
+              <el-select
+                v-model="draftFor(row).batchSize"
+                filterable
+                allow-create
+                default-first-option
+                :disabled="!canWrite"
+                size="small"
+                class="param-input"
+              >
+                <el-option
+                  v-for="size in numericOptions(
+                    BATCH_SIZE_OPTIONS,
+                    draftFor(row).batchSize,
+                  )"
+                  :key="size"
+                  :label="`${size}`"
+                  :value="size"
+                />
+              </el-select>
+              <span class="param-help muted">
+                单次 /embeddings 请求携带的文本条数；越大越快，过大容易触发限流或超时。
+              </span>
+            </div>
+          </div>
+
+          <div v-if="probes[row.role]" class="probe-result">
+            <span :class="probes[row.role]?.ok ? 'ok' : 'fail'">
+              {{ probes[row.role]?.ok ? '连接成功' : '连接失败' }}
+            </span>
+            <span class="muted mono"> {{ probes[row.role]?.latency_ms }}ms</span>
+            <span v-if="probes[row.role]?.dimension" class="muted mono">
+              dim {{ probes[row.role]?.dimension }}
+            </span>
+            <span v-if="probes[row.role]?.message" class="muted probe-message">
+              {{ probes[row.role]?.message }}
+            </span>
+          </div>
+        </div>
+
+        <div class="record-actions role-actions">
+          <span class="muted">启用</span>
           <el-switch v-model="draftFor(row).enabled" :disabled="!canWrite" />
-        </template>
-      </el-table-column>
-
-      <el-table-column label="操作" width="170" fixed="right">
-        <template #default="{ row }">
           <el-button
             link
             type="primary"
@@ -361,21 +494,14 @@ onMounted(load)
           >
             测试
           </el-button>
-          <div v-if="probes[row.role]" class="probe-result">
-            <span :class="probes[row.role]?.ok ? 'ok' : 'fail'">
-              {{ probes[row.role]?.ok ? '连接成功' : '连接失败' }}
-            </span>
-            <span class="muted mono"> {{ probes[row.role]?.latency_ms }}ms</span>
-            <div v-if="probes[row.role]?.dimension" class="muted mono">
-              dim {{ probes[row.role]?.dimension }}
-            </div>
-            <div v-if="probes[row.role]?.message" class="muted probe-message">
-              {{ probes[row.role]?.message }}
-            </div>
-          </div>
-        </template>
-      </el-table-column>
-    </el-table>
+        </div>
+      </div>
+      <el-empty
+        v-if="!loading && !sortedRoles.length"
+        description="暂无模型角色"
+        :image-size="80"
+      />
+    </div>
 
     <div class="role-notes muted">
       <p>Chat 未绑定：回退到默认启用配置，保持既有部署兼容。</p>
@@ -412,15 +538,15 @@ onMounted(load)
   max-width: 720px;
 }
 
-.role-name {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
 .role-key {
   font-size: 11px;
+}
+
+.role-binding {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
 }
 
 .config-select {
@@ -437,35 +563,48 @@ onMounted(load)
   margin-top: 2px;
 }
 
-.small {
-  font-size: 11px;
-  margin-top: 2px;
-}
-
-.issues {
-  margin-top: 4px;
-}
-
 .issue {
   font-size: 11px;
   color: var(--danger);
   overflow-wrap: anywhere;
 }
 
-.param-row {
+.role-params {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
   gap: 6px;
+}
+
+.param-row {
+  display: grid;
+  grid-template-columns: 60px 140px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  margin: 0;
   font-size: 11.5px;
-  margin-bottom: 2px;
+}
+
+.param-label {
+  white-space: nowrap;
+}
+
+.param-help {
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .param-input {
-  width: 92px;
+  width: 140px;
+}
+
+.role-actions {
+  justify-content: flex-end;
 }
 
 .probe-result {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   margin-top: 4px;
   font-size: 11.5px;
 }

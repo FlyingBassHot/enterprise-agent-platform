@@ -20,6 +20,18 @@ from app.core.contracts import ToolDescriptor
 
 PLATFORM_APPROVAL_RISK_LEVELS = frozenset({"high", "critical"})
 
+# Basic file work inside a user's personal workspace is low risk: the root is
+# owned by the caller and the file tools cannot leave it. Deletion stays high
+# risk because it is irreversible.
+PERSONAL_WORKSPACE_LOW_RISK_TOOLS = frozenset(
+    {
+        "platform_list_files",
+        "platform_read_file",
+        "platform_write_file",
+        "platform_replace_in_file",
+    }
+)
+
 
 class PolicyEffect(StrEnum):
     ALLOW = "allow"
@@ -61,9 +73,19 @@ def decide_tool_access(
     required_scopes: Sequence[str],
     has_all_scopes: bool,
     granted: bool,
+    denied: bool = False,
 ) -> PolicyDecision:
+    """Tool access is open by default; only an explicit deny or scope blocks it.
+
+    There is no platform-wide "execute tools" permission: every authenticated
+    user may call any enabled tool bound to their Agent. Administrators narrow
+    that with a per-user tool denial, which always wins.
+    """
+
     if not enabled:
         return deny("tool_disabled", "工具已停用")
+    if denied:
+        return deny("tool_denied", "管理员已禁止该用户使用此工具")
     if not required_scopes or has_all_scopes or granted:
         return allow()
     return deny(
@@ -77,9 +99,12 @@ def decide_tool_approval(
     *,
     agent_approval_levels: Sequence[str] = (),
     platform_levels: Sequence[str] = tuple(PLATFORM_APPROVAL_RISK_LEVELS),
+    personal_workspace: bool = False,
 ) -> PolicyDecision:
     if descriptor.requires_approval:
         return require_approval("approval_required_tool", "工具声明需要人工审批")
+    if personal_workspace and descriptor.name in PERSONAL_WORKSPACE_LOW_RISK_TOOLS:
+        return allow("工具在个人工作区内执行，无需审批")
     if descriptor.risk_level in set(platform_levels):
         return require_approval(
             "approval_required_risk",
@@ -112,6 +137,7 @@ def decide_tool_call(
     bound: bool,
     access_allowed: bool = True,
     agent_approval_levels: Sequence[str] = (),
+    personal_workspace: bool = False,
 ) -> PolicyDecision:
     """Compose availability, access and approval into one verdict."""
 
@@ -123,10 +149,15 @@ def decide_tool_call(
         return deny("tool_not_bound", "工具未绑定到当前 Agent")
     if not access_allowed:
         return deny("permission_denied", "当前用户无权执行该工具")
-    return decide_tool_approval(descriptor, agent_approval_levels=agent_approval_levels)
+    return decide_tool_approval(
+        descriptor,
+        agent_approval_levels=agent_approval_levels,
+        personal_workspace=personal_workspace,
+    )
 
 
 __all__ = [
+    "PERSONAL_WORKSPACE_LOW_RISK_TOOLS",
     "PLATFORM_APPROVAL_RISK_LEVELS",
     "PolicyDecision",
     "PolicyEffect",

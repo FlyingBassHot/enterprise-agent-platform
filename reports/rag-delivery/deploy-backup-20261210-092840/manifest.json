@@ -1,0 +1,103 @@
+{
+  "captured_at": "2026-12-10T09:33:09+08:00",
+  "git": {
+    "head": "2f0c0349803c96fcd36c61746cd32cba55aed9a1",
+    "branch": "hil",
+    "dirty_tracked": 90,
+    "untracked": 23
+  },
+  "backend_image": {
+    "id": "sha256:0749a6398e467174148239cab7cb34b329de41a3cffc4adc7441cd9d84918cac",
+    "created": "2026-12-10T08:54:06.175346779+08:00",
+    "size": 1944759580,
+    "tags": [
+      "enterprise-agent-platform-backend:latest"
+    ],
+    "repo_digests": [
+      "enterprise-agent-platform-backend@sha256:0749a6398e467174148239cab7cb34b329de41a3cffc4adc7441cd9d84918cac"
+    ]
+  },
+  "backend_container": {
+    "id": "25c65b7dbdc9bba8133b02485171bc6e04df8c42aef1e806b52deddd546b15ea",
+    "image": "sha256:0749a6398e467174148239cab7cb34b329de41a3cffc4adc7441cd9d84918cac",
+    "started_at": "2026-12-10T00:54:28.12562095Z",
+    "health": "healthy",
+    "mounts": [
+      {
+        "type": "volume",
+        "name": "enterprise-agent-platform_platform-data",
+        "src": "/var/lib/docker/volumes/enterprise-agent-platform_platform-data/_data",
+        "dst": "/data",
+        "rw": true
+      },
+      {
+        "type": "bind",
+        "name": null,
+        "src": "/home/hil",
+        "dst": "/host-home",
+        "rw": true
+      }
+    ]
+  },
+  "database": {
+    "live_path": "/data/platform.db",
+    "backup": {
+      "bytes": 65470464,
+      "sha256": "4c6515971229e236533eb9851ffecdca29a644ed9f8151b5e4b1ef9c37cc0cb0"
+    },
+    "revision": "a1b2c3d4e5f7",
+    "quick_check": "ok",
+    "counts": {
+      "users": 2,
+      "agents": 10,
+      "conversations": 53,
+      "agent_executions": 150,
+      "messages": 289,
+      "knowledge_bases": 3,
+      "documents": 1,
+      "document_versions": 1,
+      "document_chunks": 7,
+      "user_memories": 92,
+      "artifacts": 22,
+      "audit_logs": 590,
+      "jobs": 74
+    }
+  },
+  "volumes": {
+    "platform-data": {
+      "bytes": 70839572,
+      "sha256": "ea505d99658b331d2ec1a91b66b94b8acb603fc466521e28cc1ceef2fc2129dc"
+    },
+    "qdrant-storage": {
+      "bytes": 1359595,
+      "sha256": "94bfddedb4a6d2b3260bc9437983e59d9aa3444b10347e612993dcdfdc91eba5"
+    }
+  },
+  "config": {
+    "env": {
+      "bytes": 188,
+      "sha256": "ca7295798290c8c22d04cc131a682057576bba9c0a9c421f86eb8e0fc82e7d1a"
+    },
+    "compose": {
+      "bytes": 5712,
+      "sha256": "55652158dbcf47a87afed68498a7ccd7cf6553231460c1372df60429b7ace0b1"
+    }
+  },
+  "qdrant": {
+    "image": "qdrant/qdrant:v1.12.4",
+    "image_id": "sha256:241edb9d7778327516ef218f8c74e1bd61b5ea42cd4f193cb8d0896199705636",
+    "aliases": {
+      "knowledge_chunks_v1": "knowledge_chunks_v1__g20261210010918_3e85d117",
+      "user_memories_v1": "user_memories_v1__g20261210011005_b64fbfa7"
+    },
+    "volume_files": 413
+  },
+  "rag_verify": {
+    "ok": true,
+    "migrate_ok": true,
+    "downgrade_ok": true,
+    "reupgrade_ok": null,
+    "backup_ok": true,
+    "source_unchanged": true
+  }
+}

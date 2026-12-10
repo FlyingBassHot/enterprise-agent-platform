@@ -15,6 +15,8 @@ export interface RoleInfo {
   created_at: string
 }
 
+export type UserRole = 'admin' | 'user'
+
 export interface UserInfo {
   id: string
   username: string
@@ -22,13 +24,33 @@ export interface UserInfo {
   display_name: string
   is_active: boolean
   is_superuser: boolean
-  role: string
+  role: UserRole
   status: string
   avatar: string
   storage_quota_bytes: number | null
   department_id: string | null
   roles: string[]
   created_at: string
+}
+
+export interface UserCreate {
+  username: string
+  password: string
+  display_name?: string
+  email?: string | null
+  role?: UserRole
+  avatar?: string
+  storage_quota_bytes?: number | null
+}
+
+export interface UserUpdate {
+  display_name?: string
+  email?: string | null
+  password?: string
+  role?: UserRole
+  is_active?: boolean
+  avatar?: string
+  storage_quota_bytes?: number | null
 }
 
 export interface ModelProvider {
@@ -132,6 +154,7 @@ export interface AvailableModel {
   name: string
   display_name: string
   provider_type: string
+  provider_name: string
   model_name: string
   is_default: boolean
   description: string
@@ -207,7 +230,8 @@ export interface AgentExecutionSettings {
 
 export interface AgentPermissionSettings {
   required_permissions: string[]
-  allowed_roles: string[]
+  /** Legacy field; the editor no longer writes it and always submits an empty list. */
+  allowed_roles?: string[]
 }
 
 export interface AgentConfig {
@@ -391,11 +415,18 @@ export interface ToolInfo {
   requires_approval: boolean
   enabled: boolean
   is_baseline: boolean
+  denied_user_ids: string[]
   config: Record<string, unknown>
   sensitive_fields: string[]
   created_by: string | null
   created_at: string
   updated_at: string
+}
+
+export interface ToolDenialUser {
+  user_id: string
+  username: string
+  display_name: string
 }
 
 export interface ToolTestResult {

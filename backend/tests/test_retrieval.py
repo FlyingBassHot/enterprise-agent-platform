@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
 from sqlalchemy import delete
 
 from app.core.config import get_settings
-from app.core.contracts import UserContext
+from app.core.contracts import RetrievalChunk, UserContext
 from app.core.exceptions import ConflictError, ValidationError
 from app.core.ids import new_id
 from app.infrastructure.database.session import get_session_factory
@@ -899,6 +900,83 @@ async def test_optional_reranker_role_and_heuristic_fallback(client, db) -> None
     assert isinstance(reranker, RoleReranker)
     assert reranker.api_key == "rerank-key"
     assert reranker.model == "bge-reranker"
+
+
+async def test_reranker_selects_dialect_from_config_extra(client, db) -> None:
+    import httpx
+
+    from app.core.security import encrypt_secret
+    from app.modules.model.models import ModelConfig, ModelProvider
+    from app.modules.model.rag_roles import RagRoleService
+    from app.modules.retrieval.roles import resolve_reranker
+
+    provider = ModelProvider(
+        id=new_id(),
+        name=f"dashscope-provider-{new_id()}",
+        provider_type="openai_compatible",
+        base_url="https://ws-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        api_key_encrypted=encrypt_secret("dashscope-key"),
+        enabled=True,
+    )
+    db.add(provider)
+    await db.flush()
+    native = ModelConfig(
+        id=new_id(),
+        name=f"dashscope-rerank-{new_id()}",
+        provider_id=provider.id,
+        model_name="qwen3.7-text-rerank",
+        enabled=True,
+        extra={"rerank_style": "dashscope"},
+        capabilities={},
+    )
+    db.add(native)
+    await db.flush()
+    await RagRoleService(db).set_role("reranker", config_id=native.id)
+
+    reranker = await resolve_reranker(db, _settings("dashscope-rerank"))
+    assert reranker is not None
+    assert reranker.style == "dashscope"
+
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["body"] = json.loads(request.content.decode())
+        return httpx.Response(
+            200,
+            json={
+                "output": {
+                    "results": [
+                        {"index": 1, "relevance_score": 0.9},
+                        {"index": 0, "relevance_score": 0.2},
+                    ]
+                }
+            },
+        )
+
+    reranker.transport = httpx.MockTransport(handler)
+    chunks = [
+        RetrievalChunk(
+            chunk_id=chunk_id,
+            document_id="doc",
+            document_title="doc.txt",
+            knowledge_base_id="kb",
+            content=chunk_id,
+        )
+        for chunk_id in ("low", "high")
+    ]
+    ranked = await reranker.rerank("query", chunks, top_k=2)
+    assert seen["url"] == (
+        "https://ws-demo.cn-beijing.maas.aliyuncs.com"
+        "/api/v1/services/rerank/text-rerank/text-rerank"
+    )
+    assert seen["body"] == {
+        "model": "qwen3.7-text-rerank",
+        "input": {"query": "query", "documents": ["low", "high"]},
+        "parameters": {"top_n": 2, "return_documents": False},
+    }
+    assert [chunk.chunk_id for chunk in ranked] == ["high", "low"]
+    assert ranked[0].score == pytest.approx(0.9)
 
 
 # ---------------------------------------------------------------------------

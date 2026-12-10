@@ -207,15 +207,17 @@ class UserContext(BaseModel):
     username: str
     display_name: str = ""
     is_superuser: bool = False
+    # Exactly one of "admin" or "user"; kept as a list for consumers that
+    # still read the role collection.
     roles: list[str] = Field(default_factory=list)
     permissions: set[str] = Field(default_factory=set)
-    role: str = "user"
+    role: Literal["admin", "user"] = "user"
     storage_quota_bytes: int | None = None
     department_id: str | None = None
     tenant_id: str = "default"
 
     def has(self, permission: str) -> bool:
-        return self.is_superuser or permission in self.permissions or "*" in self.permissions
+        return permission in self.permissions or "*" in self.permissions
 
 
 # ---------------------------------------------------------------------------
@@ -345,6 +347,9 @@ class ToolContext(BaseModel):
     tool_call_id: str | None = None
     workspace_path: str | None = None
     workspace_writable: bool = False
+    workspace_id: str | None = None
+    workspace_personal: bool = False
+    workspace_owner_id: str | None = None
 
 
 class ArtifactInfo(BaseModel):

@@ -3,7 +3,11 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.modules.workspace.models import AgentFileRoot, FileRoot
+from app.modules.workspace.models import (
+    FILE_ROOT_KIND_PERSONAL,
+    AgentFileRoot,
+    FileRoot,
+)
 
 
 class WorkspaceRepository:
@@ -21,6 +25,17 @@ class WorkspaceRepository:
     async def get_root_by_storage_path(self, storage_path: str) -> FileRoot | None:
         return await self.db.scalar(
             select(FileRoot).where(FileRoot.storage_path == storage_path)
+        )
+
+    async def get_personal_root(self, owner_id: str) -> FileRoot | None:
+        return await self.db.scalar(
+            select(FileRoot)
+            .where(
+                FileRoot.owner_id == owner_id,
+                FileRoot.kind == FILE_ROOT_KIND_PERSONAL,
+            )
+            .order_by(FileRoot.created_at)
+            .limit(1)
         )
 
     async def list_roots(self) -> list[FileRoot]:

@@ -42,6 +42,7 @@ export interface AvailableModel {
   name: string
   display_name: string
   provider_type: string
+  provider_name: string
   model_name: string
   is_default: boolean
   description: string
@@ -248,6 +249,7 @@ export interface AgentSuggestion {
 export type MemoryKind = 'fact' | 'preference' | 'goal' | 'profile'
 
 export type MemoryScope = 'user' | 'workspace' | 'agent'
+export type MemoryStatus = 'active' | 'conflicted' | 'archived' | 'deleted'
 
 export interface MemoryDetail extends MemoryInfo {
   content_version?: number | null
@@ -318,6 +320,7 @@ export interface MemoryListParams {
   query?: string
   kind?: MemoryKind | ''
   scope?: MemoryScope | ''
+  status?: MemoryStatus | ''
   workspace_id?: string
   agent_id?: string
   offset?: number

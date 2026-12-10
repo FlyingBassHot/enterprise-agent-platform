@@ -24,6 +24,7 @@ import type {
   ResolvedPrompt,
   RoleInfo,
   ToolInfo,
+  ToolDenialUser,
   ToolTestResult,
   ExecutionInfo,
   ExecutionDetail,
@@ -64,7 +65,9 @@ import type {
   WorkflowValidation,
   WorkflowVersionInfo,
   ToolCallRecord,
+  UserCreate,
   UserInfo,
+  UserUpdate,
   WorkspaceAgentInfo,
   FileRootAccess,
   FileRootEntry,
@@ -195,15 +198,11 @@ export const modelRolesApi = {
 
 export const usersApi = {
   list: () => client.get<UserInfo[]>('/users').then((r) => r.data),
-  create: (payload: Record<string, unknown>) =>
+  create: (payload: UserCreate) =>
     client.post<UserInfo>('/users', payload).then((r) => r.data),
-  update: (id: string, payload: Record<string, unknown>) =>
+  update: (id: string, payload: UserUpdate) =>
     client.patch<UserInfo>(`/users/${id}`, payload).then((r) => r.data),
   roles: () => client.get<RoleInfo[]>('/roles').then((r) => r.data),
-  createRole: (payload: Record<string, unknown>) =>
-    client.post<RoleInfo>('/roles', payload).then((r) => r.data),
-  updateRole: (id: string, payload: Record<string, unknown>) =>
-    client.patch<RoleInfo>(`/roles/${id}`, payload).then((r) => r.data),
   permissions: () => client.get<PermissionInfo[]>('/permissions').then((r) => r.data),
 }
 
@@ -219,6 +218,12 @@ export const toolsApi = {
     client.post<ToolTestResult>(`/tools/${id}/test`, payload).then((r) => r.data),
   enable: (id: string) => client.post<ToolInfo>(`/tools/${id}/enable`).then((r) => r.data),
   disable: (id: string) => client.post<ToolInfo>(`/tools/${id}/disable`).then((r) => r.data),
+  denials: (id: string) =>
+    client.get<ToolDenialUser[]>(`/tools/${id}/denials`).then((r) => r.data),
+  setDenials: (id: string, userIds: string[]) =>
+    client
+      .put<ToolDenialUser[]>(`/tools/${id}/denials`, { user_ids: userIds })
+      .then((r) => r.data),
 }
 
 export const executionsApi = {

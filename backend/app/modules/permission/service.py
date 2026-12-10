@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
 from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,9 +21,7 @@ from app.modules.permission.schemas import (
     AccessPolicyOut,
     AccessPolicyUpdate,
     PermissionOut,
-    RoleCreate,
     RoleOut,
-    RoleUpdate,
     UserCreate,
     UserOut,
     UserUpdate,
@@ -40,7 +37,6 @@ SYSTEM_PERMISSIONS: list[tuple[str, str, str]] = [
     ("models:write", "编辑模型配置", "model"),
     ("tools:read", "查看工具", "tool"),
     ("tools:write", "编辑工具", "tool"),
-    ("tools:execute", "执行工具", "tool"),
     ("tools:admin", "工具安全策略管理", "tool"),
     ("executions:read", "查看执行记录", "execution"),
     ("executions:write", "创建/取消执行", "execution"),
@@ -56,6 +52,8 @@ SYSTEM_PERMISSIONS: list[tuple[str, str, str]] = [
     ("knowledge:write", "管理知识库与文档", "knowledge"),
     ("knowledge:read_all", "管理员读取他人知识库正文", "knowledge"),
     ("knowledge:write_all", "管理员写入他人知识库", "knowledge"),
+    ("memory:read_all", "管理员读取他人长期记忆", "memory"),
+    ("memory:write_all", "管理员写入他人长期记忆", "memory"),
     ("skills:read", "查看 Skill", "skill"),
     ("skills:write", "同步与启停 Skill", "skill"),
     ("workflows:read", "查看工作流", "workflow"),
@@ -66,7 +64,9 @@ SYSTEM_PERMISSIONS: list[tuple[str, str, str]] = [
 
 # Cross-user writes are never granted implicitly: an administrator must be
 # explicitly granted these on top of the read-all default.
-ADMIN_DENIED_PERMISSIONS: frozenset[str] = frozenset({"knowledge:write_all"})
+ADMIN_DENIED_PERMISSIONS: frozenset[str] = frozenset(
+    {"knowledge:write_all", "memory:write_all"}
+)
 
 _BOOTSTRAP_LOCKS: dict[int, asyncio.Lock] = {}
 
@@ -75,75 +75,35 @@ def _bootstrap_lock() -> asyncio.Lock:
     loop = asyncio.get_running_loop()
     return _BOOTSTRAP_LOCKS.setdefault(id(loop), asyncio.Lock())
 
-ROLE_PERMISSIONS: dict[str, set[str] | None] = {
-    "admin": None,  # all permissions except ADMIN_DENIED_PERMISSIONS
+ROLE_PERMISSIONS: dict[str, set[str]] = {
+    "admin": {code for code, _name, _resource in SYSTEM_PERMISSIONS}
+    - ADMIN_DENIED_PERMISSIONS,
     "user": {
         "executions:read",
         "executions:write",
         "approvals:read",
+        "approvals:write",
         "knowledge:read",
         "knowledge:write",
-    },
-    "developer": {
-        "agents:read",
-        "agents:write",
-        "agents:publish",
-        "prompts:read",
-        "prompts:write",
-        "models:read",
-        "models:write",
-        "tools:read",
-        "tools:write",
-        "tools:execute",
-        "executions:read",
-        "executions:write",
-        "approvals:read",
-        "approvals:write",
-        "dashboard:read",
-        "audit:read",
-        "knowledge:read",
-        "knowledge:write",
-        "skills:read",
-        "workflows:read",
-        "workflows:write",
-        "workflows:publish",
-    },
-    "viewer": {
-        "agents:read",
-        "prompts:read",
-        "models:read",
-        "tools:read",
-        "executions:read",
-        "approvals:read",
-        "dashboard:read",
-        "audit:read",
-        "knowledge:read",
-        "skills:read",
-        "workflows:read",
-    },
-    "operator": {
-        "agents:read",
-        "executions:read",
-        "executions:write",
-        "tools:read",
-        "tools:execute",
-        "approvals:read",
-        "dashboard:read",
-        "audit:read",
-        "knowledge:read",
-        "skills:read",
-        "workflows:read",
-    },
-    "approver": {
-        "agents:read",
-        "executions:read",
-        "approvals:read",
-        "approvals:write",
-        "approvals:read_all",
-        "dashboard:read",
-        "audit:read",
     },
 }
+
+ROLE_DESCRIPTIONS: dict[str, str] = {
+    "admin": "平台管理员",
+    "user": "普通用户",
+}
+
+
+def role_permissions(role: str) -> set[str]:
+    """Fixed permission set for one of the two supported roles."""
+
+    return set(ROLE_PERMISSIONS.get(role, set()))
+
+
+def effective_role(user: User) -> str:
+    """Collapse the legacy superuser flag onto the single stored role."""
+
+    return "admin" if user.is_superuser or user.role == "admin" else "user"
 
 
 class PermissionService:
@@ -155,37 +115,41 @@ class PermissionService:
         await self._upsert_permissions()
         existing_roles = {role.name: role for role in await self.repo.list_roles()}
         all_permissions = {p.code: p for p in await self.repo.list_permissions()}
-        for role_name, permission_codes in ROLE_PERMISSIONS.items():
+        for role_name in ROLE_PERMISSIONS:
             role = existing_roles.get(role_name)
             if role is None:
                 role = Role(
                     name=role_name,
-                    description={
-                        "admin": "平台管理员",
-                        "user": "普通用户",
-                        "developer": "Agent 开发者",
-                        "viewer": "只读用户",
-                        "operator": "业务操作员（运行 Agent）",
-                        "approver": "审批人（可处理他人审批）",
-                    }[role_name],
+                    description=ROLE_DESCRIPTIONS[role_name],
                     is_system=True,
                 )
                 self.db.add(role)
                 await self.db.flush()
-            if permission_codes is None:
-                codes = set(all_permissions) - (
-                    ADMIN_DENIED_PERMISSIONS if role_name == "admin" else set()
-                )
             else:
-                codes = permission_codes
-            if role_name in {"admin", "user"} or role_name not in existing_roles:
-                await self.repo.set_role_permissions(
-                    role.id, [all_permissions[code].id for code in codes if code in all_permissions]
-                )
+                role.description = ROLE_DESCRIPTIONS[role_name]
+                role.is_system = True
+            codes = role_permissions(role_name)
+            # A deliberate cross-user write grant is an operator decision, not a
+            # default: keep the links already stored on the system role so a
+            # restart does not silently revoke them. Only the two known codes
+            # survive, and only while they exist in the catalogue above.
+            explicit = set(await self.repo.role_permission_codes(role.id))
+            codes |= explicit & ADMIN_DENIED_PERMISSIONS
+            await self.repo.set_role_permissions(
+                role.id,
+                [all_permissions[code].id for code in codes if code in all_permissions],
+            )
         await self.db.commit()
 
     async def _upsert_permissions(self) -> None:
-        existing = {p.code for p in await self.repo.list_permissions()}
+        known = {code for code, _name, _resource in SYSTEM_PERMISSIONS}
+        rows = await self.repo.list_permissions()
+        # Permissions that left the code-owned catalogue must disappear from the
+        # database as well, otherwise old role links keep granting dead codes.
+        stale = [permission.id for permission in rows if permission.code not in known]
+        if stale:
+            await self.repo.delete_permissions_by_ids(stale)
+        existing = {permission.code for permission in rows if permission.code in known}
         for code, name, resource_type in SYSTEM_PERMISSIONS:
             if code not in existing:
                 self.db.add(
@@ -206,9 +170,6 @@ class PermissionService:
             if await self.repo.count_users() > 0:
                 raise ConflictError("Platform already initialized")
             await self.ensure_seed()
-            admin_role = await self.repo.get_role_by_name("admin")
-            if admin_role is None:
-                raise ConflictError("Admin role is not initialized")
             user = User(
                 username=username,
                 password_hash=hash_password(password),
@@ -219,9 +180,9 @@ class PermissionService:
             )
             self.db.add(user)
             await self.db.flush()
-            await self.repo.set_user_roles(user.id, [admin_role.id])
             await self.db.commit()
             await self._provision_personal_knowledge(user)
+            await self._provision_personal_root(user)
             return await self._user_out(user)
 
     async def authenticate(self, username: str, password: str) -> User:
@@ -241,20 +202,36 @@ class PermissionService:
         token = create_access_token(user.id, {"username": user.username})
         return token, settings.access_token_ttl_minutes * 60
 
+    async def _explicit_cross_user_grants(self, role: str) -> set[str]:
+        """Stored cross-user write links, restricted to the two gated codes.
+
+        Everything else stays code-owned so a stale database row can never widen
+        a role; these two are the only permissions an operator may grant beyond
+        the default set, and only on the role the user actually holds.
+        """
+
+        role_row = await self.repo.get_role_by_name(role)
+        if role_row is None:
+            return set()
+        stored = set(await self.repo.role_permission_codes(role_row.id))
+        return stored & ADMIN_DENIED_PERMISSIONS
+
     async def load_context(self, user_id: str) -> UserContext:
         user = await self.repo.get_user(user_id)
         if user is None or not user.is_active:
             raise AuthenticationError("User not found or disabled")
-        role_names = await self.repo.user_role_names(user.id)
-        permissions = await self.repo.user_permission_codes(user.id)
+        role = effective_role(user)
+        permissions = role_permissions(role) | await self._explicit_cross_user_grants(
+            role
+        )
         return UserContext(
             user_id=user.id,
             username=user.username,
             display_name=user.display_name,
-            is_superuser=user.is_superuser,
-            roles=role_names,
+            is_superuser=role == "admin",
+            roles=[role],
             permissions=permissions,
-            role="admin" if user.is_superuser else (user.role or "user"),
+            role=role,
             storage_quota_bytes=user.storage_quota_bytes,
             department_id=user.department_id,
             tenant_id=user.tenant_id,
@@ -264,21 +241,21 @@ class PermissionService:
         return await self._user_out(user)
 
     async def _user_out(self, user: User) -> UserOut:
-        role_names = await self.repo.user_role_names(user.id)
+        role = effective_role(user)
         return UserOut(
             id=user.id,
             username=user.username,
             email=user.email,
             display_name=user.display_name,
             is_active=user.is_active,
-            is_superuser=user.is_superuser,
-            role="admin" if user.is_superuser else (user.role or "user"),
+            is_superuser=role == "admin",
+            role=role,
             status="active" if user.is_active else "disabled",
             avatar=user.avatar or "",
             storage_quota_bytes=user.storage_quota_bytes,
             department_id=user.department_id,
-            roles=role_names,
-            permissions=sorted(await self.repo.user_permission_codes(user.id)),
+            roles=[role],
+            permissions=sorted(role_permissions(role)),
             created_at=user.created_at,
         )
 
@@ -294,31 +271,42 @@ class PermissionService:
     async def create_user(
         self, payload: UserCreate, actor: UserContext | None = None
     ) -> UserOut:
-        actor_is_superuser = actor is not None and actor.is_superuser
-        role_names = list(payload.role_names)
-        if (payload.is_superuser or "admin" in role_names) and not actor_is_superuser:
-            raise PermissionDeniedError("Only a superuser can create an administrator")
-        if payload.storage_quota_bytes is not None and not actor_is_superuser:
-            raise PermissionDeniedError("Only a superuser can set a storage quota")
+        if actor is not None:
+            await self.require_permission(actor, "users:manage")
+        actor_admin = self._actor_is_admin(actor)
+        explicit_role = "role" in payload.model_fields_set
+        role = self._resolve_role(
+            payload.role,
+            payload.role_names,
+            explicit_role=explicit_role,
+            default="user",
+        )
+        if payload.is_superuser:
+            if (explicit_role or payload.role_names is not None) and role != "admin":
+                raise ValidationError("is_superuser conflicts with role=user")
+            role = "admin"
+        if role == "admin" and not actor_admin:
+            raise PermissionDeniedError("Only an administrator can create an administrator")
+        if payload.storage_quota_bytes is not None and not actor_admin:
+            raise PermissionDeniedError("Only an administrator can set a storage quota")
         if await self.repo.get_user_by_username(payload.username):
             raise ConflictError("Username already exists")
-        role_ids = await self._resolve_role_ids(role_names)
         user = User(
             username=payload.username,
             password_hash=hash_password(payload.password),
             display_name=payload.display_name or payload.username,
             email=payload.email,
             department_id=payload.department_id,
-            is_superuser=payload.is_superuser,
-            role="admin" if payload.is_superuser or "admin" in role_names else "user",
+            is_superuser=role == "admin",
+            role=role,
             avatar=payload.avatar,
             storage_quota_bytes=payload.storage_quota_bytes,
         )
         self.db.add(user)
         await self.db.flush()
-        await self.repo.set_user_roles(user.id, role_ids)
         await self.db.commit()
         await self._provision_personal_knowledge(user)
+        await self._provision_personal_root(user)
         return await self._user_out(user)
 
     async def _provision_personal_knowledge(self, user: User) -> None:
@@ -334,27 +322,93 @@ class PermissionService:
             tenant_id=user.tenant_id,
         )
 
+    async def _provision_personal_root(self, user: User) -> None:
+        """Every registered user gets a personal workspace root."""
+
+        from app.modules.workspace.service import WorkspaceService
+
+        await WorkspaceService(self.db).ensure_personal_root(user.id, user.username)
+
+    @staticmethod
+    def _actor_is_admin(actor: UserContext | None) -> bool:
+        if actor is None:
+            return False
+        return actor.role == "admin" or actor.is_superuser or "admin" in actor.roles
+
+    @staticmethod
+    def _resolve_role(
+        role: str,
+        role_names: list[str] | None,
+        *,
+        explicit_role: bool,
+        default: str | None,
+    ) -> str | None:
+        alias: str | None = None
+        if role_names is not None:
+            if len(role_names) != 1:
+                raise ValidationError("Exactly one role is allowed: admin or user")
+            alias = role_names[0]
+            if alias not in ROLE_PERMISSIONS:
+                raise ValidationError(f"Unknown role: {alias}")
+        if explicit_role:
+            if role not in ROLE_PERMISSIONS:
+                raise ValidationError(f"Unknown role: {role}")
+            if alias is not None and alias != role:
+                raise ValidationError("role and role_names conflict")
+            return role
+        if alias is not None:
+            return alias
+        return default
+
     async def update_user(
         self, user_id: str, payload: UserUpdate, actor: UserContext | None = None
     ) -> UserOut:
         user = await self.repo.get_user(user_id)
         if user is None:
             raise NotFoundError("User not found")
-        actor_is_superuser = actor is not None and actor.is_superuser
+        if actor is not None:
+            await self.require_permission(actor, "users:manage")
+        actor_admin = self._actor_is_admin(actor)
         is_self = actor is not None and actor.user_id == user_id
-        if user.is_superuser and not actor_is_superuser:
-            raise PermissionDeniedError("Only a superuser can modify a superuser")
-        if payload.is_superuser is not None and not actor_is_superuser:
-            raise PermissionDeniedError("Only a superuser can change superuser status")
-        if payload.role_names is not None and not actor_is_superuser:
-            raise PermissionDeniedError("Only a superuser can change roles")
-        if payload.storage_quota_bytes is not None and not actor_is_superuser:
-            raise PermissionDeniedError("Only a superuser can change a storage quota")
-        if payload.is_active is not None and not actor_is_superuser:
-            raise PermissionDeniedError("Only a superuser can change account status")
+        if effective_role(user) == "admin" and not actor_admin:
+            raise PermissionDeniedError("Only an administrator can modify an administrator")
+        if payload.role_names is not None or "role" in payload.model_fields_set:
+            if not actor_admin:
+                raise PermissionDeniedError("Only an administrator can change roles")
+        if payload.is_superuser is not None and not actor_admin:
+            raise PermissionDeniedError("Only an administrator can change superuser status")
+        if payload.storage_quota_bytes is not None and not actor_admin:
+            raise PermissionDeniedError("Only an administrator can change a storage quota")
+        if payload.is_active is not None and not actor_admin:
+            raise PermissionDeniedError("Only an administrator can change account status")
+
+        explicit_role = "role" in payload.model_fields_set and payload.role is not None
+        current_role = effective_role(user)
+        new_role = current_role
+        if explicit_role or payload.role_names is not None or payload.is_superuser is not None:
+            selected = self._resolve_role(
+                payload.role or "user",
+                payload.role_names,
+                explicit_role=explicit_role,
+                default=None,
+            )
+            if payload.is_superuser is not None:
+                implied = "admin" if payload.is_superuser else "user"
+                if selected is not None and selected != implied:
+                    raise ValidationError("is_superuser conflicts with role")
+                selected = selected or implied
+            if selected is not None:
+                new_role = selected
+
+        new_active = user.is_active if payload.is_active is None else payload.is_active
+        if current_role == "admin" and user.is_active and (
+            new_role != "admin" or not new_active
+        ):
+            if await self.repo.count_active_admins() <= 1:
+                raise ValidationError("The last active administrator cannot be demoted or disabled")
         if is_self and payload.is_active is False:
             raise PermissionDeniedError("You cannot deactivate your own account")
-        role_names: list[str] | None = None
+
         if payload.display_name is not None:
             user.display_name = payload.display_name
         if payload.email is not None:
@@ -365,91 +419,31 @@ class PermissionService:
             user.storage_quota_bytes = payload.storage_quota_bytes
         if payload.is_active is not None:
             user.is_active = payload.is_active
-        if payload.is_superuser is not None:
-            user.is_superuser = payload.is_superuser
         if payload.department_id is not None:
             user.department_id = payload.department_id
         if payload.password:
             user.password_hash = hash_password(payload.password)
-        if payload.role_names is not None:
-            role_names = list(payload.role_names)
-            role_ids = await self._resolve_role_ids(role_names)
-            await self.repo.set_user_roles(user.id, role_ids)
-        if role_names is not None or payload.is_superuser is not None:
-            if role_names is None:
-                role_names = await self.repo.user_role_names(user.id)
-            user.role = (
-                "admin" if user.is_superuser or "admin" in role_names else "user"
-            )
+        user.role = new_role
+        user.is_superuser = new_role == "admin"
         await self.db.commit()
         return await self._user_out(user)
-
-    async def _resolve_role_ids(self, role_names: Iterable[str]) -> list[str]:
-        role_ids: list[str] = []
-        for name in role_names:
-            role = await self.repo.get_role_by_name(name)
-            if role is None:
-                raise ValidationError(f"Unknown role: {name}")
-            role_ids.append(role.id)
-        return role_ids
 
     async def list_roles(self) -> list[RoleOut]:
         result: list[RoleOut] = []
         for role in await self.repo.list_roles():
+            if role.name not in ROLE_PERMISSIONS:
+                continue
             result.append(
                 RoleOut(
                     id=role.id,
                     name=role.name,
-                    description=role.description,
+                    description=ROLE_DESCRIPTIONS[role.name],
                     is_system=role.is_system,
-                    permissions=await self.repo.role_permission_codes(role.id),
+                    permissions=sorted(role_permissions(role.name)),
                     created_at=role.created_at,
                 )
             )
         return result
-
-    async def create_role(self, payload: RoleCreate) -> RoleOut:
-        if await self.repo.get_role_by_name(payload.name):
-            raise ConflictError("Role name already exists")
-        permissions = await self.repo.permissions_by_codes(payload.permission_codes)
-        if len(permissions) != len(set(payload.permission_codes)):
-            raise ValidationError("Unknown permission code in role definition")
-        role = Role(name=payload.name, description=payload.description)
-        self.db.add(role)
-        await self.db.flush()
-        await self.repo.set_role_permissions(role.id, [p.id for p in permissions])
-        await self.db.commit()
-        return RoleOut(
-            id=role.id,
-            name=role.name,
-            description=role.description,
-            is_system=role.is_system,
-            permissions=sorted(payload.permission_codes),
-            created_at=role.created_at,
-        )
-
-    async def update_role(self, role_id: str, payload: RoleUpdate) -> RoleOut:
-        role = await self.repo.get_role(role_id)
-        if role is None:
-            raise NotFoundError("Role not found")
-        if payload.description is not None:
-            role.description = payload.description
-        if payload.permission_codes is not None:
-            if role.name == "admin":
-                raise ValidationError("Admin role permissions cannot be reduced")
-            permissions = await self.repo.permissions_by_codes(payload.permission_codes)
-            if len(permissions) != len(set(payload.permission_codes)):
-                raise ValidationError("Unknown permission code in role definition")
-            await self.repo.set_role_permissions(role.id, [p.id for p in permissions])
-        await self.db.commit()
-        return RoleOut(
-            id=role.id,
-            name=role.name,
-            description=role.description,
-            is_system=role.is_system,
-            permissions=await self.repo.role_permission_codes(role.id),
-            created_at=role.created_at,
-        )
 
     async def list_permissions(self) -> list[PermissionOut]:
         return [
@@ -500,8 +494,6 @@ class PermissionService:
         action: str = "read",
         owner_id: str | None = None,
     ) -> bool:
-        if user.is_superuser:
-            return True
         effect = await self.policy_effect(
             user,
             resource_type=resource_type,

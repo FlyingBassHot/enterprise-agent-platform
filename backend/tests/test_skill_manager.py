@@ -11,6 +11,7 @@ from app.core.contracts import UserContext
 from app.core.exceptions import NotFoundError, PermissionDeniedError, ValidationError
 from app.infrastructure.database.session import init_db
 from app.modules.agent.models import Agent
+from app.modules.permission.service import role_permissions
 from app.modules.skill.exceptions import SkillDefinitionError
 from app.modules.skill.models import (
     AgentSkillBinding,
@@ -23,13 +24,17 @@ from app.modules.skill.service import SkillService
 
 
 def actor(*permissions: str, superuser: bool = False, user_id: str = "user-1") -> UserContext:
+    granted = set(permissions)
+    if superuser:
+        granted |= role_permissions("admin")
     return UserContext(
         user_id=user_id,
         username=user_id,
         display_name=user_id,
         is_superuser=superuser,
-        roles=["admin"] if superuser else ["viewer"],
-        permissions=set(permissions),
+        roles=["admin"] if superuser else ["user"],
+        role="admin" if superuser else "user",
+        permissions=granted,
     )
 
 

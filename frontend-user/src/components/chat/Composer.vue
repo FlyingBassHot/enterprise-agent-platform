@@ -123,6 +123,11 @@ function onFileChange(event: Event) {
 
 let clipboardSequence = 0
 
+function modelOptionLabel(model: AvailableModel): string {
+  const provider = model.provider_name || model.provider_type
+  return `${provider} · ${model.model_name}`
+}
+
 function onModelChange(event: Event) {
   emit('update:model-id', (event.target as HTMLSelectElement).value)
 }
@@ -302,7 +307,7 @@ function resetDrag() {
               @change="onModelChange"
             >
               <option v-for="model in models" :key="model.id" :value="model.id">
-                {{ model.display_name || model.name }}
+                {{ modelOptionLabel(model) }}
               </option>
             </select>
           </label>
@@ -483,7 +488,7 @@ function resetDrag() {
   align-items: center;
   gap: 5px;
   min-width: 0;
-  max-width: 190px;
+  max-width: 260px;
   padding: 0 4px;
   font-size: 11px;
   color: var(--app-muted);
@@ -495,7 +500,7 @@ function resetDrag() {
 
 .model-select {
   min-width: 0;
-  max-width: 150px;
+  max-width: 220px;
   padding: 3px 5px;
   border: 1px solid var(--app-border);
   border-radius: 6px;

@@ -141,7 +141,7 @@ async def test_capability_manifest_shape_and_metadata(
         assert item["title"]
         assert item["version"]
         assert isinstance(item["dependencies"], list)
-        assert item["required_permissions"]
+        assert isinstance(item["required_permissions"], list)
         assert item["approval_policy"] in {"none", "runtime_policy", "user_approval"}
         if item["health"] is not None:
             assert item["health"]["status"] == item["status"]
@@ -150,7 +150,7 @@ async def test_capability_manifest_shape_and_metadata(
     browser = items["runtime.browser"]
     assert browser["approval_policy"] == "user_approval"
     assert "binary.chromium" in browser["dependencies"]
-    assert "tools:execute" in browser["required_permissions"]
+    assert "tools:execute" not in browser["required_permissions"]
     assert items["document.pdf_ocr"]["dependencies"] == [
         "artifact.storage",
         "binary.tesseract",
@@ -195,8 +195,8 @@ async def test_capabilities_agent_authorization(
 ) -> None:
     config_id = await create_model_config(client, admin)
     prompt_bundle = await create_prompt(client, admin)
-    _, owner, _ = await create_user(client, admin)
-    _, other, _ = await create_user(client, admin)
+    _, owner, _ = await create_user(client, admin, role="admin")
+    _, other, _ = await create_user(client, admin, role="user")
     agent = await create_agent(
         client, owner, config_id=config_id, prompt_id=prompt_bundle["prompt"]["id"]
     )
@@ -214,10 +214,11 @@ async def test_capabilities_agent_authorization(
     )
     assert denied.status_code == 403, denied.text
 
-    admin_allowed = await client.get(
+    # Administrator rights do not widen agent ownership.
+    admin_denied = await client.get(
         f"{API}/capabilities", headers=admin, params={"agent_id": agent["id"]}
     )
-    assert admin_allowed.status_code == 200, admin_allowed.text
+    assert admin_denied.status_code == 403, admin_denied.text
 
     missing = await client.get(
         f"{API}/capabilities", headers=admin, params={"agent_id": "does-not-exist"}

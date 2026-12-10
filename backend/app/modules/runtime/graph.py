@@ -1779,6 +1779,7 @@ def build_agent_graph(
                 bound=name in bound_tools,
                 access_allowed=True,
                 agent_approval_levels=snapshot.approval_risk_levels,
+                personal_workspace=bool(state.get("workspace_personal")),
             )
             if policy.effect is PolicyEffect.DENY:
                 decisions[call_index] = {

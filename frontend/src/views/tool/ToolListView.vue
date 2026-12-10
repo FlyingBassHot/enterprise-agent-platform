@@ -7,9 +7,9 @@ import PageGuide from '@/components/PageGuide.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import JsonBlock from '@/components/JsonBlock.vue'
 import ToolParamGuide from '@/components/ToolParamGuide.vue'
-import { toolsApi, mcpApi } from '@/api/platform'
+import { toolsApi, mcpApi, usersApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
-import type { MCPServerInfo, MCPSyncResult, ToolInfo, ToolTestResult } from '@/types/api'
+import type { MCPServerInfo, MCPSyncResult, ToolInfo, ToolTestResult, UserInfo } from '@/types/api'
 import { formatDate, shortId } from '@/utils/format'
 
 interface ToolFormState {
@@ -87,6 +87,14 @@ const mcpToolsError = ref('')
 const syncResultVisible = ref(false)
 const syncResult = ref<MCPSyncResult | null>(null)
 
+const denialVisible = ref(false)
+const denialTool = ref<ToolInfo | null>(null)
+const denialUsers = ref<UserInfo[]>([])
+const denialSelected = ref<string[]>([])
+const denialLoading = ref(false)
+const denialSaving = ref(false)
+const denialError = ref('')
+
 const riskLevels = [
   { value: 'low', label: '低风险' },
   { value: 'medium', label: '中风险' },
@@ -103,9 +111,6 @@ const canManageMcp = computed(
 
 const filteredTools = computed(() =>
   tools.value.filter((tool) => {
-    // L1 baseline and platform-internal tools are always on; this page manages
-    // extensions only.
-    if (tool.is_baseline || tool.name.startsWith('platform_')) return false
     if (sourceFilter.value !== 'all' && tool.source_type !== sourceFilter.value) return false
     if (enabledFilter.value === 'enabled' && !tool.enabled) return false
     if (enabledFilter.value === 'disabled' && tool.enabled) return false
@@ -442,6 +447,42 @@ async function runTest() {
   }
 }
 
+function userLabel(user: UserInfo): string {
+  return user.display_name || user.username
+}
+
+async function openDenials(tool: ToolInfo) {
+  denialTool.value = tool
+  denialSelected.value = [...(tool.denied_user_ids || [])]
+  denialError.value = ''
+  denialVisible.value = true
+  if (!canWrite.value || denialUsers.value.length) return
+  denialLoading.value = true
+  try {
+    denialUsers.value = await usersApi.list()
+  } catch (err) {
+    denialError.value = describeError(err)
+  } finally {
+    denialLoading.value = false
+  }
+}
+
+async function saveDenials() {
+  if (!denialTool.value || !canWrite.value) return
+  denialSaving.value = true
+  try {
+    const result = await toolsApi.setDenials(denialTool.value.id, denialSelected.value)
+    denialSelected.value = result.map((user) => user.user_id)
+    ElMessage.success('禁止用户名单已保存')
+    denialVisible.value = false
+    await load()
+  } catch {
+    // interceptor surfaces the backend message
+  } finally {
+    denialSaving.value = false
+  }
+}
+
 function refreshCurrent() {
   if (activeTab.value === 'mcp') {
     void loadMcp()
@@ -649,7 +690,7 @@ onMounted(() => {
 
 <template>
   <div class="page-stack">
-    <PageHeader title="工具管理" subtitle="扩展工具、HTTP 与 MCP 服务；平台基础能力不在此处管理">
+    <PageHeader title="工具管理" subtitle="工具默认对所有登录用户可用；管理员可停用工具或按用户拉黑">
       <template #actions>
         <el-button
           :loading="activeTab === 'mcp' ? mcpLoading : loading"
@@ -677,19 +718,22 @@ onMounted(() => {
       </template>
     </PageHeader>
 
-    <PageGuide title="使用说明：工具、权限范围与审批">
+    <PageGuide title="使用说明：工具可用范围与审批">
       <ul>
         <li>
-          这里只管理<strong>扩展工具</strong>（原生注册、HTTP、MCP）；时间、附件、搜索、计算等基础能力由平台内置，
-          始终启用，不在此列表里。
+          这里是全部已注册工具，包括内置工具（<strong>内置</strong> 标签）、原生注册、HTTP 与 MCP 工具。
+          工具<strong>默认对所有登录用户可用</strong>，不需要单独的执行授权。
         </li>
         <li>
-          一次工具调用要同时满足：工具已启用、已绑定到当前 Agent、调用者通过<strong>权限范围</strong>、
-          需要时完成人工审批。页面显示“启用”并不代表所有用户都能调用。
+          一次工具调用要同时满足：工具已启用、已绑定到当前 Agent、调用者不在该工具的黑名单内、
+          通过<strong>权限范围</strong>校验、需要时完成人工审批。
         </li>
         <li>
           <strong>权限范围多选是“并且”</strong>：勾选多个权限码时，调用者必须同时具备全部权限码，任一缺失即拒绝；
-          为空表示不额外要求权限码（运行时仍要求 <code>tools:execute</code>）。对某个用户/角色的工具执行授权可覆盖该校验。
+          <strong>为空表示不额外要求权限</strong>。它只用于收紧该工具的可用范围。
+        </li>
+        <li>
+          管理员可停用工具，或使用“禁止用户”按用户拉黑单个工具：黑名单只影响该工具，留空表示所有登录用户可用。
         </li>
         <li>
           风险等级为 <code>high</code> / <code>critical</code> 会按平台策略触发审批；
@@ -710,7 +754,7 @@ onMounted(() => {
       type="info"
       :closable="false"
       show-icon
-      title="基础能力（计划、附件、HTTP、搜索、计算）由平台内置并始终启用，不在此管理。此处只管理扩展工具：MCP、HTTP 与领域插件工具。"
+      title="工具默认对所有登录用户可用：已启用且绑定到所用 Agent 即可调用。管理员可停用工具、设置权限范围（为空表示不额外要求权限），或按用户拉黑。"
     />
 
     <el-alert v-if="activeTab === 'tools' && error" type="error" :closable="false" show-icon :title="error">
@@ -719,7 +763,7 @@ onMounted(() => {
 
     <div class="card">
       <el-tabs v-model="activeTab">
-        <el-tab-pane label="扩展工具" name="tools">
+        <el-tab-pane label="工具" name="tools">
           <div class="toolbar filter-bar">
         <div class="filter-group">
           <el-select v-model="sourceFilter" size="small" class="filter-select">
@@ -736,90 +780,88 @@ onMounted(() => {
         <span class="muted">共 {{ filteredTools.length }} 个工具</span>
       </div>
 
-      <el-table v-loading="loading" :data="filteredTools" row-key="id" size="small">
-        <el-table-column label="名称" min-width="170">
-          <template #default="{ row }">
-            <div class="name-cell">
+      <div v-loading="loading" class="record-list">
+        <div v-for="row in filteredTools" :key="row.id" class="record-row">
+          <div class="record-main">
+            <div class="record-title">
               <span class="name">{{ row.name }}</span>
               <span class="muted">{{ row.display_name || '-' }}</span>
             </div>
-          </template>
-        </el-table-column>
-        <el-table-column label="来源" width="120">
-          <template #default="{ row }">
-            <el-tag size="small" effect="plain">{{ sourceLabel(row.source_type) }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="风险" width="94">
-          <template #default="{ row }">
-            <StatusTag :status="row.risk_level" />
-          </template>
-        </el-table-column>
-        <el-table-column label="状态" width="94">
-          <template #default="{ row }">
-            <StatusTag :status="row.enabled ? 'enabled' : 'disabled'" />
-          </template>
-        </el-table-column>
-        <el-table-column label="权限范围" min-width="180">
-          <template #default="{ row }">
-            <div v-if="row.permission_scope.length" class="tag-row">
-              <el-tag
-                v-for="code in row.permission_scope"
-                :key="code"
-                size="small"
-                effect="plain"
-                class="mono"
-              >
-                {{ code }}
+            <div class="record-attrs">
+              <el-tag size="small" effect="plain">{{ sourceLabel(row.source_type) }}</el-tag>
+              <el-tag v-if="row.is_baseline" size="small" type="success" effect="plain">内置</el-tag>
+              <StatusTag :status="row.risk_level" />
+              <StatusTag :status="row.enabled ? 'enabled' : 'disabled'" />
+              <el-tag v-if="row.requires_approval" size="small" type="warning" effect="plain">
+                需审批
               </el-tag>
+              <span class="record-attr">
+                <span class="muted">版本</span>
+                <span class="mono">v{{ row.current_version }}</span>
+              </span>
+              <span class="record-attr">
+                <span class="muted">超时</span>
+                <span>{{ row.timeout_seconds }}s</span>
+              </span>
+              <span class="record-attr">
+                <span class="muted">更新</span>
+                <span>{{ formatDate(row.updated_at) }}</span>
+              </span>
             </div>
-            <span v-else class="muted">-</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="需审批" width="88" align="center">
-          <template #default="{ row }">
-            <el-tag v-if="row.requires_approval" size="small" type="warning" effect="plain">
-              是
-            </el-tag>
-            <span v-else class="muted">否</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="当前版本" width="100">
-          <template #default="{ row }">
-            <span class="mono">v{{ row.current_version }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="操作" width="268" fixed="right">
-          <template #default="{ row }">
-            <div class="row-actions">
-              <el-button link type="primary" @click="openDetail(row)">详情</el-button>
-              <el-button v-if="canWrite" link @click="openTest(row)">测试</el-button>
-              <el-button
-                v-if="canWrite && row.source_type === 'http'"
-                link
-                type="primary"
-                @click="openEdit(row)"
-              >
-                编辑
-              </el-button>
-              <el-button v-if="canWrite" link @click="toggleEnabled(row)">
-                {{ row.enabled ? '停用' : '启用' }}
-              </el-button>
-              <el-button
-                v-if="canWrite && row.source_type === 'http'"
-                link
-                type="danger"
-                @click="removeTool(row)"
-              >
-                删除
-              </el-button>
+            <div class="record-attrs">
+              <span class="muted">权限范围</span>
+              <template v-if="row.permission_scope.length">
+                <el-tag
+                  v-for="code in row.permission_scope"
+                  :key="code"
+                  size="small"
+                  effect="plain"
+                  class="mono"
+                >
+                  {{ code }}
+                </el-tag>
+              </template>
+              <span v-else class="muted">不限</span>
             </div>
-          </template>
-        </el-table-column>
-        <template #empty>
-          <el-empty description="暂无扩展工具" :image-size="80" />
-        </template>
-      </el-table>
+            <div class="record-attrs">
+              <span class="muted">可用范围</span>
+              <span v-if="row.denied_user_ids?.length" class="denial-count">
+                已禁止 {{ row.denied_user_ids.length }} 人
+              </span>
+              <span v-else class="muted">全部用户可用</span>
+            </div>
+          </div>
+          <div class="record-actions">
+            <el-button link type="primary" @click="openDetail(row)">查看详情</el-button>
+            <el-button link @click="openDenials(row)">禁止用户</el-button>
+            <el-button v-if="canWrite" link @click="openTest(row)">测试</el-button>
+            <el-button
+              v-if="canWrite && row.source_type === 'http'"
+              link
+              type="primary"
+              @click="openEdit(row)"
+            >
+              编辑
+            </el-button>
+            <el-button v-if="canWrite" link @click="toggleEnabled(row)">
+              {{ row.enabled ? '停用' : '启用' }}
+            </el-button>
+            <el-button
+              v-if="canWrite && row.source_type === 'http'"
+              link
+              type="danger"
+              @click="removeTool(row)"
+            >
+              删除
+            </el-button>
+          </div>
+        </div>
+        <el-empty
+          v-if="!loading && !filteredTools.length"
+          description="暂无工具"
+          :image-size="80"
+        />
+      </div>
         </el-tab-pane>
 
         <el-tab-pane v-if="canManageMcp" label="MCP 服务" name="mcp">
@@ -839,75 +881,53 @@ onMounted(() => {
             <span class="muted">同步会从远端发现工具并写入工具注册表</span>
           </div>
 
-          <el-table v-loading="mcpLoading" :data="mcpServers" row-key="id" size="small">
-            <el-table-column label="名称" min-width="150">
-              <template #default="{ row }">
-                <div class="name-cell">
+          <div v-loading="mcpLoading" class="record-list">
+            <div v-for="row in mcpServers" :key="row.id" class="record-row">
+              <div class="record-main">
+                <div class="record-title">
                   <span class="name">{{ row.name }}</span>
                   <span class="muted mono">{{ shortId(row.id, 12) }}</span>
+                  <el-tag size="small" effect="plain">{{ transportLabel(row.transport) }}</el-tag>
+                  <StatusTag :status="row.enabled ? 'enabled' : 'disabled'" />
                 </div>
-              </template>
-            </el-table-column>
-            <el-table-column label="传输" width="90">
-              <template #default="{ row }">
-                <el-tag size="small" effect="plain">{{ transportLabel(row.transport) }}</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column label="命令 / URL" min-width="230">
-              <template #default="{ row }">
-                <div v-if="row.transport === 'http'" class="mcp-url mono">
-                  {{ row.url || '-' }}
+                <div class="record-line mono">
+                  <template v-if="row.transport === 'http'">{{ row.url || '-' }}</template>
+                  <template v-else>
+                    {{ [row.command, ...(row.args || [])].filter(Boolean).join(' ') || '-' }}
+                  </template>
                 </div>
-                <div v-else class="name-cell">
-                  <span class="mono">{{ row.command || '-' }}</span>
-                  <span v-if="row.args.length" class="muted mono mcp-args">
-                    {{ row.args.join(' ') }}
+                <div class="record-attrs">
+                  <span class="record-attr">
+                    <span class="muted">最近同步</span>
+                    <span>{{ formatDate(row.last_sync_at) }}</span>
                   </span>
+                  <span v-if="row.last_error" class="mcp-error">{{ row.last_error }}</span>
+                  <span v-else class="muted">无同步错误</span>
                 </div>
-              </template>
-            </el-table-column>
-            <el-table-column label="状态" width="94">
-              <template #default="{ row }">
-                <StatusTag :status="row.enabled ? 'enabled' : 'disabled'" />
-              </template>
-            </el-table-column>
-            <el-table-column label="最近同步" width="166">
-              <template #default="{ row }">{{ formatDate(row.last_sync_at) }}</template>
-            </el-table-column>
-            <el-table-column label="最近错误" min-width="190">
-              <template #default="{ row }">
-                <span v-if="row.last_error" class="mcp-error">{{ row.last_error }}</span>
-                <span v-else class="muted">-</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="操作" width="298" fixed="right">
-              <template #default="{ row }">
-                <div class="row-actions">
-                  <el-button
-                    link
-                    type="primary"
-                    :loading="mcpSyncingId === row.id"
-                    @click="syncMcp(row)"
-                  >
-                    同步
-                  </el-button>
-                  <el-button link @click="openMcpTools(row)">工具</el-button>
-                  <el-button link type="primary" @click="openMcpDialog(row)">编辑</el-button>
-                  <el-button
-                    link
-                    :loading="mcpTogglingId === row.id"
-                    @click="toggleMcp(row)"
-                  >
-                    {{ row.enabled ? '停用' : '启用' }}
-                  </el-button>
-                  <el-button link type="danger" @click="deleteMcp(row)">删除</el-button>
-                </div>
-              </template>
-            </el-table-column>
-            <template #empty>
-              <el-empty description="暂无 MCP 服务" :image-size="80" />
-            </template>
-          </el-table>
+              </div>
+              <div class="record-actions">
+                <el-button
+                  link
+                  type="primary"
+                  :loading="mcpSyncingId === row.id"
+                  @click="syncMcp(row)"
+                >
+                  同步
+                </el-button>
+                <el-button link @click="openMcpTools(row)">工具</el-button>
+                <el-button link type="primary" @click="openMcpDialog(row)">编辑</el-button>
+                <el-button link :loading="mcpTogglingId === row.id" @click="toggleMcp(row)">
+                  {{ row.enabled ? '停用' : '启用' }}
+                </el-button>
+                <el-button link type="danger" @click="deleteMcp(row)">删除</el-button>
+              </div>
+            </div>
+            <el-empty
+              v-if="!mcpLoading && !mcpServers.length"
+              description="暂无 MCP 服务"
+              :image-size="80"
+            />
+          </div>
         </el-tab-pane>
       </el-tabs>
     </div>
@@ -1054,7 +1074,7 @@ onMounted(() => {
             allow-create
             default-first-option
             class="full"
-            placeholder="执行该工具所需的权限码，如 tools:execute"
+            placeholder="额外要求的权限码，留空表示不额外要求"
           >
             <el-option
               v-for="code in permissionAutocomplete"
@@ -1181,6 +1201,79 @@ onMounted(() => {
       </template>
       <template #footer>
         <el-button @click="testVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog
+      v-model="denialVisible"
+      :title="denialTool ? `禁止用户 · ${denialTool.name}` : '禁止用户'"
+      width="560px"
+    >
+      <template v-if="denialTool">
+        <el-alert
+          type="info"
+          :closable="false"
+          show-icon
+          class="dialog-alert"
+          title="工具默认对所有登录用户可用；选中的用户将无法使用该工具。留空表示不禁止任何用户。"
+        />
+        <div class="block">
+          <div class="block-label">被禁止的用户</div>
+          <template v-if="canWrite">
+            <el-select
+              v-model="denialSelected"
+              multiple
+              filterable
+              class="full"
+              :loading="denialLoading"
+              placeholder="选择要禁止使用该工具的用户"
+            >
+              <el-option
+                v-for="user in denialUsers"
+                :key="user.id"
+                :label="userLabel(user)"
+                :value="user.id"
+              />
+            </el-select>
+            <div class="inline-hint muted">
+              黑名单只作用于该工具，且仅在该工具已启用并绑定到所用 Agent 时生效。
+            </div>
+          </template>
+          <template v-else>
+            <div v-if="denialSelected.length" class="tag-row">
+              <el-tag
+                v-for="userId in denialSelected"
+                :key="userId"
+                size="small"
+                effect="plain"
+                class="mono"
+              >
+                {{ shortId(userId, 8) }}
+              </el-tag>
+            </div>
+            <span v-else class="muted">全部用户可用</span>
+            <div class="inline-hint muted">仅持有 tools:admin 的管理员可以修改黑名单。</div>
+          </template>
+          <el-alert
+            v-if="denialError"
+            type="error"
+            :closable="false"
+            show-icon
+            :title="denialError"
+            class="gap"
+          />
+        </div>
+      </template>
+      <template #footer>
+        <el-button @click="denialVisible = false">{{ canWrite ? '取消' : '关闭' }}</el-button>
+        <el-button
+          v-if="canWrite"
+          type="primary"
+          :loading="denialSaving"
+          @click="saveDenials"
+        >
+          保存
+        </el-button>
       </template>
     </el-dialog>
 
@@ -1428,12 +1521,6 @@ onMounted(() => {
   gap: 4px;
 }
 
-.row-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px;
-}
-
 .detail-head {
   display: flex;
   align-items: flex-start;
@@ -1558,17 +1645,9 @@ onMounted(() => {
   margin-top: 12px;
 }
 
-.mcp-url {
-  font-size: 11.5px;
-  word-break: break-all;
-  color: var(--app-muted);
-}
-
-.mcp-args {
-  font-size: 11px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.denial-count {
+  font-size: 12px;
+  color: var(--el-color-warning);
 }
 
 .mcp-error {

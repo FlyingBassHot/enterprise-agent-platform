@@ -17,7 +17,8 @@ Behavior:
 
 ``probe`` performs a real connectivity check with synthetic input only: a tiny
 chat completion for chat/vision/memory, ``POST {base_url}/embeddings`` with one
-token for embeddings, and ``POST {base_url}/rerank`` for rerankers.  Mock
+token for embeddings, and ``POST .../rerank`` (OpenAI/Jina or DashScope native,
+chosen by the model config's ``extra.rerank_style``) for rerankers.  Mock
 providers answer offline.  Responses carry model/dimension/latency metadata and
 never the decrypted API key.
 """
@@ -41,6 +42,12 @@ from app.core.security import decrypt_secret
 from app.infrastructure.database.base import Base, UUIDMixin
 from app.modules.model.models import ModelConfig, ModelProvider
 from app.modules.model.repository import ModelRepository
+from app.modules.model.rerank import (
+    build_rerank_payload,
+    extract_rerank_results,
+    normalize_rerank_style,
+    rerank_url,
+)
 from app.modules.model.service import ModelService
 
 ROLE_CHAT = "chat"
@@ -501,7 +508,11 @@ class RagRoleService:
             return {"ok": True, "message": "mock provider answered offline"}
         if not provider.base_url:
             return {"ok": False, "message": "provider base_url is empty"}
-        endpoint = str((config.extra or {}).get("rerank_endpoint") or "/rerank")
+        extra = config.extra or {}
+        style = normalize_rerank_style(extra.get("rerank_style"))
+        url = rerank_url(
+            provider.base_url, str(extra.get("rerank_endpoint") or ""), style
+        )
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -509,14 +520,15 @@ class RagRoleService:
         try:
             async with self._client(timeout) as client:
                 response = await client.post(
-                    f"{provider.base_url.rstrip('/')}/{endpoint.lstrip('/')}",
+                    url,
                     headers=headers,
-                    json={
-                        "model": config.model_name,
-                        "query": "ping",
-                        "documents": ["alpha", "beta"],
-                        "top_n": 1,
-                    },
+                    json=build_rerank_payload(
+                        style=style,
+                        model=config.model_name,
+                        query="ping",
+                        documents=["alpha", "beta"],
+                        top_n=1,
+                    ),
                 )
         except httpx.HTTPError as error:
             return {"ok": False, "message": f"transport error: {type(error).__name__}"}
@@ -534,9 +546,8 @@ class RagRoleService:
                 "latency_ms": latency,
             }
         try:
-            payload = response.json()
-            results = payload.get("results")
-            ok = isinstance(results, list) and bool(results)
+            results = extract_rerank_results(style, response.json())
+            ok = bool(results)
         except ValueError:
             ok = False
         return {

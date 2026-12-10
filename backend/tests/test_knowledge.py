@@ -111,7 +111,7 @@ async def create_user(
     client: AsyncClient,
     admin: dict[str, str],
     *,
-    role_names: Iterable[str] = ("viewer",),
+    role_names: Iterable[str] = ("user",),
     department_id: str | None = None,
 ) -> tuple[dict, dict[str, str]]:
     username = unique("user")
@@ -504,10 +504,10 @@ async def test_personal_base_provisioning_and_isolation(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
     owner, owner_headers = await create_user(
-        client, admin, role_names=("developer",)
+        client, admin, role_names=("user",)
     )
-    _other, other_headers = await create_user(client, admin, role_names=("developer",))
-    _viewer, viewer_headers = await create_user(client, admin, role_names=("viewer",))
+    _other, other_headers = await create_user(client, admin, role_names=("user",))
+    _stranger, stranger_headers = await create_user(client, admin, role_names=("user",))
 
     base = await create_base(client, owner_headers)
     assert base["owner_id"] == owner["id"]
@@ -520,11 +520,11 @@ async def test_personal_base_provisioning_and_isolation(
     assert listed.status_code == 200
     assert {item["id"] for item in listed.json()} == {base["id"]}
 
-    viewer_listed = await client.get(KNOWLEDGE, headers=viewer_headers)
-    assert viewer_listed.status_code == 200
-    assert base["id"] not in {item["id"] for item in viewer_listed.json()}
+    stranger_listed = await client.get(KNOWLEDGE, headers=stranger_headers)
+    assert stranger_listed.status_code == 200
+    assert base["id"] not in {item["id"] for item in stranger_listed.json()}
 
-    assert (await client.get(f"{KNOWLEDGE}/{base['id']}", headers=viewer_headers)).status_code == 403
+    assert (await client.get(f"{KNOWLEDGE}/{base['id']}", headers=stranger_headers)).status_code == 403
     other_update = await client.patch(
         f"{KNOWLEDGE}/{base['id']}", headers=other_headers, json={"description": "hijack"}
     )
@@ -540,7 +540,7 @@ async def test_personal_base_provisioning_and_isolation(
     # Public/department scopes are not available; the personal base stays private.
     assert updated.json()["access_scope"] == "private"
 
-    assert (await client.get(f"{KNOWLEDGE}/{base['id']}", headers=viewer_headers)).status_code == 403
+    assert (await client.get(f"{KNOWLEDGE}/{base['id']}", headers=stranger_headers)).status_code == 403
 
     # The personal base cannot be deleted, only its documents.
     deleted = await client.delete(f"{KNOWLEDGE}/{base['id']}", headers=owner_headers)
@@ -552,8 +552,8 @@ async def test_personal_base_provisioning_and_isolation(
 async def test_post_knowledge_base_is_idempotent_per_user(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    _owner, owner_headers = await create_user(client, admin, role_names=("developer",))
-    _other, other_headers = await create_user(client, admin, role_names=("developer",))
+    _owner, owner_headers = await create_user(client, admin, role_names=("user",))
+    _other, other_headers = await create_user(client, admin, role_names=("user",))
 
     first = await create_base(client, owner_headers)
     second = await client.post(
@@ -577,7 +577,7 @@ async def test_post_knowledge_base_is_idempotent_per_user(
 async def test_upload_chunks_embeddings_and_search(
     client: AsyncClient, admin: dict[str, str], db
 ) -> None:
-    _user, admin = await create_user(client, admin, role_names=("developer",))
+    _user, admin = await create_user(client, admin, role_names=("user",))
     base = await create_base(client, admin, chunk_size=120, chunk_overlap=20)
     content = (
         b"Quarterly revenue audit\n\n"
@@ -631,7 +631,7 @@ async def test_upload_chunks_embeddings_and_search(
 async def test_markdown_section_metadata_and_filters(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    _user, admin = await create_user(client, admin, role_names=("developer",))
+    _user, admin = await create_user(client, admin, role_names=("user",))
     base = await create_base(client, admin)
     finance = await upload(
         client,
@@ -678,7 +678,7 @@ async def test_markdown_section_metadata_and_filters(
 async def test_upload_rejects_unsupported_and_empty(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    _user, admin = await create_user(client, admin, role_names=("developer",))
+    _user, admin = await create_user(client, admin, role_names=("user",))
     base = await create_base(client, admin)
     unsupported = await client.post(
         f"{KNOWLEDGE}/{base['id']}/documents",
@@ -698,7 +698,7 @@ async def test_upload_rejects_unsupported_and_empty(
 async def test_upload_legacy_doc_with_invalid_bytes_fails_processing(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    _user, admin = await create_user(client, admin, role_names=("developer",))
+    _user, admin = await create_user(client, admin, role_names=("user",))
     base = await create_base(client, admin)
     document = await upload(
         client,
@@ -720,9 +720,9 @@ async def test_upload_legacy_doc_with_invalid_bytes_fails_processing(
 async def test_cross_user_access_and_legacy_grants_are_denied(
     client: AsyncClient, admin: dict[str, str], db
 ) -> None:
-    owner, owner_headers = await create_user(client, admin, role_names=("developer",))
+    owner, owner_headers = await create_user(client, admin, role_names=("user",))
     stranger, stranger_headers = await create_user(
-        client, admin, role_names=("developer",)
+        client, admin, role_names=("user",)
     )
     base = await create_base(client, owner_headers)
     document = await upload(
@@ -803,8 +803,8 @@ async def test_cross_user_access_and_legacy_grants_are_denied(
 async def test_validate_bindings(
     client: AsyncClient, admin: dict[str, str], db
 ) -> None:
-    owner, owner_headers = await create_user(client, admin, role_names=("developer",))
-    other, other_headers = await create_user(client, admin, role_names=("developer",))
+    owner, owner_headers = await create_user(client, admin, role_names=("user",))
+    other, other_headers = await create_user(client, admin, role_names=("user",))
 
     personal = await create_base(client, owner_headers)
     other_personal = await create_base(client, other_headers)
@@ -849,7 +849,7 @@ async def test_validate_bindings(
 async def test_reprocess_increments_version_and_replaces_chunks(
     client: AsyncClient, admin: dict[str, str], db
 ) -> None:
-    _user, admin = await create_user(client, admin, role_names=("developer",))
+    _user, admin = await create_user(client, admin, role_names=("user",))
     base = await create_base(client, admin)
     document = await upload(
         client, admin, base["id"], "policy.txt", b"First version of the travel policy."
@@ -900,7 +900,7 @@ async def test_reprocess_increments_version_and_replaces_chunks(
 async def test_delete_document_removes_search_results(
     client: AsyncClient, admin: dict[str, str], db
 ) -> None:
-    _user, admin = await create_user(client, admin, role_names=("developer",))
+    _user, admin = await create_user(client, admin, role_names=("user",))
     base = await create_base(client, admin)
     document = await upload(
         client, admin, base["id"], "delete.txt", b"Unique deletion sentinel content about penguins."
@@ -938,7 +938,7 @@ async def test_delete_document_removes_search_results(
 async def test_personal_base_cannot_be_deleted(
     client: AsyncClient, admin: dict[str, str], db
 ) -> None:
-    _user, headers = await create_user(client, admin, role_names=("developer",))
+    _user, headers = await create_user(client, admin, role_names=("user",))
     base = await create_base(client, headers)
     document = await upload(
         client, headers, base["id"], "cascade.txt", b"Cascade removal content."
@@ -967,7 +967,7 @@ async def test_wait_for_document_service(db) -> None:
 
 
 async def test_stale_processing_version_is_ignored(client, admin, db) -> None:
-    _user, admin = await create_user(client, admin, role_names=("developer",))
+    _user, admin = await create_user(client, admin, role_names=("user",))
     from app.modules.knowledge.service import KnowledgeService
 
     base = await client.post(

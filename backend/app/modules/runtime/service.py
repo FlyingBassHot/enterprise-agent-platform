@@ -431,6 +431,8 @@ class RuntimeService:
         workspace_path: str | None = None,
         workspace_writable: bool = False,
         workspace_id: str | None = None,
+        workspace_personal: bool = False,
+        workspace_owner_id: str | None = None,
         artifact_ids: Sequence[str] = (),
     ) -> RuntimeResult:
         snapshot = with_baseline_tools(snapshot)
@@ -794,6 +796,8 @@ class RuntimeService:
             "environment": environment.model_dump() if environment else None,
             "workspace_path": workspace_path,
             "workspace_writable": bool(workspace_path) and workspace_writable,
+            "workspace_personal": bool(workspace_personal),
+            "workspace_owner_id": workspace_owner_id,
             "tool_call_counts": {},
             "tool_result_chars": 0,
             "tool_result_budget_chars": tool_result_budget_chars,
@@ -867,6 +871,8 @@ class RuntimeService:
         workspace_path: str | None = None,
         workspace_writable: bool = False,
         workspace_id: str | None = None,
+        workspace_personal: bool = False,
+        workspace_owner_id: str | None = None,
     ) -> RuntimeResult:
         # Memory is resolved once on start and lives in the checkpoint, so a
         # resume only needs the same authorized identifier for parity with run.
@@ -899,6 +905,8 @@ class RuntimeService:
         workspace_updates: dict[str, Any] = {
             "workspace_path": workspace_path,
             "workspace_writable": bool(workspace_path) and workspace_writable,
+            "workspace_personal": bool(workspace_personal),
+            "workspace_owner_id": workspace_owner_id,
             "empty_response_attempts": 0,
             "empty_response_retry": False,
             "reasoning_effort_retry": False,

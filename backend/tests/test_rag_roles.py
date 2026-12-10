@@ -268,23 +268,69 @@ async def test_probes_use_synthetic_input_and_never_leak_keys(
     assert secret not in roles_payload.text
 
 
+async def test_rerank_probe_speaks_dashscope_when_configured(
+    client: AsyncClient, admin: dict[str, str]
+) -> None:
+    provider_id = await _provider(
+        client,
+        admin,
+        provider_type="openai_compatible",
+        base_url="https://ws-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        api_key=f"sk-native-{time.time_ns()}",
+    )
+    config_id = await _config(
+        client,
+        admin,
+        provider_id,
+        model_name="qwen3.7-text-rerank",
+        extra={"rerank_style": "dashscope"},
+    )
+    bound = await client.put(
+        f"{ROLES_API}/{ROLE_RERANKER}", headers=admin, json={"config_id": config_id}
+    )
+    assert bound.status_code == 200, bound.text
+
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["body"] = request.content.decode()
+        return httpx.Response(
+            200, json={"output": {"results": [{"index": 1, "relevance_score": 0.4}]}}
+        )
+
+    async with get_session_factory()() as db:
+        probe = await RagRoleService(
+            db, http_transport=httpx.MockTransport(handler)
+        ).probe(ROLE_RERANKER)
+    assert probe["ok"] is True, probe
+    assert seen["url"] == (
+        "https://ws-demo.cn-beijing.maas.aliyuncs.com"
+        "/api/v1/services/rerank/text-rerank/text-rerank"
+    )
+    body = json.loads(seen["body"])
+    assert body["model"] == "qwen3.7-text-rerank"
+    assert body["input"] == {"query": "ping", "documents": ["alpha", "beta"]}
+    assert body["parameters"]["top_n"] == 1
+
+
 async def test_role_admin_permissions(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
     provider_id = await _provider(client, admin)
     config_id = await _config(client, admin, provider_id)
-    _, viewer, _ = await create_user(client, admin, role="viewer")
+    _, member, _ = await create_user(client, admin, role="user")
 
-    readable = await client.get(ROLES_API, headers=viewer)
-    assert readable.status_code == 200, readable.text
+    readable = await client.get(ROLES_API, headers=member)
+    assert readable.status_code == 403, readable.text
 
     forbidden = await client.put(
-        f"{ROLES_API}/{ROLE_CHAT}", headers=viewer, json={"config_id": config_id}
+        f"{ROLES_API}/{ROLE_CHAT}", headers=member, json={"config_id": config_id}
     )
     assert forbidden.status_code == 403, forbidden.text
 
     forbidden_probe = await client.post(
-        f"{ROLES_API}/{ROLE_CHAT}/probe", headers=viewer
+        f"{ROLES_API}/{ROLE_CHAT}/probe", headers=member
     )
     assert forbidden_probe.status_code == 403, forbidden_probe.text
 

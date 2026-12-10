@@ -1,0 +1,3 @@
+chunks 7
+embeddings 7
+documents 1

@@ -103,16 +103,16 @@ async def test_audit_tool_denies_read_of_foreign_artifact(
         "/api/v1/users",
         headers=await admin_headers(client),
         json={
-            "username": "audit-developer",
-            "password": "developer-pass-123",
-            "display_name": "Audit Developer",
-            "role_names": ["developer"],
+            "username": "audit-user",
+            "password": "user-pass-123",
+            "display_name": "Audit User",
+            "role_names": ["user"],
         },
     )
     assert response.status_code in (201, 409), response.text
     login = await client.post(
         "/api/v1/auth/login",
-        json={"username": "audit-developer", "password": "developer-pass-123"},
+        json={"username": "audit-user", "password": "user-pass-123"},
     )
     assert login.status_code == 200
     other = await PermissionService(db).load_context(login.json()["user"]["id"])
@@ -129,7 +129,8 @@ async def test_audit_tool_denies_read_of_foreign_artifact(
         other,
     )
     assert result.ok is False
-    assert "artifact" in (result.error or "").lower() or "读取" in (result.error or "")
+    assert result.status == "denied"
+    assert result.error == "permission_denied"
 
 
 async def test_audit_tool_respects_workspace_scope(

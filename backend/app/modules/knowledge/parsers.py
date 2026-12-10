@@ -577,6 +577,20 @@ def _cell_text(value: Any) -> str:
     return text[:_MAX_CELL_CHARS]
 
 
+def _markdown_cell(value: Any) -> str:
+    """Single table-cell text: no row breaks, literal pipes escaped."""
+
+    text = _cell_text(value)
+    if not text:
+        return ""
+    text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _markdown_row(cells: list[str]) -> str:
+    return "| " + " | ".join(cells) + " |"
+
+
 def _parse_xlsx(data: bytes) -> ParsedDocument:
     from openpyxl import load_workbook
 
@@ -595,19 +609,21 @@ def _parse_xlsx(data: bytes) -> ParsedDocument:
             for row_number, row in enumerate(worksheet.iter_rows(values_only=True), start=1):
                 if row_number > _MAX_SHEET_ROWS:
                     break
-                cells = [_cell_text(value) for value in row]
+                cells = [_markdown_cell(value) for value in row]
+                while cells and not cells[-1]:
+                    cells.pop()
                 if any(cells):
                     rows.append(cells)
-            lines: list[str] = []
-            for index, cells in enumerate(rows):
-                line = " | ".join(cell for cell in cells if cell)
-                if not line:
-                    continue
-                lines.append(line)
-                if index == 0 and len(rows) > 1:
-                    # Preserve the sheet header as a Markdown table header so
-                    # chunks keep column meaning instead of bare rows.
-                    lines.append("| " + " | ".join("---" for _cell in cells) + " |")
+            if not rows:
+                continue
+            # A Markdown table needs one width for header, separator and data
+            # rows; pad every row to the widest one.
+            width = max(len(cells) for cells in rows)
+            for cells in rows:
+                cells.extend([""] * (width - len(cells)))
+            header, *body = rows
+            lines = [_markdown_row(header), _markdown_row(["---"] * width)]
+            lines.extend(_markdown_row(cells) for cells in body)
             text = "\n".join(lines).strip()
             if text:
                 sections.append(

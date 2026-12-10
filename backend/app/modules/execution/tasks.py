@@ -41,7 +41,7 @@ class TaskService:
             raise PermissionDeniedError(f"Missing permission: {', '.join(missing)}")
 
     async def _require_task_read(self, actor: UserContext, task: AgentTask) -> None:
-        if actor.is_superuser or task.user_id == actor.user_id:
+        if task.user_id == actor.user_id:
             return
         await self.permissions.require_resource_access(
             actor,
@@ -52,7 +52,7 @@ class TaskService:
         )
 
     async def _require_task_write(self, actor: UserContext, task: AgentTask) -> None:
-        if actor.is_superuser or task.user_id == actor.user_id:
+        if task.user_id == actor.user_id:
             return
         await self.permissions.require_resource_access(
             actor,
@@ -124,8 +124,9 @@ class TaskService:
         limit: int = 100,
     ) -> list[TaskOut]:
         self._require(actor, "executions:read")
+        can_read_all = actor.has("approvals:read_all")
         rows = await self.repo.list_tasks(
-            user_id=None if actor.is_superuser else actor.user_id,
+            user_id=None if can_read_all else actor.user_id,
             agent_id=agent_id,
             conversation_id=conversation_id,
             limit=limit,

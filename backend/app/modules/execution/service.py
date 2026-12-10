@@ -38,6 +38,7 @@ from app.core.exceptions import (
 from app.core.ids import new_id
 from app.core.logging import get_logger, request_id_var
 from app.infrastructure.database.session import get_session_factory
+from app.modules.audit_log.service import AuditService
 from app.modules.execution.artifact_manager import (
     STATUS_FAILED,
     STATUS_GENERATING,
@@ -207,7 +208,7 @@ async def _require_workflow_read(
 ) -> None:
     """Enforce the Workflow owner/scope on both direct and Agent-mode runs."""
 
-    if actor.is_superuser or workflow_snapshot.owner_id == actor.user_id:
+    if workflow_snapshot.owner_id == actor.user_id:
         return
     await PermissionService(db).require_resource_access(
         actor,
@@ -380,8 +381,23 @@ class ExecutionService:
         if missing:
             raise PermissionDeniedError(f"Missing permission: {', '.join(missing)}")
 
+    async def _personal_root_id(self, actor: UserContext) -> str:
+        """Provision the caller's personal file root (idempotent).
+
+        Agent conversations and executions always bind a workspace, so file
+        tools and memory scoping never fall back to an implicit directory.
+        Identity is the authenticated user, never a request-supplied id.
+        """
+
+        from app.modules.workspace.service import WorkspaceService
+
+        root = await WorkspaceService(self.db).ensure_personal_root(
+            actor.user_id, actor.username
+        )
+        return root.id
+
     async def _require_execution_read(self, actor: UserContext, execution: AgentExecution) -> None:
-        if actor.is_superuser or execution.user_id == actor.user_id:
+        if execution.user_id == actor.user_id:
             return
         if actor.has("approvals:read_all"):
             return
@@ -394,7 +410,7 @@ class ExecutionService:
         )
 
     async def _require_execution_write(self, actor: UserContext, execution: AgentExecution) -> None:
-        if actor.is_superuser or execution.user_id == actor.user_id:
+        if execution.user_id == actor.user_id:
             return
         await PermissionService(self.db).require_resource_access(
             actor,
@@ -411,7 +427,7 @@ class ExecutionService:
         return execution
 
     async def _load_conversation(self, conversation: Any, actor: UserContext) -> None:
-        if actor.is_superuser or conversation.user_id == actor.user_id:
+        if conversation.user_id == actor.user_id:
             return
         await PermissionService(self.db).require_resource_access(
             actor,
@@ -423,15 +439,9 @@ class ExecutionService:
 
     @staticmethod
     def _check_agent_access(actor: UserContext, snapshot: AgentSnapshot) -> None:
-        if snapshot.required_permissions:
-            missing = [code for code in snapshot.required_permissions if not actor.has(code)]
-            if missing:
-                raise PermissionDeniedError(
-                    f"Missing agent required permission: {', '.join(missing)}"
-                )
-        if snapshot.allowed_roles and not actor.is_superuser:
-            if not set(snapshot.allowed_roles).intersection(actor.roles):
-                raise PermissionDeniedError("Your role is not allowed to run this agent")
+        from app.modules.agent.service import AgentService
+
+        AgentService.require_snapshot_access(actor, snapshot)
 
     async def _require_target_access(
         self, actor: UserContext, execution: AgentExecution
@@ -442,7 +452,7 @@ class ExecutionService:
             from app.modules.workflow.service import WorkflowService
 
             snapshot = await WorkflowService(self.db).load_published(execution.workflow_id)
-            if not actor.is_superuser and snapshot.owner_id != actor.user_id:
+            if snapshot.owner_id != actor.user_id:
                 await PermissionService(self.db).require_resource_access(
                     actor,
                     resource_type="workflow",
@@ -484,7 +494,7 @@ class ExecutionService:
 
             workflow_id = agent_id.split(":", 1)[1]
             snapshot = await WorkflowService(self.db).load_published(workflow_id)
-            if not actor.is_superuser and snapshot.owner_id != actor.user_id:
+            if snapshot.owner_id != actor.user_id:
                 await PermissionService(self.db).require_resource_access(
                     actor,
                     resource_type="workflow",
@@ -506,10 +516,15 @@ class ExecutionService:
             await WorkspaceService(self.db).require_agent_root(
                 actor, agent_id, payload.root_id
             )
+            root_id = payload.root_id
+        elif agent_id.startswith("workflow:"):
+            root_id = None
+        else:
+            root_id = await self._personal_root_id(actor)
         conversation = await self.repo.create_conversation(
             agent_id=agent_id,
             user_id=actor.user_id,
-            root_id=payload.root_id or None,
+            root_id=root_id,
             title=payload.title.strip() or "新对话",
             workspace_path=payload.workspace_path,
         )
@@ -521,7 +536,7 @@ class ExecutionService:
     ) -> list[ConversationOut]:
         self._require(actor, "executions:read")
         rows = await self.repo.list_conversations(
-            user_id=None if actor.is_superuser else actor.user_id,
+            user_id=actor.user_id,
             agent_id=agent_id,
             limit=limit,
         )
@@ -554,18 +569,35 @@ class ExecutionService:
         payload: ExecutionCreate,
         root_id: str | None = None,
     ):
+        """Reuse or create the conversation, always inside one workspace.
+
+        A conversation belongs to exactly one user and one file root. Existing
+        bindings are inherited; an unbound one (created before personal
+        workspaces existed) is filled here instead of being left unscoped.
+        """
+
+        is_agent = not agent_id.startswith("workflow:")
         if payload.conversation_id:
             conversation = await self.repo.get_conversation(payload.conversation_id)
             if conversation is None:
                 raise NotFoundError(f"Conversation {payload.conversation_id} not found")
-            if not actor.is_superuser and conversation.user_id != actor.user_id:
+            if conversation.user_id != actor.user_id:
                 raise PermissionDeniedError("Conversation belongs to another user")
             if conversation.agent_id != agent_id:
                 raise ConflictError("Conversation belongs to a different agent/workflow")
-            if root_id and conversation.root_id != root_id:
-                raise ConflictError("Conversation belongs to a different workspace")
+            if conversation.root_id:
+                if root_id and conversation.root_id != root_id:
+                    raise ConflictError("Conversation belongs to a different workspace")
+                return conversation
+            target_root = root_id
+            if target_root is None and is_agent:
+                target_root = await self._personal_root_id(actor)
+            if target_root:
+                conversation.root_id = target_root
             return conversation
         title = (payload.input or agent_name or "新对话").strip().splitlines()[0][:120]
+        if root_id is None and is_agent:
+            root_id = await self._personal_root_id(actor)
         return await self.repo.create_conversation(
             agent_id=agent_id,
             user_id=actor.user_id,
@@ -616,7 +648,7 @@ class ExecutionService:
             artifact = found.get(artifact_id)
             if artifact is None:
                 raise NotFoundError(f"Artifact {artifact_id} not found")
-            if not actor.is_superuser and artifact.owner_id != actor.user_id:
+            if artifact.owner_id != actor.user_id:
                 await PermissionService(self.db).require_resource_access(
                     actor,
                     resource_type="artifact",
@@ -829,7 +861,7 @@ class ExecutionService:
                 # this execution explicitly opts in.
                 "attachments_temporary": bool(attachments)
                 and not metadata_opts_into_attachment_memory(payload.metadata),
-                "root_id": payload.root_id or None,
+                "root_id": conversation.root_id,
                 "workflow_id": workflow_snapshot.workflow_id if workflow_snapshot else None,
             },
             trace_id=trace_id,
@@ -890,7 +922,7 @@ class ExecutionService:
         if status is not None and status not in {item.value for item in ExecutionStatus}:
             raise ValidationError(f"Unknown execution status: {status}")
         rows = await self.repo.list_executions(
-            user_id=None if actor.is_superuser else actor.user_id,
+            user_id=actor.user_id,
             agent_id=agent_id,
             status=status,
             limit=limit,
@@ -1065,7 +1097,7 @@ class ExecutionService:
         limit: int = 200,
     ) -> list[ApprovalOut]:
         self._require(actor, "approvals:read")
-        can_read_all = actor.is_superuser or actor.has("approvals:read_all")
+        can_read_all = actor.has("approvals:read_all")
         rows = await self.repo.list_approvals(
             execution_id=execution_id,
             status=status,
@@ -1090,12 +1122,7 @@ class ExecutionService:
             raise ConflictError(f"Approval is already {approval.status}")
 
         execution = await self._load_execution(approval.execution_id)
-        can_read_all = actor.is_superuser or actor.has("approvals:read_all")
-        can_override = actor.is_superuser or actor.has("approvals:override")
-        if execution.user_id == actor.user_id and not can_override:
-            raise PermissionDeniedError(
-                "Self-approval is not allowed; another approver must decide"
-            )
+        can_read_all = actor.has("approvals:read_all")
         if not (can_read_all or execution.user_id == actor.user_id):
             await PermissionService(self.db).require_resource_access(
                 actor,
@@ -1127,6 +1154,22 @@ class ExecutionService:
         if result.rowcount != 1:
             await self.db.rollback()
             raise ConflictError("Approval was already resolved")
+        await AuditService(self.db).record(
+            actor_id=actor.user_id,
+            actor_username=actor.username,
+            action="approval.approve" if approved else "approval.reject",
+            resource_type="approval",
+            resource_id=approval.id,
+            result="success",
+            details={
+                "execution_id": execution.id,
+                "target_user_id": execution.user_id,
+                "tool_name": approval.tool_name,
+                "approved": approved,
+                "self_approval": execution.user_id == actor.user_id,
+            },
+            commit=False,
+        )
         await self.db.commit()
         approval.status = status
         approval.resolved_at = resolved_at
@@ -1575,6 +1618,8 @@ class ExecutionService:
                             workspace_path=workspace.path,
                             workspace_writable=workspace.writable,
                             workspace_id=workspace.workspace_id,
+                            workspace_personal=workspace.personal,
+                            workspace_owner_id=workspace.owner_id,
                             artifact_ids=(execution.input_payload or {}).get(
                                 "artifact_ids"
                             )
@@ -1592,6 +1637,8 @@ class ExecutionService:
                             workspace_path=workspace.path,
                             workspace_writable=workspace.writable,
                             workspace_id=workspace.workspace_id,
+                            workspace_personal=workspace.personal,
+                            workspace_owner_id=workspace.owner_id,
                         )
             await self._apply_result(execution_id, result, sink)
             if result.status == "completed" and execution.conversation_id:

@@ -442,6 +442,7 @@ class ModelService(ModelGateway):
                     name=config.name,
                     display_name=config.display_name or config.name,
                     provider_type=provider.provider_type,
+                    provider_name=provider.name,
                     model_name=config.model_name,
                     is_default=config.is_default,
                     description=config.description,

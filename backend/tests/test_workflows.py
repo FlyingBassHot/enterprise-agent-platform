@@ -115,7 +115,7 @@ async def create_user(
     client: AsyncClient,
     admin: dict[str, str],
     *,
-    role: str = "developer",
+    role: str = "user",
 ) -> tuple[str, dict[str, str]]:
     username = unique(f"user-{role}")
     created = await client.post(
@@ -637,56 +637,56 @@ async def test_disabled_and_draft_workflows_cannot_bind(
 async def test_workflow_permissions_and_ownership(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    _, viewer = await create_user(client, admin, role="viewer")
-    developer_id, developer = await create_user(client, admin)
-    other_id, other_developer = await create_user(client, admin)
+    _, member = await create_user(client, admin, role="user")
+    owner_id, owner = await create_user(client, admin, role="admin")
+    other_id, other_admin = await create_user(client, admin, role="admin")
 
-    viewer_create = await client.post(
+    member_create = await client.post(
         WORKFLOWS,
-        headers=viewer,
-        json={"name": unique("viewer-workflow"), "definition": simple_definition()},
+        headers=member,
+        json={"name": unique("member-workflow"), "definition": simple_definition()},
     )
-    assert viewer_create.status_code == 403, viewer_create.text
-    viewer_list = await client.get(WORKFLOWS, headers=viewer)
-    assert viewer_list.status_code == 200
+    assert member_create.status_code == 403, member_create.text
+    member_list = await client.get(WORKFLOWS, headers=member)
+    assert member_list.status_code == 403
 
-    workflow = await create_workflow(client, developer)
+    workflow = await create_workflow(client, owner)
     workflow_id = workflow["id"]
-    assert workflow["owner_id"] == developer_id
+    assert workflow["owner_id"] == owner_id
 
-    viewer_read = await client.get(f"{WORKFLOWS}/{workflow_id}", headers=viewer)
-    assert viewer_read.status_code == 200
-    viewer_validate = await client.post(
-        f"{WORKFLOWS}/{workflow_id}/validate", headers=viewer
+    member_read = await client.get(f"{WORKFLOWS}/{workflow_id}", headers=member)
+    assert member_read.status_code == 403
+    member_validate = await client.post(
+        f"{WORKFLOWS}/{workflow_id}/validate", headers=member
     )
-    assert viewer_validate.status_code == 200
-    viewer_publish = await client.post(
-        f"{WORKFLOWS}/{workflow_id}/publish", headers=viewer
+    assert member_validate.status_code == 403
+    member_publish = await client.post(
+        f"{WORKFLOWS}/{workflow_id}/publish", headers=member
     )
-    assert viewer_publish.status_code == 403
+    assert member_publish.status_code == 403
 
     other_update = await client.put(
         f"{WORKFLOWS}/{workflow_id}",
-        headers=other_developer,
+        headers=other_admin,
         json={"description": "hijacked"},
     )
     assert other_update.status_code == 403, other_update.text
     other_publish = await client.post(
-        f"{WORKFLOWS}/{workflow_id}/publish", headers=other_developer
+        f"{WORKFLOWS}/{workflow_id}/publish", headers=other_admin
     )
     assert other_publish.status_code == 403
 
     owner_publish = await client.post(
-        f"{WORKFLOWS}/{workflow_id}/publish", headers=developer
+        f"{WORKFLOWS}/{workflow_id}/publish", headers=owner
     )
     assert owner_publish.status_code == 200, owner_publish.text
     assert owner_publish.json()["current_version"] == 1
 
+    # Administrator rights alone do not cross the ownership boundary.
     admin_publish = await client.post(
         f"{WORKFLOWS}/{workflow_id}/publish", headers=admin
     )
-    assert admin_publish.status_code == 200, admin_publish.text
-    assert admin_publish.json()["current_version"] == 2
+    assert admin_publish.status_code == 403, admin_publish.text
 
     grant = await client.post(
         "/api/v1/permissions/grant",
@@ -702,23 +702,23 @@ async def test_workflow_permissions_and_ownership(
     assert grant.status_code == 201, grant.text
     granted_update = await client.put(
         f"{WORKFLOWS}/{workflow_id}",
-        headers=other_developer,
+        headers=other_admin,
         json={"description": "granted collaborator"},
     )
     assert granted_update.status_code == 200, granted_update.text
     granted_publish = await client.post(
-        f"{WORKFLOWS}/{workflow_id}/publish", headers=other_developer
+        f"{WORKFLOWS}/{workflow_id}/publish", headers=other_admin
     )
     assert granted_publish.status_code == 200, granted_publish.text
-    assert granted_publish.json()["current_version"] == 3
+    assert granted_publish.json()["current_version"] == 2
 
-    delete = await client.delete(f"{WORKFLOWS}/{workflow_id}", headers=viewer)
+    delete = await client.delete(f"{WORKFLOWS}/{workflow_id}", headers=member)
     assert delete.status_code == 403
 
-    # A fresh developer who is neither owner nor grantee cannot delete a draft.
+    # A fresh administrator who is neither owner nor grantee cannot delete a draft.
     outsider = await create_workflow(client, admin)
     outsider_delete = await client.delete(
-        f"{WORKFLOWS}/{outsider['id']}", headers=developer
+        f"{WORKFLOWS}/{outsider['id']}", headers=owner
     )
     assert outsider_delete.status_code == 403
     admin_delete = await client.delete(f"{WORKFLOWS}/{outsider['id']}", headers=admin)

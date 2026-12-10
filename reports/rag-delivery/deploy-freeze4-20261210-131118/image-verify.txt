@@ -1,0 +1,14 @@
+# backend image
+Python 3.13.18
+c23cb687c17bd1bdab3c4f31c01fbbdd0c4e44491026e39d7fadd9fc5e51bea2  app/modules/execution/service.py
+35509f12478e71df6d659a661016e32db7a905c0b5dbf94bd72da734a463663f  app/modules/permission/service.py
+2
+1
+# frontend-user image
+/usr/share/nginx/html/assets/ChatView-CEsul_JH.js
+工具调用审批: 1
+approval_required: 1
+approval_resolved: 1
+已批准，执行将继续: 1
+拒绝: 4
+批准: 3

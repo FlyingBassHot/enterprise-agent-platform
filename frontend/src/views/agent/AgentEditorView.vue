@@ -18,7 +18,6 @@ import type {
   PromptInfo,
   PromptVersion,
   ResolvedPrompt,
-  RoleInfo,
   SkillInfo,
   WorkflowInfo,
 } from '@/types/api'
@@ -52,7 +51,6 @@ const skillsLoading = ref(false)
 const workflows = ref<WorkflowInfo[]>([])
 const workflowsLoading = ref(false)
 const permissions = ref<PermissionInfo[]>([])
-const roles = ref<RoleInfo[]>([])
 
 const validation = ref<AgentValidation | null>(null)
 const validationVisible = ref(false)
@@ -157,9 +155,18 @@ function emptyConfig(): AgentConfig {
       approval_risk_levels: ['high', 'critical'],
       streaming: true,
     },
-    permissions: { required_permissions: [], allowed_roles: [] },
+    permissions: { required_permissions: [] },
     metadata: {},
   }
+}
+
+/** Drop the legacy allowed_roles field; access is governed by required_permissions. */
+function normalizeConfig(source: AgentConfig): AgentConfig {
+  const cloned = structuredClone(source)
+  cloned.permissions = {
+    required_permissions: cloned.permissions?.required_permissions || [],
+  }
+  return cloned
 }
 
 function describeError(value: unknown): string {
@@ -197,12 +204,10 @@ async function loadOptions() {
   workflowsLoading.value = false
 
   if (canManageRoles.value) {
-    const [permissionResult, roleResult] = await Promise.allSettled([
-      usersApi.permissions(),
-      usersApi.roles(),
-    ])
-    if (permissionResult.status === 'fulfilled') permissions.value = permissionResult.value
-    if (roleResult.status === 'fulfilled') roles.value = roleResult.value
+    const permissionResult = await Promise.allSettled([usersApi.permissions()])
+    if (permissionResult[0].status === 'fulfilled') {
+      permissions.value = permissionResult[0].value
+    }
   }
 }
 
@@ -260,7 +265,7 @@ async function loadAgent(id: string) {
     agent.value = data
     name.value = data.name
     description.value = data.description
-    config.value = structuredClone(data.draft_config)
+    config.value = normalizeConfig(data.draft_config)
     await loadPromptVersions(data.draft_config.prompt.prompt_id)
     syncPromptVariables()
   } catch (err) {
@@ -303,7 +308,7 @@ async function saveDraft(silent = false): Promise<boolean> {
       agentId.value = data.id
       await router.replace(`/agents/${data.id}/edit`)
     }
-    config.value = structuredClone(data.draft_config)
+    config.value = normalizeConfig(data.draft_config)
     if (!silent) ElMessage.success('草稿已保存')
     return true
   } catch {
@@ -817,7 +822,7 @@ onMounted(async () => {
       <div class="card">
         <div class="section-head">
           <h3>权限</h3>
-          <span class="muted">限制可调用该 Agent 的权限与角色；服务端最终裁决</span>
+          <span class="muted">限制可调用该 Agent 的权限；服务端最终裁决</span>
         </div>
         <div class="grid-2">
           <el-form-item label="所需权限 required_permissions">
@@ -853,37 +858,6 @@ onMounted(async () => {
               <span v-if="!config.permissions.required_permissions.length" class="muted">未配置</span>
               <div class="inline-hint muted">
                 当前账号无权读取权限清单，已保留现有配置且不可编辑。
-              </div>
-            </div>
-          </el-form-item>
-          <el-form-item label="允许角色 allowed_roles">
-            <el-select
-              v-if="roles.length"
-              v-model="config.permissions.allowed_roles"
-              multiple
-              filterable
-              placeholder="选择角色（留空表示不限制）"
-              class="full"
-            >
-              <el-option
-                v-for="role in roles"
-                :key="role.id"
-                :label="role.name"
-                :value="role.name"
-              />
-            </el-select>
-            <div v-else class="readonly-tags">
-              <el-tag
-                v-for="roleName in config.permissions.allowed_roles"
-                :key="roleName"
-                size="small"
-                class="perm-tag"
-              >
-                {{ roleName }}
-              </el-tag>
-              <span v-if="!config.permissions.allowed_roles.length" class="muted">未配置</span>
-              <div class="inline-hint muted">
-                {{ canManageRoles ? '角色列表加载失败或为空。' : '当前账号无权读取角色列表，已保留现有配置。' }}
               </div>
             </div>
           </el-form-item>

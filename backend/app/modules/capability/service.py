@@ -109,22 +109,22 @@ _PLAN: dict[str, _Plan] = {
     "runtime.browser": _Plan(
         version="1.1.0",
         dependencies=("binary.chromium", "binary.chromedriver", "settings.browser_enabled"),
-        required_permissions=("tools:execute",),
+        required_permissions=(),
         approval_policy="user_approval",
     ),
     "runtime.code_sandbox": _Plan(
         version="1.1.0",
         dependencies=("binary.docker", "settings.sandbox_enabled"),
-        required_permissions=("tools:execute",),
+        required_permissions=(),
         approval_policy="user_approval",
     ),
     "runtime.web_search": _Plan(
         dependencies=("settings.search_url",),
-        required_permissions=("tools:execute",),
+        required_permissions=(),
     ),
     "runtime.web_fetch": _Plan(
         dependencies=("settings.web_fetch_allowed_hosts",),
-        required_permissions=("tools:execute",),
+        required_permissions=(),
     ),
     "knowledge.retrieval": _Plan(
         dependencies=("knowledge.repository", "agent.retrieval_enabled"),
@@ -132,7 +132,7 @@ _PLAN: dict[str, _Plan] = {
     ),
     "workspace.current": _Plan(
         dependencies=("execution.workspace",),
-        required_permissions=("tools:execute",),
+        required_permissions=(),
     ),
     "model.tool_calling": _Plan(
         dependencies=("model.config", "model.provider", "model.supports_tools"),
@@ -152,7 +152,7 @@ _PLAN: dict[str, _Plan] = {
 _PLAN_BY_PREFIX: dict[str, _Plan] = {
     "tool": _Plan(
         dependencies=("tool.registry",),
-        required_permissions=("tools:execute",),
+        required_permissions=(),
         approval_policy="runtime_policy",
     ),
     "skill": _Plan(
@@ -165,7 +165,7 @@ _PLAN_BY_PREFIX: dict[str, _Plan] = {
     ),
     "workspace": _Plan(
         dependencies=("execution.workspace",),
-        required_permissions=("tools:execute",),
+        required_permissions=(),
     ),
     "model": _Plan(
         dependencies=("model.config",),

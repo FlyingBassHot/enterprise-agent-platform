@@ -17,9 +17,7 @@ from app.modules.permission.schemas import (
     LoginRequest,
     PermissionOut,
     ResourcePermissionGrant,
-    RoleCreate,
     RoleOut,
-    RoleUpdate,
     TokenResponse,
     UserCreate,
     UserOut,
@@ -164,25 +162,6 @@ async def list_roles(
     db: AsyncSession = Depends(get_db),
 ):
     return await PermissionService(db).list_roles()
-
-
-@users_router.post("/roles", response_model=RoleOut, status_code=201)
-async def create_role(
-    payload: RoleCreate,
-    _: UserContext = Depends(require_permission("roles:manage")),
-    db: AsyncSession = Depends(get_db),
-):
-    return await PermissionService(db).create_role(payload)
-
-
-@users_router.patch("/roles/{role_id}", response_model=RoleOut)
-async def update_role(
-    role_id: str,
-    payload: RoleUpdate,
-    _: UserContext = Depends(require_permission("roles:manage")),
-    db: AsyncSession = Depends(get_db),
-):
-    return await PermissionService(db).update_role(role_id, payload)
 
 
 @users_router.get("/permissions", response_model=list[PermissionOut])

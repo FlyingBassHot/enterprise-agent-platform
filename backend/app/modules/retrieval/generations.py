@@ -287,6 +287,11 @@ class IndexGenerationService:
 
     async def activate(self, generation_id: str) -> IndexGeneration:
         row = await self.get(generation_id)
+        # A rollback expires the ORM instance; reading an expired attribute on
+        # an async session would attempt sync IO. Keep plain values for the
+        # failure-recovery paths that run after commit/rollback.
+        row_id = row.id
+        physical_collection = row.physical_collection
         if row.status == "active":
             return row
         if row.status == "activating":
@@ -296,7 +301,7 @@ class IndexGenerationService:
         await self._assert_ready_to_activate(row)
         alias = row.collection
         previous = await self.active(alias)
-        if previous is not None and previous.id == row.id:
+        if previous is not None and previous.id == row_id:
             return row
         index = self._require_index()
 
@@ -304,7 +309,7 @@ class IndexGenerationService:
         marked = await self.db.execute(
             update(IndexGeneration)
             .where(
-                IndexGeneration.id == row.id,
+                IndexGeneration.id == row_id,
                 IndexGeneration.status == original_status,
             )
             .values(status="activating")
@@ -317,14 +322,16 @@ class IndexGenerationService:
 
         try:
             await self._finalize_activation(
-                generation_id=row.id, alias=alias, previous_id=previous.id if previous else None
+                generation_id=row_id,
+                alias=alias,
+                previous_id=previous.id if previous else None,
             )
         except Exception as exc:
             await self.db.rollback()
             # Leave the row in activating only if the DB itself is broken; a
             # recoverable failure restores the pre-activation status so ops can
             # retry without a restart.
-            await self._restore_status(row.id, original_status)
+            await self._restore_status(row_id, original_status)
             await self._best_effort_alias_sync(alias)
             logger.exception("index generation activation failed")
             if isinstance(exc, ConflictError):
@@ -335,7 +342,7 @@ class IndexGenerationService:
             ) from exc
 
         try:
-            await index.switch_alias(alias=alias, collection=row.physical_collection)
+            await index.switch_alias(alias=alias, collection=physical_collection)
         except Exception as exc:  # noqa: BLE001
             logger.exception("index alias switch failed after SQL activation")
             # ``_finalize_activation`` already committed; there is no open
@@ -345,10 +352,10 @@ class IndexGenerationService:
             # and alias consistent, then retry the alias once.
             if previous is not None:
                 await self._revert_to_previous(
-                    generation_id=row.id, previous_id=previous.id
+                    generation_id=row_id, previous_id=previous.id
                 )
             else:
-                await self._revert_to_no_active(row.id)
+                await self._revert_to_no_active(row_id)
             await self._best_effort_alias_sync(alias)
             raise ConflictError(
                 "Index alias switch failed; activation rolled back to the previous "

@@ -1,0 +1,710 @@
+{
+  "task": "memory-legacy-scope-migration-verify",
+  "generated_at": "2026-12-10T01:43:42.283898+00:00",
+  "database": "/data/platform.db",
+  "sqlite_authoritative": true,
+  "reindex_required": true,
+  "reindex_note": "migrated rows keep index_status='pending'; Qdrant payloads only change when the memory index job runs (W2). Until then semantic candidates cannot include them, while SQLite keyword recall already uses the new scope.",
+  "summary": {
+    "active_total": 52,
+    "legacy_rows": 0,
+    "conflicted": 1,
+    "settings": [
+      {
+        "user_id": "e562adf0-b0ab-4471-8e17-3e06df02e387",
+        "read_enabled": 1,
+        "write_enabled": 1,
+        "share_user": 0,
+        "share_workspace": 0
+      }
+    ],
+    "snapshot": "/host-home/Work/base_agent/enterprise-agent-platform/reports/rag-delivery/memory-legacy-migration-snapshot-20261210T013226Z.json",
+    "active_by_agent": [
+      {
+        "agent_id": "37b2909b-77c0-446a-b986-524d6b5c68f9",
+        "scope_key": "agent:37b2909b-77c0-446a-b986-524d6b5c68f9",
+        "n": 4
+      },
+      {
+        "agent_id": "71612739-9fde-4eec-abed-5e88880e1fb8",
+        "scope_key": "agent:71612739-9fde-4eec-abed-5e88880e1fb8",
+        "n": 33
+      },
+      {
+        "agent_id": "b8c0bf9f-5738-4ac0-8a06-7d05a3c16cdb",
+        "scope_key": "agent:b8c0bf9f-5738-4ac0-8a06-7d05a3c16cdb",
+        "n": 15
+      }
+    ]
+  },
+  "checks": [
+    {
+      "check": "no legacy/NULL agent rows remain",
+      "ok": true,
+      "detail": {
+        "rows": 0
+      }
+    },
+    {
+      "check": "active rows all carry exact agent scope",
+      "ok": true,
+      "detail": {
+        "active_total": 52,
+        "by_agent": [
+          {
+            "agent_id": "37b2909b-77c0-446a-b986-524d6b5c68f9",
+            "scope_key": "agent:37b2909b-77c0-446a-b986-524d6b5c68f9",
+            "n": 4
+          },
+          {
+            "agent_id": "71612739-9fde-4eec-abed-5e88880e1fb8",
+            "scope_key": "agent:71612739-9fde-4eec-abed-5e88880e1fb8",
+            "n": 33
+          },
+          {
+            "agent_id": "b8c0bf9f-5738-4ac0-8a06-7d05a3c16cdb",
+            "scope_key": "agent:b8c0bf9f-5738-4ac0-8a06-7d05a3c16cdb",
+            "n": 15
+          }
+        ]
+      }
+    },
+    {
+      "check": "conflicted row untouched",
+      "ok": true,
+      "detail": [
+        {
+          "id": "f2bca608-2bbc-4649-b555-beae7e68b283",
+          "user_id": "e562adf0-b0ab-4471-8e17-3e06df02e387",
+          "agent_id": "b8c0bf9f-5738-4ac0-8a06-7d05a3c16cdb",
+          "scope_key": "agent:b8c0bf9f-5738-4ac0-8a06-7d05a3c16cdb",
+          "status": "conflicted"
+        }
+      ]
+    },
+    {
+      "check": "owner sharing switches unchanged (absent row = defaults)",
+      "ok": true,
+      "detail": {
+        "settings": [
+          {
+            "user_id": "e562adf0-b0ab-4471-8e17-3e06df02e387",
+            "read_enabled": 1,
+            "write_enabled": 1,
+            "share_user": 0,
+            "share_workspace": 0
+          }
+        ],
+        "owner_row": null
+      }
+    },
+    {
+      "check": "snapshot diff is limited to agent_id/scope_key",
+      "ok": true,
+      "detail": {
+        "snapshot_rows": 47,
+        "missing": [],
+        "unexpected_changes": []
+      }
+    },
+    {
+      "check": "snapshot owner/status preserved",
+      "ok": true,
+      "detail": {
+        "snapshot_rows": 47
+      }
+    },
+    {
+      "check": "agent scope: owner + 37b2909b-77c0-446a-b986-524d6b5c68f9 sees only its rows",
+      "ok": true,
+      "detail": {
+        "hits": 4,
+        "sample": [
+          "804c192d-f943-48e7-832c-ac799295161f",
+          "792517dc-9544-4314-b847-d6e9bff66768",
+          "2d1acb1b-51a2-4aa6-bf55-a3b3085e525a"
+        ],
+        "wrong_agent_ids": []
+      }
+    },
+    {
+      "check": "cross-user: other user cannot read 37b2909b-77c0-446a-b986-524d6b5c68f9 rows",
+      "ok": true,
+      "detail": {
+        "hits": []
+      }
+    },
+    {
+      "check": "agent scope: owner + 71612739-9fde-4eec-abed-5e88880e1fb8 sees only its rows",
+      "ok": true,
+      "detail": {
+        "hits": 24,
+        "sample": [
+          "c8e6c0ca-6cc7-4448-ad5c-89cdb0a83ef4",
+          "0239d67e-f32f-4fa4-8b9d-ecf60134b3bd",
+          "7a6b71c6-e235-4300-9b87-1790b2e06024"
+        ],
+        "wrong_agent_ids": []
+      }
+    },
+    {
+      "check": "cross-user: other user cannot read 71612739-9fde-4eec-abed-5e88880e1fb8 rows",
+      "ok": true,
+      "detail": {
+        "hits": []
+      }
+    },
+    {
+      "check": "agent scope: owner + b8c0bf9f-5738-4ac0-8a06-7d05a3c16cdb sees only its rows",
+      "ok": true,
+      "detail": {
+        "hits": 15,
+        "sample": [
+          "95aba421-bbb5-4992-9821-8cc1cd121756",
+          "7e749c18-58b6-4329-ab6c-6d4477ef6eb7",
+          "889e8ac0-239c-4abf-b16d-91b8223e8369"
+        ],
+        "wrong_agent_ids": []
+      }
+    },
+    {
+      "check": "cross-user: other user cannot read b8c0bf9f-5738-4ac0-8a06-7d05a3c16cdb rows",
+      "ok": true,
+      "detail": {
+        "hits": []
+      }
+    },
+    {
+      "check": "NULL-agent legacy path returns nothing",
+      "ok": true,
+      "detail": {
+        "hits": []
+      }
+    },
+    {
+      "check": "agent scope only (sharing off)",
+      "ok": true,
+      "detail": {
+        "hits": [
+          "synthetic-synthetic-agent-a-agent-synthetic-user-1"
+        ],
+        "allowed": [
+          "synthetic-synthetic-agent-a-agent-synthetic-user-1"
+        ],
+        "forbidden_user_rows": []
+      }
+    },
+    {
+      "check": "user scope visible with share_user",
+      "ok": true,
+      "detail": {
+        "hits": [
+          "synthetic-synthetic-agent-a-agent-synthetic-user-1",
+          "synthetic-synthetic-user-1-user-synthetic-user-1"
+        ],
+        "allowed": [
+          "synthetic-synthetic-agent-a-agent-synthetic-user-1",
+          "synthetic-synthetic-user-1-user-synthetic-user-1"
+        ],
+        "forbidden_user_rows": []
+      }
+    },
+    {
+      "check": "workspace scope visible with share_workspace + exact id",
+      "ok": true,
+      "detail": {
+        "hits": [
+          "synthetic-synthetic-agent-a-agent-synthetic-user-1",
+          "synthetic-synthetic-ws-1-workspace-synthetic-user-1"
+        ],
+        "allowed": [
+          "synthetic-synthetic-agent-a-agent-synthetic-user-1",
+          "synthetic-synthetic-ws-1-workspace-synthetic-user-1"
+        ],
+        "forbidden_user_rows": []
+      }
+    },
+    {
+      "check": "workspace scope hidden when workspace_id is absent",
+      "ok": true,
+      "detail": {
+        "hits": [
+          "synthetic-synthetic-agent-a-agent-synthetic-user-1"
+        ],
+        "allowed": [
+          "synthetic-synthetic-agent-a-agent-synthetic-user-1"
+        ],
+        "forbidden_user_rows": []
+      }
+    },
+    {
+      "check": "cross-agent: agent B sees only its own agent row",
+      "ok": true,
+      "detail": {
+        "hits": [
+          "synthetic-synthetic-agent-b-agent-synthetic-user-1"
+        ],
+        "allowed": [
+          "synthetic-synthetic-agent-b-agent-synthetic-user-1"
+        ],
+        "forbidden_user_rows": []
+      }
+    },
+    {
+      "check": "cross-user: user 2 never sees user 1 rows",
+      "ok": true,
+      "detail": {
+        "hits": [
+          "synthetic-synthetic-agent-a-agent-synthetic-user-2",
+          "synthetic-synthetic-user-2-user-synthetic-user-2"
+        ],
+        "allowed": [
+          "synthetic-synthetic-agent-a-agent-synthetic-user-2",
+          "synthetic-synthetic-user-2-user-synthetic-user-2"
+        ],
+        "forbidden_user_rows": []
+      }
+    },
+    {
+      "check": "workspace scope: unrelated workspace id stays hidden",
+      "ok": true,
+      "detail": {
+        "hits": [
+          "synthetic-synthetic-agent-a-agent-synthetic-user-1"
+        ],
+        "workspace_2_row": [
+          "synthetic-synthetic-ws-2-workspace-synthetic-user-1"
+        ]
+      }
+    },
+    {
+      "check": "RetrievalService agent filter: 37b2909b-77c0-446a-b986-524d6b5c68f9",
+      "ok": true,
+      "detail": {
+        "hits": 1,
+        "wrong_agent_ids": []
+      }
+    },
+    {
+      "check": "RetrievalService agent filter: 71612739-9fde-4eec-abed-5e88880e1fb8",
+      "ok": true,
+      "detail": {
+        "hits": 3,
+        "wrong_agent_ids": []
+      }
+    },
+    {
+      "check": "RetrievalService agent filter: b8c0bf9f-5738-4ac0-8a06-7d05a3c16cdb",
+      "ok": true,
+      "detail": {
+        "hits": 1,
+        "wrong_agent_ids": []
+      }
+    },
+    {
+      "check": "RetrievalService never reads the legacy NULL bucket",
+      "ok": true,
+      "detail": {
+        "hits": []
+      }
+    },
+    {
+      "check": "Qdrant payload audit (informational; reindex required)",
+      "ok": true,
+      "detail": {
+        "points_found": 47,
+        "payload_agents": [
+          "None"
+        ],
+        "total_points": 52,
+        "error": null
+      }
+    }
+  ],
+  "failed": [],
+  "qdrant": {
+    "collection": "user_memories_v1__g20261210011005_b64fbfa7",
+    "generation": "g20261210011005_b64fbfa7",
+    "index_version": "1",
+    "points_for_ids": [
+      {
+        "id": "020fe1fb-ecd9-5e87-a2d9-fda0d4e1c13b",
+        "memory_id": "7bf7ff5b-69e1-46e3-8e31-7cc83f548aa7",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "063aad3d-4da3-5368-9cf9-9948bd31e690",
+        "memory_id": "669d7044-e13e-4f36-b2b8-0982f0a5d958",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "0b6707bd-8482-5635-b003-ea8a7bdf75f4",
+        "memory_id": "e91338dd-2198-4514-bc94-48e15345b954",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "0f6b1e79-6901-5f8e-aaa3-fb31f5148e1e",
+        "memory_id": "2d1acb1b-51a2-4aa6-bf55-a3b3085e525a",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "162cedce-0b66-512f-8752-b4295e29d696",
+        "memory_id": "1b89217a-fb4e-4930-aaa8-882a14a3e6c1",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "259a4ec8-610a-5fa7-a348-8c729ae40263",
+        "memory_id": "7a6b71c6-e235-4300-9b87-1790b2e06024",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "3d021bbc-197f-59cc-9bfa-08285d9f1760",
+        "memory_id": "7520f01c-d19f-4dca-839b-28bf97fd9d55",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "3f05552c-f7cb-5f2e-9797-fb37e30299bc",
+        "memory_id": "1bf4c9d6-68ad-464a-9166-f3291827b53e",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "3fa9d25e-7192-5e3e-84bc-0ea0ed34f7ab",
+        "memory_id": "792517dc-9544-4314-b847-d6e9bff66768",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "4e7e60b8-2f1b-5b1c-84c5-1fcf45a05154",
+        "memory_id": "0239d67e-f32f-4fa4-8b9d-ecf60134b3bd",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "57a55451-5235-5efa-921e-608943195bbf",
+        "memory_id": "9c790b2b-faab-4c0c-82b5-c65a1406875c",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "601b770b-f73b-596a-bf2e-2aaae6c68543",
+        "memory_id": "20698e52-f643-4e89-815d-0dab7f2d688c",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "64170636-1117-5c7c-86d0-00c4cae9af11",
+        "memory_id": "7e749c18-58b6-4329-ab6c-6d4477ef6eb7",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "69b112cc-d9df-5711-89f1-b5d315fa9e4d",
+        "memory_id": "1c2cd199-9d74-4276-9993-1a4569afacbc",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "755c9dc8-37a1-5177-a955-60de841eff4f",
+        "memory_id": "f4c4e3e0-4530-4eb1-9de7-8941f4166e86",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "7938e778-e7dc-51cf-b3ef-37aff5f59e3e",
+        "memory_id": "df9f54a3-fcab-41f4-9e0e-000f9d03d0f2",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "79cbf2c0-00c6-5f7d-923b-982c2dc0c39e",
+        "memory_id": "f9d7cfaf-3368-4f42-bbe3-aad519e75089",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "79ef9450-9f11-5c21-a0d1-f4491a05cc49",
+        "memory_id": "9849d5e8-6793-4a7e-9955-ba7afd9a7dcb",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "805d3151-38f6-5f4a-9bb5-63ab775d2ed6",
+        "memory_id": "3b51f3c5-392e-49e1-ac2f-13e687a03267",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "84f36c27-4305-5e6d-8d67-0c3c259583ff",
+        "memory_id": "880157c0-7c26-4b93-a73f-c8021a056bb7",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "8756e5e4-3ae3-5d00-ad76-4eff65edf4bb",
+        "memory_id": "f34aac75-8ca8-4b85-9734-1b4a2fedd36f",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "90134010-d0a7-5d84-931c-fd61d738122e",
+        "memory_id": "e594319e-bedc-4b7a-ad2f-e39d75e305c0",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "94cd4a7c-4e69-5d44-ad5c-4ca43715d327",
+        "memory_id": "816fc90a-62b6-4b57-97f9-9c6fdeaf579c",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "993c241f-32c0-558c-8143-3010b4579bc3",
+        "memory_id": "5ddff4b3-1222-4e6f-9da7-3bdb40b554c1",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "9aa955ba-d830-504c-869c-d722dfb6460f",
+        "memory_id": "5ed8f6db-b9ec-4c65-ba70-5552fa66fa01",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "9fc66b2c-7e0c-54ee-bff9-d448c591f03c",
+        "memory_id": "c8e6c0ca-6cc7-4448-ad5c-89cdb0a83ef4",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "a08431b4-e2a3-509d-8907-41efbdfa9f51",
+        "memory_id": "f5042cb2-d094-4792-b58a-f60ea25307cc",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "a0bc7715-4c69-5afe-b420-53912f56f391",
+        "memory_id": "cb2037f3-7eb6-4b80-b21c-dcf24b3cca3c",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "a2e596dc-6b7b-5977-8e04-894e9eda8cee",
+        "memory_id": "5d28e7f0-b6f6-475b-b68f-d930ae164776",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "aef0f55f-eddd-5888-8bcf-f3fb7af3f100",
+        "memory_id": "64035f4b-9e2d-48d2-9037-6b95eacf289b",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "b2cc0bd3-c616-54f9-ab5d-8cafded6c215",
+        "memory_id": "597c5ec9-c6b1-41a3-aa7e-8335fdf1fa00",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "bdc10150-1938-552b-92f0-06c17049335e",
+        "memory_id": "38dc04ab-e91c-49a6-8e23-593d3df7bc2c",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "cc34d6d8-3864-5047-8730-81b1928747d3",
+        "memory_id": "5c61f04b-e17b-40bd-8aad-122a0a2e5cff",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "cdf9df84-e829-5b11-9c9c-dcca8d623f4c",
+        "memory_id": "95aba421-bbb5-4992-9821-8cc1cd121756",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "d104946d-a46e-5081-85b5-76871022982d",
+        "memory_id": "be60ecc5-561c-44af-9ce1-318707414b00",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "d30b27ec-a318-5f6f-b17a-113a474bd82f",
+        "memory_id": "daca5f40-b7b9-4f16-894d-e21530acc8fe",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "d632e2bc-9e8b-587b-9fc2-c221a78ba38b",
+        "memory_id": "def56380-2146-4250-a1eb-f7412ef153bd",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "d7a85a24-03b7-5cf7-ba59-dc597247adff",
+        "memory_id": "504b717c-5489-40ce-aa18-089f437044b3",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "dbc5c1c9-7ba4-57b9-8fe1-87fb49b6a140",
+        "memory_id": "0d743558-f151-476f-a71b-ca9d74b8e034",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "dfea0899-d741-5663-89bf-958861bed0ed",
+        "memory_id": "804c192d-f943-48e7-832c-ac799295161f",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "e3b6ef51-f0fe-54bd-9277-1b1a49f5ff8c",
+        "memory_id": "dd14a92e-e577-4280-8ed7-7d13d9aa357a",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "e9aef5b8-4e67-5208-a8db-767684c155a1",
+        "memory_id": "f1405cbc-31d1-4a0c-9d85-8eae2c5d6f01",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "f101538e-b084-5899-9d48-6eaed47e5d3b",
+        "memory_id": "b5ac6319-c145-4937-b90e-728bf8a8501d",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "f3841b24-c2c9-5a7b-87b8-67632af3ca0b",
+        "memory_id": "3be89059-73a2-41c2-a473-bbff1f4c75dc",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "f5c9263b-c425-5ecd-a90b-e770e325afba",
+        "memory_id": "ef60323b-02d1-4baf-ab03-bcbd127fd6f4",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "fd67ec08-28b7-5bed-9470-d3cff4ab1ce9",
+        "memory_id": "889e8ac0-239c-4abf-b16d-91b8223e8369",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      },
+      {
+        "id": "ffd7b93f-0276-5256-aed3-4f2486fa8e88",
+        "memory_id": "85fadf89-db54-424d-ab97-9da42d52a1c8",
+        "agent_id": null,
+        "scope": "agent",
+        "scope_key": "agent:legacy",
+        "index_version": "1"
+      }
+    ],
+    "total_points": 52,
+    "error": null
+  }
+}

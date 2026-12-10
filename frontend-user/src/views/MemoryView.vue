@@ -148,11 +148,6 @@ const hasFilters = computed(() =>
   Boolean(filters.query.trim() || filters.kind || filters.scope || filters.status),
 )
 
-const filteredMemories = computed(() => {
-  if (!filters.status) return memories.value
-  return memories.value.filter((memory) => memoryStatus(memory) === filters.status)
-})
-
 const conflictCount = computed(() => conflictMemories.value.length)
 const dialogTitle = computed(() => (editingId.value ? '编辑记忆' : '新增记忆'))
 const widening = computed(
@@ -281,6 +276,15 @@ function formatConfidence(value: number): string {
 }
 
 function listParams() {
+  return {
+    query: filters.query.trim() || undefined,
+    kind: filters.kind || undefined,
+    scope: filters.scope || undefined,
+    status: filters.status || undefined,
+  }
+}
+
+function clearParams() {
   return {
     query: filters.query.trim() || undefined,
     kind: filters.kind || undefined,
@@ -516,10 +520,8 @@ async function removeMemory(memory: MemoryInfo) {
   deletingId.value = memory.id
   try {
     await memoryApi.remove(memory.id)
-    memories.value = memories.value.filter((item) => item.id !== memory.id)
-    conflictMemories.value = conflictMemories.value.filter((item) => item.id !== memory.id)
     ElMessage.success('记忆已删除')
-    await loadMeta()
+    await refreshAll()
   } catch (err) {
     mutationFailed(err, '删除记忆')
   } finally {
@@ -532,7 +534,7 @@ async function clearMemories() {
   const condition = filters.query.trim() || filters.kind ? '（并匹配当前搜索与类型筛选）' : ''
   try {
     await ElMessageBox.confirm(
-      `确定清空${scopeText}下${condition}的长期记忆吗？该操作不可撤销。`,
+      `确定清空${scopeText}下${condition}的长期记忆吗？包含待确认冲突与已归档记忆，该操作不可撤销。`,
       '清空长期记忆',
       {
         confirmButtonText: '确认清空',
@@ -545,7 +547,7 @@ async function clearMemories() {
   }
   clearing.value = true
   try {
-    await memoryApi.clear(listParams())
+    await memoryApi.clear(clearParams())
     await refreshAll()
     ElMessage.success('长期记忆已清空')
   } catch (err) {
@@ -567,10 +569,9 @@ async function archiveMemory(memory: MemoryInfo) {
   }
   deletingId.value = memory.id
   try {
-    const updated = await memoryApi.archive(memory.id)
-    replaceMemory(updated)
-    void loadConflicts()
+    await memoryApi.archive(memory.id)
     ElMessage.success('记忆已归档')
+    await refreshAll()
   } catch (err) {
     mutationFailed(err, '归档记忆')
   } finally {
@@ -609,22 +610,15 @@ async function submitResolve() {
       }
       payload.merged_content = merged
     }
-    const updated = await memoryApi.resolve(memory.id, payload)
-    replaceMemory(updated)
-    void loadConflicts()
+    await memoryApi.resolve(memory.id, payload)
     resolveVisible.value = false
     ElMessage.success('冲突已处理')
+    await refreshAll()
   } catch (err) {
     mutationFailed(err, '处理冲突')
   } finally {
     resolving.value = false
   }
-}
-
-function replaceMemory(updated: MemoryInfo) {
-  const index = memories.value.findIndex((item) => item.id === updated.id)
-  if (index >= 0) memories.value[index] = updated
-  else memories.value.unshift(updated)
 }
 
 async function openHistory(memory: MemoryInfo) {
@@ -903,7 +897,7 @@ onMounted(() => {
       <div class="card table-card">
         <el-table
           v-loading="loading"
-          :data="filteredMemories"
+          :data="memories"
           row-key="id"
           empty-text="暂无长期记忆"
         >
@@ -933,7 +927,9 @@ onMounted(() => {
 
           <el-table-column label="内容" min-width="280">
             <template #default="{ row }">
-              <div class="memory-content">{{ row.content }}</div>
+              <div class="memory-content">
+                {{ row.content || (memoryStatus(row) === 'deleted' ? '（已删除，内容已清除）' : '') }}
+              </div>
               <div v-if="row.summary" class="memory-summary muted">{{ row.summary }}</div>
             </template>
           </el-table-column>
@@ -990,7 +986,13 @@ onMounted(() => {
 
           <el-table-column label="操作" width="250" fixed="right">
             <template #default="{ row }">
-              <el-button link type="primary" :icon="Clock" @click="openHistory(row)">
+              <el-button
+                v-if="memoryStatus(row) !== 'deleted'"
+                link
+                type="primary"
+                :icon="Clock"
+                @click="openHistory(row)"
+              >
                 历史
               </el-button>
               <el-button

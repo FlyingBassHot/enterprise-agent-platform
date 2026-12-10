@@ -36,6 +36,12 @@ from app.modules.knowledge.vector_store import HeuristicReranker, Reranker
 from app.modules.model.models import ModelConfig, ModelProvider
 from app.modules.model.rag_roles import ROLE_EMBEDDING, ROLE_RERANKER, RagRoleService
 from app.modules.model.repository import ModelRepository
+from app.modules.model.rerank import (
+    build_rerank_payload,
+    extract_rerank_results,
+    normalize_rerank_style,
+    rerank_url,
+)
 
 logger = get_logger(__name__)
 
@@ -155,14 +161,15 @@ async def resolve_embedding_binding(
 
 @dataclass(slots=True)
 class RoleReranker:
-    """OpenAI/Jina-compatible ``/rerank`` adapter; secrets stay in memory."""
+    """Rerank adapter for OpenAI/Jina-compatible and DashScope native APIs."""
 
     base_url: str
     api_key: str
     model: str
-    endpoint: str = "/rerank"
+    endpoint: str = ""
     timeout: float = 10.0
     transport: httpx.AsyncBaseTransport | None = None
+    style: str = "openai"
 
     async def rerank(
         self,
@@ -173,16 +180,17 @@ class RoleReranker:
     ) -> list[RetrievalChunk]:
         if not chunks:
             return []
-        body = {
-            "model": self.model,
-            "query": query,
-            "documents": [chunk.content for chunk in chunks],
-            "top_n": max(1, int(top_k)),
-        }
+        body = build_rerank_payload(
+            style=self.style,
+            model=self.model,
+            query=query,
+            documents=[chunk.content for chunk in chunks],
+            top_n=max(1, int(top_k)),
+        )
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        url = f"{self.base_url.rstrip('/')}/{self.endpoint.lstrip('/')}"
+        url = rerank_url(self.base_url, self.endpoint, self.style)
         try:
             async with httpx.AsyncClient(
                 timeout=self.timeout, transport=self.transport
@@ -195,8 +203,8 @@ class RoleReranker:
         if response.status_code >= 400:
             raise ModelError(f"Reranker returned HTTP {response.status_code}")
         payload = response.json()
-        results = payload.get("results", payload) if isinstance(payload, dict) else payload
-        if not isinstance(results, list):
+        results = extract_rerank_results(self.style, payload)
+        if results is None:
             raise ModelError("Reranker returned an unexpected payload")
         ranked: list[tuple[float, RetrievalChunk]] = []
         for item in results:
@@ -237,13 +245,14 @@ async def resolve_reranker(
         )
     if not provider.base_url:
         raise ValidationError("Reranker provider has no base_url")
-    endpoint = str((config.extra or {}).get("rerank_endpoint") or "/rerank")
+    extra = config.extra or {}
     return RoleReranker(
         base_url=provider.base_url,
         api_key=api_key,
         model=config.model_name,
-        endpoint=endpoint,
+        endpoint=str(extra.get("rerank_endpoint") or ""),
         timeout=settings.embedding_timeout_seconds,
+        style=normalize_rerank_style(extra.get("rerank_style")),
     )
 
 

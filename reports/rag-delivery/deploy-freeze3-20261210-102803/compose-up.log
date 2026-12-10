@@ -1,0 +1,7 @@
+time="2026-12-10T10:34:11+08:00" level=warning msg="Found orphan containers (enterprise-agent-platform-opencode-go-adapter-1) for this project. If you removed or renamed this service in your compose file, you can run this command with the --remove-orphans flag to clean it up."
+ Container enterprise-agent-platform-backend-1 Recreate 
+ Container enterprise-agent-platform-backend-1 Recreated 
+ Container enterprise-agent-platform-backend-1 Starting 
+ Container enterprise-agent-platform-backend-1 Started 
+ Container enterprise-agent-platform-backend-1 Waiting 
+ Container enterprise-agent-platform-backend-1 Healthy 

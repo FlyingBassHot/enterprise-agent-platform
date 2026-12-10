@@ -44,9 +44,26 @@ from app.modules.memory.planner import (
 )
 from app.modules.memory.semantic import SemanticMemoryHit
 from app.modules.memory.service import MemoryService
+from app.modules.permission.models import Permission, RolePermission
+from app.modules.permission.repository import PermissionRepository
 from tests.test_agents import create_user
 
 API = "/api/v1/memories"
+
+
+async def _grant_memory_write_all(db: AsyncSession) -> None:
+    """Give the admin role the independent cross-user write code.
+
+    ``memory:write_all`` is never implied by the admin role or the superuser
+    flag, so the grant has to be stored explicitly before the write succeeds.
+    """
+
+    role = await PermissionRepository(db).get_role_by_name("admin")
+    assert role is not None
+    permission = await db.scalar(select(Permission).where(Permission.code == "memory:write_all"))
+    assert permission is not None
+    db.add(RolePermission(role_id=role.id, permission_id=permission.id))
+    await db.commit()
 
 
 class ScriptedPlanner:
@@ -735,7 +752,12 @@ async def test_memory_lifecycle_api_versions_sources_patch_and_archive(
     assert archived.status_code == 200, archived.text
     assert archived.json()["status"] == "archived"
     listed = await client.get(API, headers=headers)
-    assert memory_id not in [item["id"] for item in listed.json()]
+    archived_row = next(
+        item for item in listed.json() if item["id"] == memory_id
+    )
+    assert archived_row["status"] == "archived"
+    active_only = await client.get(API, params={"status": "active"}, headers=headers)
+    assert memory_id not in [item["id"] for item in active_only.json()]
 
 
 async def test_conflict_resolution_and_consolidation_api(
@@ -1286,9 +1308,23 @@ async def test_admin_cross_user_write_requires_purpose_and_audits(
     memory_id = created.json()["id"]
     admin_api = f"/api/v1/admin/memories/{user_id}/{memory_id}"
 
-    missing_purpose = await client.patch(
-        admin_api, json={"content": "管理员修订"}, headers=admin
+    # No implicit grant: the admin role (and superuser flag) alone may not write
+    # another user's memory, and the refusal must not mutate the row.
+    denied = await client.patch(
+        admin_api,
+        params={"purpose": "support_fix"},
+        json={"content": "未授权修订", "expected_revision": 1},
+        headers=admin,
     )
+    assert denied.status_code == 403, denied.text
+    unchanged = await db.scalar(select(UserMemory).where(UserMemory.id == memory_id))
+    assert unchanged is not None
+    assert unchanged.content == "跨用户写入原文"
+    assert unchanged.revision == 1
+
+    await _grant_memory_write_all(db)
+
+    missing_purpose = await client.patch(admin_api, json={"content": "管理员修订"}, headers=admin)
     assert missing_purpose.status_code == 422, missing_purpose.text
     updated = await client.patch(
         admin_api,

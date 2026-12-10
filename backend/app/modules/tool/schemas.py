@@ -243,6 +243,19 @@ class ToolOut(BaseModel):
     created_by: str | None = None
     created_at: datetime
     updated_at: datetime
+    # Administrators blacklist individual users per tool; an empty list means
+    # every authenticated user may call it.
+    denied_user_ids: list[str] = Field(default_factory=list)
+
+
+class ToolDenialOut(BaseModel):
+    user_id: str
+    username: str
+    display_name: str = ""
+
+
+class ToolDenialUpdate(BaseModel):
+    user_ids: list[str] = Field(default_factory=list)
 
 
 class ToolTestRequest(BaseModel):

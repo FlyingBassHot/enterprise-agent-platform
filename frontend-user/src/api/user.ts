@@ -36,6 +36,7 @@ function memoryQuery(params: MemoryListParams): Record<string, string | number> 
   if (text) query.query = text
   if (params.kind) query.kind = params.kind
   if (params.scope) query.scope = params.scope
+  if (params.status) query.status = params.status
   const workspaceId = params.workspace_id?.trim()
   if (workspaceId) query.workspace_id = workspaceId
   const agentId = params.agent_id?.trim()
@@ -101,7 +102,7 @@ export const userAgentsApi = {
       .then((r) => unwrapList(r.data, 'conversations')),
   createConversation: (
     agentId: string,
-    payload: { title?: string; workspace_path?: string } = {},
+    payload: { title?: string; root_id?: string | null; workspace_path?: string } = {},
   ) =>
     client
       .post<ConversationInfo>(`/workspaces/agents/${agentId}/conversations`, payload)

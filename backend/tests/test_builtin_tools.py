@@ -356,11 +356,11 @@ async def test_read_artifact_denies_other_user(
     )
     assert upload.status_code == 201, upload.text
 
-    username = f"viewer_{uuid.uuid4().hex[:8]}"
+    username = f"user_{uuid.uuid4().hex[:8]}"
     created = await client.post(
         f"{API}/users",
         headers=admin,
-        json={"username": username, "password": "viewer-pass-123", "role_names": ["viewer"]},
+        json={"username": username, "password": "user-pass-123", "role_names": ["user"]},
     )
     assert created.status_code == 201, created.text
 
@@ -510,7 +510,7 @@ async def test_sync_native_skips_conflicting_source_type(
         Tool(
             name=name,
             display_name=name,
-            description="operator-owned http tool",
+            description="user-owned http tool",
             version="1.0.0",
             source_type="http",
             input_schema={"type": "object", "properties": {}},

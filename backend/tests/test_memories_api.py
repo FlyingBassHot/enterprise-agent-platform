@@ -10,6 +10,8 @@ from app.main import app as _app
 from app.modules.audit_log.models import AuditLog
 from app.modules.memory.models import UserMemory, fingerprint_for
 from app.modules.memory.router import admin_router
+from app.modules.permission.models import Permission, RolePermission
+from app.modules.permission.repository import PermissionRepository
 from tests.test_agents import create_user
 
 API = "/api/v1/memories"
@@ -257,6 +259,46 @@ async def test_clear_with_filters(
     assert (await client.get(API, headers=headers)).json() == []
 
 
+async def test_conflicts_are_listed_deletable_and_cleared(
+    client: AsyncClient, admin: dict[str, str], db: AsyncSession
+) -> None:
+    _, headers, user_id = await create_user(client, admin)
+    active_id = await _seed_memory(db, user_id=user_id, content="保留的正常记忆")
+    conflict_id = await _seed_memory(db, user_id=user_id, content="等待确认的冲突记忆")
+    conflict = await db.get(UserMemory, conflict_id)
+    conflict.status = "conflicted"
+    await db.commit()
+
+    listed = (await client.get(API, headers=headers)).json()
+    assert {item["id"]: item["status"] for item in listed} == {
+        active_id: "active",
+        conflict_id: "conflicted",
+    }
+
+    only_conflicts = await client.get(
+        API, params={"status": "conflicted"}, headers=headers
+    )
+    assert only_conflicts.status_code == 200, only_conflicts.text
+    assert [item["id"] for item in only_conflicts.json()] == [conflict_id]
+
+    bad_status = await client.get(API, params={"status": "bogus"}, headers=headers)
+    assert bad_status.status_code == 422, bad_status.text
+
+    removed = await client.delete(f"{API}/{conflict_id}", headers=headers)
+    assert removed.status_code == 204, removed.text
+    assert (await client.get(f"{API}/conflicts", headers=headers)).json() == []
+
+    second_id = await _seed_memory(db, user_id=user_id, content="另一个冲突记忆")
+    second = await db.get(UserMemory, second_id)
+    second.status = "conflicted"
+    await db.commit()
+
+    cleared = await client.delete(API, headers=headers)
+    assert cleared.status_code == 204, cleared.text
+    assert (await client.get(API, headers=headers)).json() == []
+    assert (await client.get(f"{API}/conflicts", headers=headers)).json() == []
+
+
 async def test_empty_state(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
@@ -372,6 +414,25 @@ async def test_admin_memory_access_and_audit(
     assert audit.actor_id
     assert audit.details == {"purpose": "compliance"}
     assert "管理员可见的事实" not in json.dumps(audit.details, ensure_ascii=False)
+
+    # A platform superuser does not bypass the independent cross-user write
+    # permission: the admin fixture is a superuser and is refused here.
+    denied_delete = await client.delete(
+        f"{ADMIN_API}/{owner_id}/{memory_id}", headers=admin
+    )
+    assert denied_delete.status_code == 403, denied_delete.text
+    assert (await client.get(API, headers=owner)).json() != []
+
+    # Granting the code on the admin role (never a default) enables the write.
+    repo = PermissionRepository(db)
+    admin_role = await repo.get_role_by_name("admin")
+    assert admin_role is not None
+    write_all = await db.scalar(
+        select(Permission).where(Permission.code == "memory:write_all")
+    )
+    assert write_all is not None
+    db.add(RolePermission(role_id=admin_role.id, permission_id=write_all.id))
+    await db.commit()
 
     deleted = await client.delete(
         f"{ADMIN_API}/{owner_id}/{memory_id}", headers=admin

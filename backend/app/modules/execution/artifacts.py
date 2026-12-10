@@ -1,8 +1,8 @@
 """Artifact upload/read service.
 
 Uploads are validated and stored through the local storage backend; access is
-owner/superuser/resource-grant based so tools can fetch files on behalf of the
-executing user.
+owner/resource-grant based so tools can fetch files on behalf of the
+executing user; administrator status never bypasses the owner.
 """
 
 from __future__ import annotations
@@ -141,8 +141,14 @@ class ArtifactService:
             conversation = await self.repo.get_conversation(conversation_id)
             if conversation is None:
                 raise NotFoundError("Conversation not found")
-            if not actor.is_superuser and conversation.user_id != actor.user_id:
-                raise PermissionDeniedError("No access to this conversation")
+            if conversation.user_id != actor.user_id:
+                await self.permissions.require_resource_access(
+                    actor,
+                    resource_type="conversation",
+                    resource_id=conversation.id,
+                    action="write",
+                    owner_id=conversation.user_id,
+                )
 
         artifact_id = new_id()
         content_type = validated.content_type or (
@@ -269,7 +275,7 @@ class ArtifactService:
         return self._out(artifact, link)
 
     async def _require_write(self, actor: UserContext, artifact: Artifact) -> None:
-        if actor.is_superuser or artifact.owner_id == actor.user_id:
+        if artifact.owner_id == actor.user_id:
             return
         await self.permissions.require_resource_access(
             actor,
@@ -287,7 +293,7 @@ class ArtifactService:
         return artifact
 
     async def _require_read(self, actor: UserContext, artifact: Artifact) -> None:
-        if actor.is_superuser or artifact.owner_id == actor.user_id:
+        if artifact.owner_id == actor.user_id:
             return
         try:
             await self.permissions.require_resource_access(
@@ -320,8 +326,14 @@ class ArtifactService:
         conversation = await self.repo.get_conversation(conversation_id)
         if conversation is None:
             raise NotFoundError("Conversation not found")
-        if not actor.is_superuser and conversation.user_id != actor.user_id:
-            raise PermissionDeniedError("No access to this conversation")
+        if conversation.user_id != actor.user_id:
+            await self.permissions.require_resource_access(
+                actor,
+                resource_type="conversation",
+                resource_id=conversation.id,
+                action="read",
+                owner_id=conversation.user_id,
+            )
         rows = await self.repo.list_conversation_artifacts(conversation_id)
         return [to_out(row) for row in rows]
 

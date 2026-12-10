@@ -50,7 +50,9 @@ async def require_memory_admin_read(
 async def require_memory_admin_write(
     user: UserContext = Depends(get_current_user),
 ) -> UserContext:
-    if user.is_superuser or user.has(MEMORY_ADMIN_WRITE):
+    # Unlike reads, cross-user writes are never implied by the admin role or by
+    # the superuser flag: they need the explicit, independently granted code.
+    if user.has(MEMORY_ADMIN_WRITE):
         return user
     raise PermissionDeniedError(
         "Cross-user memory writes require the memory:write_all permission"
@@ -62,6 +64,7 @@ async def list_memories(
     query: str | None = Query(default=None),
     kind: str | None = Query(default=None),
     scope: MemoryScope | None = Query(default=None),
+    status: str | None = Query(default=None),
     workspace_id: str | None = Query(default=None),
     agent_id: str | None = Query(default=None),
     offset: int = Query(default=0, ge=0),
@@ -74,6 +77,7 @@ async def list_memories(
         query=query,
         kind=kind,
         scope=scope,
+        status=status,
         workspace_id=workspace_id,
         agent_id=agent_id,
         offset=offset,

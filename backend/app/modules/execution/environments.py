@@ -22,7 +22,7 @@ from app.core.contracts import (
     EnvironmentResource,
     UserContext,
 )
-from app.core.exceptions import NotFoundError, PermissionDeniedError, ValidationError
+from app.core.exceptions import NotFoundError, ValidationError
 from app.infrastructure.database.session import get_session_factory
 from app.modules.execution.artifacts import read_artifact_for_tool
 from app.modules.execution.models import Artifact
@@ -41,8 +41,16 @@ class ArtifactWorkspace:
         execution = await self.repo.get_execution(execution_id)
         if execution is None:
             raise NotFoundError(f"Execution {execution_id} not found")
-        if not user.is_superuser and execution.user_id != user.user_id:
-            raise PermissionDeniedError("No access to this execution's workspace")
+        if execution.user_id != user.user_id:
+            from app.modules.permission.service import PermissionService
+
+            await PermissionService(self.db).require_resource_access(
+                user,
+                resource_type="execution",
+                resource_id=execution.id,
+                action="read",
+                owner_id=execution.user_id,
+            )
         rows = await self._resources(execution_id, execution.conversation_id, execution.input_payload or {})
         return EnvironmentDescriptor(
             kind=KIND,
@@ -70,8 +78,16 @@ class ArtifactWorkspace:
         execution = await self.repo.get_execution(execution_id)
         if execution is None:
             raise NotFoundError(f"Execution {execution_id} not found")
-        if not user.is_superuser and execution.user_id != user.user_id:
-            raise PermissionDeniedError("No access to this execution's workspace")
+        if execution.user_id != user.user_id:
+            from app.modules.permission.service import PermissionService
+
+            await PermissionService(self.db).require_resource_access(
+                user,
+                resource_type="execution",
+                resource_id=execution.id,
+                action="read",
+                owner_id=execution.user_id,
+            )
         rows = await self._resources(execution_id, execution.conversation_id, execution.input_payload or {})
         artifact = next((row for row in rows if row.id == resource_id), None)
         if artifact is None:

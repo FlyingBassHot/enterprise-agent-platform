@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 FileRootPermission = Literal["read", "write"]
+FileRootKind = Literal["shared", "personal"]
 
 
 class UsableAgentOut(BaseModel):
@@ -35,6 +36,7 @@ class FileRootAccessOut(BaseModel):
     name: str
     description: str
     permission: FileRootPermission
+    kind: FileRootKind = "shared"
 
 
 class FileRootEntryOut(BaseModel):
@@ -75,6 +77,7 @@ class FileRootOut(BaseModel):
     name: str
     description: str
     owner_id: str
+    kind: FileRootKind = "shared"
     created_at: datetime
     updated_at: datetime
 
@@ -105,6 +108,7 @@ __all__ = [
     "FileRootFromPathCreate",
     "FileRootGrantCreate",
     "FileRootGrantOut",
+    "FileRootKind",
     "FileRootOut",
     "FileRootPermission",
     "UsableAgentOut",

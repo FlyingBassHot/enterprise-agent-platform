@@ -78,6 +78,17 @@ class PermissionRepository:
             (await self.db.scalars(select(Permission).where(Permission.code.in_(codes)))).all()
         )
 
+    async def delete_permissions_by_ids(self, permission_ids: list[str]) -> None:
+        """Remove permissions together with every role link that points at them."""
+
+        if not permission_ids:
+            return
+        await self.db.execute(
+            delete(RolePermission).where(RolePermission.permission_id.in_(permission_ids))
+        )
+        await self.db.execute(delete(Permission).where(Permission.id.in_(permission_ids)))
+        await self.db.flush()
+
     async def set_user_roles(self, user_id: str, role_ids: list[str]) -> None:
         await self.db.execute(delete(UserRole).where(UserRole.user_id == user_id))
         for role_id in role_ids:
@@ -132,6 +143,21 @@ class PermissionRepository:
         from sqlalchemy import func
 
         return int(await self.db.scalar(select(func.count()).select_from(User)) or 0)
+
+    async def count_active_admins(self) -> int:
+        from sqlalchemy import func, or_
+
+        return int(
+            await self.db.scalar(
+                select(func.count())
+                .select_from(User)
+                .where(
+                    User.is_active.is_(True),
+                    or_(User.role == "admin", User.is_superuser.is_(True)),
+                )
+            )
+            or 0
+        )
 
     async def list_policies(self, *, enabled_only: bool = False) -> list:
         from app.modules.permission.models import AccessPolicy

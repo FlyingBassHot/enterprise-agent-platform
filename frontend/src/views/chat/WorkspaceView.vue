@@ -113,7 +113,7 @@ const artifactWidth = ref(560)
 let resizing = false
 
 const canvasOpen = ref(false)
-const canUseCanvas = computed(() => auth.has('tools:execute'))
+const canUseCanvas = computed(() => auth.isAuthenticated)
 
 const messages = ref<ChatMessage[]>([])
 const messagesLoading = ref(false)
@@ -326,6 +326,11 @@ function usageFrom(value: unknown): Record<string, number> {
 
 function mergeUsage(target: Record<string, number>, value: unknown): void {
   for (const [key, parsed] of Object.entries(usageFrom(value))) target[key] = parsed
+}
+
+function availableModelLabel(model: AvailableModel): string {
+  const provider = model.provider_name || model.provider_type
+  return `${provider} · ${model.model_name}`
 }
 
 async function loadAvailableModels() {
@@ -1963,11 +1968,16 @@ onMounted(async () => {
                 <el-option
                   v-for="model in availableModels"
                   :key="model.id"
-                  :label="model.display_name || model.name"
+                  :label="availableModelLabel(model)"
                   :value="model.id"
                 >
-                  <span>{{ model.display_name || model.name }}</span>
-                  <span class="model-option-meta">{{ model.provider_type }} · {{ model.model_name }}</span>
+                  <span>{{ availableModelLabel(model) }}</span>
+                  <span
+                    v-if="model.display_name && model.display_name !== model.model_name"
+                    class="model-option-meta"
+                  >
+                    {{ model.display_name }}
+                  </span>
                 </el-option>
               </el-select>
               <input
@@ -2423,7 +2433,7 @@ onMounted(async () => {
 }
 
 .model-select {
-  width: 168px;
+  width: 240px;
 }
 
 .model-option-meta {

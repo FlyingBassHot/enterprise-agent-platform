@@ -27,7 +27,8 @@ import ArtifactPanel from '@own/components/ArtifactPanel.vue'
 import FileExplorer from '@own/components/files/FileExplorer.vue'
 import FilePreviewDialog from '@own/components/FilePreviewDialog.vue'
 import QuotaBar from '@own/components/QuotaBar.vue'
-import { describeError } from '@own/api/client'
+import { describeError, httpStatus } from '@own/api/client'
+import { approvalsApi, toApprovalRequest, type ApprovalRequest } from '@own/api/approvals'
 import { knowledgeApi } from '@own/api/knowledge'
 import { artifactsApi, executionsApi, filesApi, modelsApi, storageApi, userAgentsApi } from '@own/api/user'
 import { useAgentsStore } from '@own/stores/agents'
@@ -62,6 +63,13 @@ const STATUS_LABELS: Record<string, string> = {
   failed: '失败',
   cancelled: '已停止',
   timed_out: '已超时',
+}
+
+const RISK_LABELS: Record<string, string> = {
+  low: '低',
+  medium: '中',
+  high: '高',
+  critical: '严重',
 }
 
 const AGENT_STORAGE_KEY = 'user_agent_id'
@@ -217,6 +225,41 @@ const streamSeq = ref(0)
 const assistantDraftId = ref('')
 const cancelLoading = ref(false)
 const chatError = ref('')
+
+const pendingApprovals = ref<ApprovalRequest[]>([])
+const approvalVisible = ref(false)
+const approvalComment = ref('')
+const approvalSubmitting = ref(false)
+let approvalsToken = 0
+
+const currentApproval = computed<ApprovalRequest | null>(
+  () => pendingApprovals.value[0] || null,
+)
+const approvalArgumentsText = computed(() => {
+  const args = currentApproval.value?.arguments
+  if (!args || !Object.keys(args).length) return ''
+  try {
+    return JSON.stringify(args, null, 2)
+  } catch {
+    return ''
+  }
+})
+const approvalRiskLabel = computed(() => {
+  const risk = currentApproval.value?.risk_level || ''
+  return RISK_LABELS[risk] || risk || '未标注'
+})
+const approvalRiskType = computed<'success' | 'warning' | 'danger' | 'info'>(() => {
+  const risk = currentApproval.value?.risk_level || ''
+  if (risk === 'low') return 'success'
+  if (risk === 'medium') return 'warning'
+  if (risk === 'high' || risk === 'critical') return 'danger'
+  return 'info'
+})
+const approvalPolicyLabel = computed(() => {
+  const policy = currentApproval.value?.policy
+  if (!policy) return ''
+  return policy.reason || policy.code || policy.effect
+})
 
 const artifacts = ref<ArtifactInfo[]>([])
 const activeArtifact = ref<ArtifactInfo | null>(null)
@@ -497,6 +540,96 @@ function resetLiveState() {
   queuePosition.value = null
 }
 
+function resetApprovalState() {
+  approvalsToken += 1
+  pendingApprovals.value = []
+  approvalVisible.value = false
+  approvalComment.value = ''
+  approvalSubmitting.value = false
+}
+
+function enqueueApproval(payload: Record<string, unknown>, executionId: string) {
+  const approval = toApprovalRequest({ ...payload, execution_id: executionId })
+  if (!approval) return
+  // A newer event wins over any in-flight list response for this execution.
+  approvalsToken += 1
+  const index = pendingApprovals.value.findIndex((item) => item.id === approval.id)
+  if (index >= 0) pendingApprovals.value.splice(index, 1, approval)
+  else {
+    if (!pendingApprovals.value.length) approvalComment.value = ''
+    pendingApprovals.value.push(approval)
+  }
+  approvalVisible.value = true
+}
+
+function removeApproval(approvalId: string) {
+  if (!approvalId) return
+  pendingApprovals.value = pendingApprovals.value.filter((item) => item.id !== approvalId)
+  if (!pendingApprovals.value.length) {
+    approvalVisible.value = false
+    approvalComment.value = ''
+  }
+}
+
+/**
+ * Server rows are the source of truth when restoring a dialog after a reload
+ * or when an approve/reject raced another client. SSE stays the live path.
+ */
+async function loadPendingApprovals(executionId: string, conversationId = '') {
+  if (!executionId) return
+  const token = ++approvalsToken
+  try {
+    const items = await approvalsApi.list(executionId)
+    if (token !== approvalsToken) return
+    if (conversationId && conversationId !== selectedConversationId.value) return
+    if (execution.value?.id && execution.value.id !== executionId) return
+    const fetched = items.filter((item) => item.status === 'pending')
+    const others = pendingApprovals.value.filter((item) => item.execution_id !== executionId)
+    pendingApprovals.value = [...others, ...fetched]
+    approvalVisible.value = pendingApprovals.value.length > 0
+    if (!approvalVisible.value) approvalComment.value = ''
+  } catch {
+    // Best-effort: the SSE stream still delivers approval_required events.
+  }
+}
+
+async function restorePendingApprovals(conversationId: string) {
+  const latestExecutionId = messages.value.reduce<string>(
+    (latest, message) => message.execution_id || latest,
+    '',
+  )
+  if (latestExecutionId) await loadPendingApprovals(latestExecutionId, conversationId)
+}
+
+async function decideApproval(approved: boolean) {
+  const approval = currentApproval.value
+  if (!approval || approvalSubmitting.value) return
+  const executionId = approval.execution_id || execution.value?.id || ''
+  const comment = approvalComment.value.trim()
+  approvalSubmitting.value = true
+  try {
+    if (approved) await approvalsApi.approve(approval.id, comment)
+    else await approvalsApi.reject(approval.id, comment)
+    removeApproval(approval.id)
+    if (!pendingApprovals.value.length) {
+      if (liveStatus.value === 'waiting_approval') liveStatus.value = 'running'
+      thinkingHint.value = ''
+    }
+    ElMessage.success(approved ? '已批准，执行将继续' : '已拒绝，执行将继续')
+    if (executionId) void loadPendingApprovals(executionId)
+  } catch (err) {
+    const status = httpStatus(err)
+    ElMessage.error(`审批失败：${describeError(err)}`)
+    if (status === 403 || status === 409) {
+      // The approval may have been resolved by another client or the role may
+      // lack approvals:write; resync so the dialog reflects the server.
+      if (executionId) await loadPendingApprovals(executionId)
+    }
+  } finally {
+    approvalSubmitting.value = false
+  }
+}
+
 function clearChat() {
   viewEpoch += 1
   stopStream()
@@ -512,6 +645,7 @@ function clearChat() {
   activeArtifact.value = null
   rightVisible.value = false
   resetLiveState()
+  resetApprovalState()
 }
 
 async function loadAvailableModels() {
@@ -717,10 +851,12 @@ async function adoptExecution(conversationId: string, entry: ExecutionInfo) {
   runtime.liveToolCalls = []
   execution.value = { ...entry }
   resetLiveState()
+  resetApprovalState()
   liveStatus.value = entry.status
   chatError.value = ''
   await loadMessages(conversationId)
   if (conversationId !== selectedConversationId.value || execution.value?.id !== entry.id) return
+  void loadPendingApprovals(entry.id, conversationId)
   startStream(entry.id, 0)
   if (entry.status === 'queued' || entry.status === 'pending') startQueuePolling(entry.id)
   scheduleStatusPolling()
@@ -741,12 +877,14 @@ async function selectConversation(conversation: ConversationInfo) {
   draft.value = ''
   attachments.value = []
   resetLiveState()
+  resetApprovalState()
   const activeExecution = activeExecutionFor(conversation.id)
   if (activeExecution) {
     await adoptExecution(conversation.id, activeExecution)
     return
   }
   await loadMessages(conversation.id)
+  void restorePendingApprovals(conversation.id)
 }
 
 function newChat(path = '') {
@@ -1223,6 +1361,7 @@ function upsertTool(payload: Record<string, unknown>, completed: boolean) {
 
 async function finalizeRun(nextStatus: string) {
   liveStatus.value = nextStatus
+  resetApprovalState()
   clearQueuePolling()
   queuePosition.value = null
   const conversationId = selectedConversationId.value
@@ -1357,10 +1496,14 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'approval_required':
       liveStatus.value = 'waiting_approval'
       thinkingHint.value = '等待人工审批…'
+      enqueueApproval(payload, activeId)
       break
-    case 'approval_resolved':
-      liveStatus.value = 'running'
+    case 'approval_resolved': {
+      removeApproval(String(payload.approval_id || ''))
+      if (liveStatus.value === 'waiting_approval') liveStatus.value = 'running'
+      if (!pendingApprovals.value.length) thinkingHint.value = ''
       break
+    }
     case 'execution_completed': {
       stopDraftStreaming()
       thinkingHint.value = ''
@@ -1477,10 +1620,22 @@ async function send() {
   sending.value = true
   try {
     if (!conversationId) {
-      const createdConversation = await userAgentsApi.createConversation(requestAgentId, {
-        title: text.slice(0, 40),
-        workspace_path: sourceWorkspacePath,
-      })
+      // Without an explicitly selected shared workspace/root the server binds
+      // the caller's personal workspace automatically.
+      const createPayload: {
+        title: string
+        root_id?: string | null
+        workspace_path?: string
+      } = { title: text.slice(0, 40) }
+      if (sourceWorkspacePath) {
+        createPayload.workspace_path = sourceWorkspacePath
+        const sourceRootId = selectedConversation.value?.root_id
+        if (sourceRootId) createPayload.root_id = sourceRootId
+      }
+      const createdConversation = await userAgentsApi.createConversation(
+        requestAgentId,
+        createPayload,
+      )
       if (requestAgentId !== agentId.value) return
       conversationId = createdConversation.id
       conversations.value = [
@@ -2011,7 +2166,60 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div v-if="currentApproval && !approvalVisible" class="approval-reminder" role="alert">
+      <span>工具「{{ currentApproval.tool_name }}」等待审批</span>
+      <el-button size="small" type="primary" @click="approvalVisible = true">查看</el-button>
+    </div>
+
     <div v-if="rightVisible" class="preview-backdrop" aria-hidden="true" @click="closePreview" />
+
+    <el-dialog
+      v-model="approvalVisible"
+      title="工具调用审批"
+      width="min(560px, calc(100vw - 32px))"
+      append-to-body
+      :close-on-click-modal="false"
+      :close-on-press-escape="false"
+    >
+      <div v-if="currentApproval" class="approval-body">
+        <div class="approval-head">
+          <div class="approval-tool">
+            <span class="approval-tool-name">{{ currentApproval.tool_name }}</span>
+            <el-tag size="small" :type="approvalRiskType" effect="light">
+              风险：{{ approvalRiskLabel }}
+            </el-tag>
+          </div>
+          <p v-if="approvalPolicyLabel" class="approval-reason">{{ approvalPolicyLabel }}</p>
+        </div>
+        <div class="approval-section">
+          <span class="approval-label">调用参数</span>
+          <pre v-if="approvalArgumentsText" class="approval-arguments">{{ approvalArgumentsText }}</pre>
+          <p v-else class="approval-empty">该工具没有参数。</p>
+        </div>
+        <div class="approval-section">
+          <span class="approval-label">备注（可选）</span>
+          <el-input
+            v-model="approvalComment"
+            type="textarea"
+            :rows="2"
+            maxlength="500"
+            show-word-limit
+            placeholder="说明批准或拒绝的原因，会记录在审批记录中"
+          />
+        </div>
+        <p v-if="pendingApprovals.length > 1" class="approval-queue">
+          还有 {{ pendingApprovals.length - 1 }} 个待审批项
+        </p>
+      </div>
+      <template #footer>
+        <div class="approval-actions">
+          <el-button :disabled="approvalSubmitting" @click="decideApproval(false)">拒绝</el-button>
+          <el-button type="primary" :loading="approvalSubmitting" @click="decideApproval(true)">
+            批准
+          </el-button>
+        </div>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="accountOpen" title="账户" width="min(420px, calc(100vw - 32px))">
       <div v-loading="accountQuotaLoading" class="account-dialog">
@@ -2472,6 +2680,112 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
 }
 
+.approval-reminder {
+  position: fixed;
+  bottom: 96px;
+  left: 50%;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: calc(100vw - 32px);
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18);
+  color: var(--text);
+  font-size: 13px;
+  transform: translateX(-50%);
+}
+
+.approval-reminder span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.approval-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.approval-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.approval-tool {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.approval-tool-name {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.approval-reason {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.approval-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.approval-label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.approval-arguments {
+  max-height: 240px;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.approval-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.approval-queue {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.approval-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .chat-page button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -2527,6 +2841,15 @@ onBeforeUnmount(() => {
 
   .composer-dock {
     padding: 8px 12px 12px;
+  }
+
+  .approval-reminder {
+    bottom: 84px;
+    width: calc(100vw - 24px);
+  }
+
+  .approval-arguments {
+    max-height: 180px;
   }
 }
 

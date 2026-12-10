@@ -1,0 +1,28 @@
+{
+  "status": "ok",
+  "mode": "scan",
+  "dry_run": true,
+  "document_id": null,
+  "document_exists_in_sql": null,
+  "collection": "knowledge_chunks_v1",
+  "generation": "g20261210010918_3e85d117",
+  "physical_collection": "knowledge_chunks_v1__g20261210010918_3e85d117",
+  "scanned_points": 9,
+  "target_documents": 1,
+  "target_points": 2,
+  "deleted_documents": 0,
+  "deleted_points": 0,
+  "targets": [
+    {
+      "document_id": "5fa8aa57-5f48-44aa-8005-5d55bfa03e97",
+      "points": 2,
+      "versions": [
+        1
+      ],
+      "sample_point_ids": [
+        "3da82e45-5994-5ed1-80bd-76b47b6e248d",
+        "5f34789a-f028-5d24-ad93-244ec8dcd274"
+      ]
+    }
+  ]
+}

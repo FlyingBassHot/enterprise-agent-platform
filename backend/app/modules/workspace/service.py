@@ -36,8 +36,13 @@ from app.modules.execution.schemas import (
     TaskOut,
 )
 from app.modules.files.paths import normalize_relative, safe_entry, safe_target
+from app.modules.files.service import FilesService
 from app.modules.permission.service import PermissionService
-from app.modules.workspace.models import AgentFileRoot, FileRoot
+from app.modules.workspace.models import (
+    FILE_ROOT_KIND_PERSONAL,
+    AgentFileRoot,
+    FileRoot,
+)
 from app.modules.workspace.repository import WorkspaceRepository
 from app.modules.workspace.schemas import (
     DirectoryEntryOut,
@@ -90,6 +95,10 @@ class WorkspaceFacts:
     # ``None`` whenever any authorization link is missing or revoked; never
     # populate this from ``path``.
     workspace_id: str | None = None
+    # True when the workspace is the caller's own personal root, which needs
+    # no agent grant and no per-root ACL.
+    personal: bool = False
+    owner_id: str | None = None
 
     @property
     def bound(self) -> bool:
@@ -103,6 +112,71 @@ class WorkspaceService:
         self.executions = ExecutionRepository(db)
         self.permissions = PermissionService(db)
         self.agents = AgentService(db)
+
+    # ---------------------------------------------------------- personal workspace
+
+    @staticmethod
+    def _personal_root_name(username: str) -> str:
+        return f"个人工作区-{username}"[:120]
+
+    @staticmethod
+    def _personal_storage_path(user_id: str) -> str:
+        return f"users/{user_id}/data"
+
+    async def personal_root(self, actor: UserContext) -> FileRoot | None:
+        """Return the actor's personal root without creating it."""
+
+        return await self.repo.get_personal_root(actor.user_id)
+
+    async def ensure_personal_root(self, user_id: str, username: str) -> FileRoot:
+        """Create or reuse ``<storage_dir>/users/<user_id>/data`` for a user.
+
+        Idempotent: an existing personal root for the owner wins. A root that
+        already occupies the fixed storage path is reused only when it belongs
+        to the same user; another owner's root at that path is a conflict.
+        """
+
+        existing = await self.repo.get_personal_root(user_id)
+        if existing is not None:
+            return existing
+
+        storage_path = self._personal_storage_path(user_id)
+        name = self._personal_root_name(username)
+        by_path = await self.repo.get_root_by_storage_path(storage_path)
+        if by_path is not None and by_path.owner_id != user_id:
+            raise ConflictError("Personal workspace path belongs to another user")
+        clash = await self.repo.get_root_by_name(name)
+        if clash is not None and (by_path is None or clash.id != by_path.id):
+            raise ConflictError("Personal workspace name already exists")
+
+        await asyncio.to_thread(FilesService(self.db).owner_root, user_id)
+        if by_path is not None:
+            by_path.kind = FILE_ROOT_KIND_PERSONAL
+            by_path.name = name
+            await self.db.commit()
+            await self.db.refresh(by_path)
+            return by_path
+
+        root = FileRoot(
+            id=new_id(),
+            name=name,
+            description=f"用户 {username} 的个人工作区",
+            owner_id=user_id,
+            storage_path=storage_path,
+            kind=FILE_ROOT_KIND_PERSONAL,
+        )
+        self.db.add(root)
+        await self.db.commit()
+        await self.db.refresh(root)
+        return root
+
+    async def _username_for(self, user_id: str) -> str:
+        from app.modules.permission.models import User
+
+        user = await self.db.get(User, user_id)
+        if user is None:
+            raise NotFoundError("User not found")
+        return user.username
 
     # ------------------------------------------------------------- agent access
 
@@ -129,8 +203,9 @@ class WorkspaceService:
         self, actor: UserContext, agent_id: str, *, limit: int = 100
     ) -> list[ConversationOut]:
         agent = await self._usable_agent(agent_id, actor)
+        can_read_all = actor.has("approvals:read_all")
         rows = await self.executions.list_conversations(
-            user_id=None if actor.is_superuser else actor.user_id,
+            user_id=None if can_read_all else actor.user_id,
             agent_id=agent.id,
             limit=limit,
         )
@@ -149,6 +224,10 @@ class WorkspaceService:
         if root_id:
             root = await self._root_or_404(root_id)
             await self._require_agent_root(actor, agent, root, "read")
+        else:
+            # A conversation without an explicit shared root always starts in
+            # the caller's personal workspace.
+            root_id = (await self.ensure_personal_root(actor.user_id, actor.username)).id
         conversation = await self.executions.create_conversation(
             agent_id=agent.id,
             user_id=actor.user_id,
@@ -191,16 +270,43 @@ class WorkspaceService:
         execution = await self.db.get(AgentExecution, execution_id)
         if execution is None or not execution.conversation_id:
             return WorkspaceFacts()
-        if not actor.is_superuser and execution.user_id != actor.user_id:
+        if execution.user_id != actor.user_id:
             return WorkspaceFacts()
         conversation = await self.db.get(Conversation, execution.conversation_id)
-        if conversation is None or not conversation.root_id:
+        if conversation is None:
             return WorkspaceFacts()
-        if not actor.is_superuser and conversation.user_id != actor.user_id:
+        if conversation.user_id != actor.user_id:
             return WorkspaceFacts()
+        if not conversation.root_id:
+            # Legacy agent conversations predate personal roots. Bind the
+            # owner's personal workspace on first use so resumed executions
+            # resolve a workspace instead of staying unbound. Workflow
+            # executions keep their existing unbound behaviour.
+            if execution.mode == "workflow":
+                return WorkspaceFacts()
+            personal_root = await self.ensure_personal_root(
+                actor.user_id, actor.username
+            )
+            conversation.root_id = personal_root.id
+            await self.db.commit()
         root = await self.repo.get_root(conversation.root_id)
         if root is None:
             return WorkspaceFacts()
+        if getattr(root, "kind", "shared") == FILE_ROOT_KIND_PERSONAL:
+            # The owner's personal root needs neither an agent grant nor a
+            # per-root user ACL; anyone else stays unbound.
+            if root.owner_id != actor.user_id:
+                return WorkspaceFacts()
+            try:
+                return WorkspaceFacts(
+                    path=str(self.root_path(root)),
+                    writable=True,
+                    workspace_id=root.id,
+                    personal=True,
+                    owner_id=root.owner_id,
+                )
+            except AppError:
+                return WorkspaceFacts()
         effective_agent_id = agent_id or execution.agent_id
         if not effective_agent_id:
             return WorkspaceFacts()
@@ -233,19 +339,24 @@ class WorkspaceService:
             return WorkspaceFacts()
 
     async def _conversation_for_agent(
-        self, actor: UserContext, agent_id: str, conversation_id: str
+        self,
+        actor: UserContext,
+        agent_id: str,
+        conversation_id: str,
+        *,
+        action: str = "read",
     ):
         agent = await self._usable_agent(agent_id, actor)
         conversation = await self.executions.get_conversation(conversation_id)
         if conversation is None or conversation.agent_id != agent.id:
             # Cross-agent IDs are indistinguishable from missing resources.
             raise NotFoundError("Conversation not found for this agent")
-        if not actor.is_superuser and conversation.user_id != actor.user_id:
+        if conversation.user_id != actor.user_id and not actor.has("approvals:read_all"):
             await self.permissions.require_resource_access(
                 actor,
                 resource_type="conversation",
                 resource_id=conversation.id,
-                action="read",
+                action=action,
                 owner_id=conversation.user_id,
             )
         return conversation
@@ -263,12 +374,21 @@ class WorkspaceService:
 
         Executions, tasks and branch links are detached by the database
         (``ON DELETE SET NULL``); they stay in the execution centre as audit
-        history. Only the owner (or a superuser) may delete a conversation.
+        history. Only the owner or an explicitly granted writer may delete a
+        conversation; administrator status alone is not enough.
         """
 
-        conversation = await self._conversation_for_agent(actor, agent_id, conversation_id)
-        if not actor.is_superuser and conversation.user_id != actor.user_id:
-            raise PermissionDeniedError("Only the conversation owner can delete it")
+        conversation = await self._conversation_for_agent(
+            actor, agent_id, conversation_id, action="write"
+        )
+        if conversation.user_id != actor.user_id:
+            await self.permissions.require_resource_access(
+                actor,
+                resource_type="conversation",
+                resource_id=conversation.id,
+                action="write",
+                owner_id=conversation.user_id,
+            )
         await self._audit(
             actor,
             "conversation.delete",
@@ -314,6 +434,15 @@ class WorkspaceService:
         if source.root_id:
             root = await self._root_or_404(source.root_id)
             await self._require_agent_root(actor, agent, root, "read")
+            branch_root_id = source.root_id
+        else:
+            # Legacy conversations without a root inherit the owner's personal
+            # workspace rather than branching unbound.
+            branch_root_id = (
+                await self.ensure_personal_root(
+                    source.user_id, await self._username_for(source.user_id)
+                )
+            ).id
 
         rows = await self.executions.list_messages_chronological(source.id)
         if message_id is not None:
@@ -331,7 +460,7 @@ class WorkspaceService:
         branch = await self.executions.create_conversation(
             agent_id=source.agent_id,
             user_id=source.user_id,
-            root_id=source.root_id,
+            root_id=branch_root_id,
             title=branch_title,
             workspace_path=source.workspace_path,
             parent_conversation_id=source.id,
@@ -400,8 +529,9 @@ class WorkspaceService:
         offset: int = 0,
     ) -> list[ExecutionOut]:
         agent = await self._usable_agent(agent_id, actor)
+        can_read_all = actor.has("approvals:read_all")
         rows = await self.executions.list_executions(
-            user_id=None if actor.is_superuser else actor.user_id,
+            user_id=None if can_read_all else actor.user_id,
             agent_id=agent.id,
             limit=limit,
             offset=offset,
@@ -412,8 +542,9 @@ class WorkspaceService:
         self, actor: UserContext, agent_id: str, *, limit: int = 100
     ) -> list[TaskOut]:
         agent = await self._usable_agent(agent_id, actor)
+        can_read_all = actor.has("approvals:read_all")
         rows = await self.executions.list_tasks(
-            user_id=None if actor.is_superuser else actor.user_id,
+            user_id=None if can_read_all else actor.user_id,
             agent_id=agent.id,
             limit=limit,
         )
@@ -448,9 +579,26 @@ class WorkspaceService:
     ) -> list[FileRootAccessOut]:
         agent = await self._usable_agent(agent_id, actor)
         result: list[FileRootAccessOut] = []
+        seen: set[str] = set()
+        personal = await self.repo.get_personal_root(actor.user_id)
+        if personal is not None:
+            seen.add(personal.id)
+            result.append(
+                FileRootAccessOut(
+                    id=personal.id,
+                    name=personal.name,
+                    description=personal.description,
+                    permission="write",
+                    kind=FILE_ROOT_KIND_PERSONAL,
+                )
+            )
         for grant in await self.repo.list_agent_roots(agent.id):
             root = await self.repo.get_root(grant.root_id)
-            if root is None:
+            if root is None or root.id in seen:
+                continue
+            kind = getattr(root, "kind", "shared")
+            if kind == FILE_ROOT_KIND_PERSONAL and root.owner_id != actor.user_id:
+                # Another user's personal workspace is never a shared root.
                 continue
             if not await self.permissions.can_access_resource(
                 actor,
@@ -476,6 +624,7 @@ class WorkspaceService:
                     name=root.name,
                     description=root.description,
                     permission=permission,  # type: ignore[arg-type]
+                    kind=kind,  # type: ignore[arg-type]
                 )
             )
         return result
@@ -495,7 +644,13 @@ class WorkspaceService:
 
     async def _require_agent_root(
         self, actor: UserContext, agent: Agent, root: FileRoot, action: str
-    ) -> AgentFileRoot:
+    ) -> AgentFileRoot | None:
+        if getattr(root, "kind", "shared") == FILE_ROOT_KIND_PERSONAL:
+            # Personal workspaces are authorized by ownership alone; no agent
+            # grant or per-root ACL entry is required. Anyone else sees a 404.
+            if root.owner_id == actor.user_id:
+                return None
+            raise NotFoundError("File root not found")
         grant = await self.repo.get_agent_root(agent.id, root.id)
         if grant is None:
             # Unauthorized roots are indistinguishable from missing ones.

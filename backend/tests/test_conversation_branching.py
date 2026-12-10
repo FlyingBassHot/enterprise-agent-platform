@@ -239,7 +239,7 @@ async def test_branch_missing_message_is_404(
 async def test_branch_denies_other_users(
     client: AsyncClient, admin: dict[str, str], db: AsyncSession
 ) -> None:
-    agent = await published_agent(client, admin)
+    agent = await published_agent(client, admin, required_permissions=[])
     conversation = await create_conversation(client, admin, agent["id"], title="private")
     await ExecutionRepository(db).add_message(
         conversation_id=conversation["id"],
@@ -248,7 +248,7 @@ async def test_branch_denies_other_users(
         created_at=datetime(2026, 1, 1, tzinfo=UTC),
     )
     await db.commit()
-    _, other_headers, _ = await create_user(client, admin, role="developer")
+    _, other_headers, _ = await create_user(client, admin)
 
     response = await branch(
         client, other_headers, agent["id"], conversation["id"]

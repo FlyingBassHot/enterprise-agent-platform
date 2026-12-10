@@ -41,7 +41,7 @@ async def test_session_gateway_is_safe_for_parallel_calls(client, db) -> None:  
     try:
         await ToolService(db).sync_native()
         actor = UserContext(
-            user_id="u-gateway", username="tester", permissions={"tools:execute"}
+            user_id="u-gateway", username="tester", permissions=set()
         )
         gateway = SessionToolGateway(get_session_factory())
 

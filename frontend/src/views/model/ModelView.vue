@@ -131,6 +131,17 @@ function providerTypeLabel(type: string): string {
   return type
 }
 
+function capabilityLabels(config: ModelConfig): string[] {
+  const capabilities = config.capabilities
+  const labels: string[] = []
+  if (capabilities.supports_tools) labels.push('工具')
+  if (capabilities.supports_streaming) labels.push('流式')
+  if (capabilities.supports_vision) labels.push('视觉')
+  if (capabilities.supports_json) labels.push('JSON')
+  if (capabilities.supports_reasoning) labels.push('推理')
+  return labels
+}
+
 function paramsLabel(config: ModelConfig): string {
   const context = config.capabilities?.context_window
   return `T ${config.params.temperature} · ${config.params.max_tokens} tokens${
@@ -890,62 +901,41 @@ onMounted(load)
         </el-tab-pane>
 
         <el-tab-pane label="模型配置" name="configs">
-          <el-table v-loading="loading" :data="configs" row-key="id" size="small">
-            <el-table-column label="模型" min-width="200" show-overflow-tooltip>
-              <template #default="{ row }">
-                <div class="name-cell">
+          <div v-loading="loading" class="record-list">
+            <div v-for="row in configs" :key="row.id" class="record-row">
+              <div class="record-main">
+                <div class="record-title">
                   <span class="name">{{ row.display_name || row.name }}</span>
                   <span class="muted mono">{{ row.model_name }}</span>
-                </div>
-              </template>
-            </el-table-column>
-            <el-table-column label="供应商" width="140" show-overflow-tooltip>
-              <template #default="{ row }">
-                <div class="name-cell">
-                  <span>{{ row.provider_name }}</span>
-                  <span class="muted">{{ providerTypeLabel(row.provider_type) }}</span>
-                </div>
-              </template>
-            </el-table-column>
-            <el-table-column label="能力" width="200">
-              <template #default="{ row }">
-                <div class="cap-tags">
-                  <el-tag v-if="row.capabilities.supports_tools" size="small" effect="plain">
-                    工具
-                  </el-tag>
-                  <el-tag v-if="row.capabilities.supports_streaming" size="small" effect="plain">
-                    流式
-                  </el-tag>
-                  <el-tag v-if="row.capabilities.supports_vision" size="small" effect="plain">
-                    视觉
-                  </el-tag>
-                  <el-tag v-if="row.capabilities.supports_json" size="small" effect="plain">
-                    JSON
-                  </el-tag>
-                  <el-tag v-if="row.capabilities.supports_reasoning" size="small" effect="plain">
-                    推理
-                  </el-tag>
-                </div>
-              </template>
-            </el-table-column>
-            <el-table-column label="状态" width="120">
-              <template #default="{ row }">
-                <div class="cap-tags">
                   <StatusTag :status="row.enabled ? 'enabled' : 'disabled'" />
                   <el-tag v-if="row.is_default" size="small" type="success" effect="dark">
                     默认
                   </el-tag>
                 </div>
-              </template>
-            </el-table-column>
-            <el-table-column label="操作" width="210" align="right">
-              <template #default="{ row }">
+                <div class="record-attrs">
+                  <span class="record-attr">
+                    <span class="muted">供应商</span>
+                    <span>{{ row.provider_name }}</span>
+                  </span>
+                  <span class="record-attr">
+                    <span class="muted">类型</span>
+                    <span>{{ providerTypeLabel(row.provider_type) }}</span>
+                  </span>
+                  <span class="muted">能力</span>
+                  <el-tag
+                    v-for="label in capabilityLabels(row)"
+                    :key="label"
+                    size="small"
+                    effect="plain"
+                  >
+                    {{ label }}
+                  </el-tag>
+                  <span v-if="!capabilityLabels(row).length" class="muted">无</span>
+                </div>
+              </div>
+              <div class="record-actions">
                 <el-button link @click="openConfigDetail(row)">详情</el-button>
-                <el-button
-                  link
-                  :loading="healthLoadingId === row.id"
-                  @click="checkHealth(row)"
-                >
+                <el-button link :loading="healthLoadingId === row.id" @click="checkHealth(row)">
                   检查
                 </el-button>
                 <el-button v-if="canWrite" link type="primary" @click="openConfigDialog(row)">
@@ -954,12 +944,14 @@ onMounted(load)
                 <el-button v-if="canWrite" link type="danger" @click="removeConfig(row)">
                   删除
                 </el-button>
-              </template>
-            </el-table-column>
-            <template #empty>
-              <el-empty description="暂无模型配置" :image-size="80" />
-            </template>
-          </el-table>
+              </div>
+            </div>
+            <el-empty
+              v-if="!loading && !configs.length"
+              description="暂无模型配置"
+              :image-size="80"
+            />
+          </div>
         </el-tab-pane>
 
         <el-tab-pane label="RAG 角色" name="roles">
@@ -1577,7 +1569,7 @@ onMounted(load)
 
 .provider-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
   gap: 12px;
   padding: 4px 0 8px;
 }

@@ -31,6 +31,7 @@ from app.modules.memory.lifecycle import MemoryLifecycleService
 from app.modules.memory.models import (
     MEMORY_KINDS,
     MEMORY_SCOPES,
+    MEMORY_STATUSES,
     MemoryConsolidationRun,
     MemorySource,
     MemoryVersion,
@@ -47,6 +48,11 @@ _MAX_LIMIT = 500
 
 # Breadth order: moving to a wider audience needs explicit confirmation.
 _SCOPE_RANK = {"agent": 0, "workspace": 1, "user": 2}
+
+# Management listing defaults to every live row, tombstones excluded.
+_DEFAULT_LIST_STATUSES = ("active", "conflicted", "archived")
+# Clear removes everything the user can see; tombstones are already hidden.
+_CLEAR_STATUSES = ("active", "conflicted", "archived")
 
 
 def _bounded_limit(limit: int) -> int:
@@ -88,6 +94,15 @@ def _validate_scope(scope: str) -> str:
     return resolved
 
 
+def _validate_status(status: str) -> str:
+    resolved = str(status or "").strip().lower()
+    if resolved not in MEMORY_STATUSES:
+        raise ValidationError(
+            f"Memory status must be one of {sorted(MEMORY_STATUSES)}"
+        )
+    return resolved
+
+
 def _content_filter(query: str):
     escaped = (
         str(query).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -114,13 +129,17 @@ class MemoryManagementService:
         kind: str | None = None,
         agent_id: str | None = None,
         scope: str | None = None,
+        status: str | None = None,
         workspace_id: str | None = None,
         offset: int = 0,
         limit: int = 200,
     ) -> Sequence[UserMemory]:
+        statuses = (
+            (_validate_status(status),) if status else _DEFAULT_LIST_STATUSES
+        )
         statement = select(UserMemory).where(
             UserMemory.user_id == actor.user_id,
-            UserMemory.status == "active",
+            UserMemory.status.in_(statuses),
         )
         if query:
             statement = statement.where(_content_filter(query))
@@ -143,7 +162,7 @@ class MemoryManagementService:
                     await self._require_workspace(actor, workspace_id)
                     statement = statement.where(UserMemory.workspace_id == workspace_id)
                 else:
-                    allowed = await self._accessible_workspace_ids(actor)
+                    allowed = await self._accessible_workspace_ids(actor, statuses)
                     if not allowed:
                         return []
                     statement = statement.where(UserMemory.workspace_id.in_(allowed))
@@ -425,7 +444,7 @@ class MemoryManagementService:
         return memory
 
     async def delete_memory(self, actor: UserContext, memory_id: str) -> None:
-        memory = await self._own_memory(actor.user_id, memory_id)
+        memory = await self._own_memory_any(actor.user_id, memory_id)
         await MemoryLifecycleService(self.db).delete_with_fence(self.db, memory)
         await self.db.commit()
 
@@ -441,7 +460,7 @@ class MemoryManagementService:
     ) -> None:
         statement = select(UserMemory).where(
             UserMemory.user_id == actor.user_id,
-            UserMemory.status == "active",
+            UserMemory.status.in_(_CLEAR_STATUSES),
         )
         if query:
             statement = statement.where(_content_filter(query))
@@ -1062,12 +1081,14 @@ class MemoryManagementService:
             raise PermissionDeniedError("No read access to this workspace")
         return root
 
-    async def _accessible_workspace_ids(self, actor: UserContext) -> list[str]:
+    async def _accessible_workspace_ids(
+        self, actor: UserContext, statuses: Sequence[str]
+    ) -> list[str]:
         rows = await self.db.scalars(
             select(UserMemory.workspace_id)
             .where(
                 UserMemory.user_id == actor.user_id,
-                UserMemory.status == "active",
+                UserMemory.status.in_(statuses),
                 UserMemory.scope == "workspace",
                 UserMemory.workspace_id.is_not(None),
             )

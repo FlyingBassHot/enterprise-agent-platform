@@ -343,7 +343,7 @@ async def test_handler_requires_superuser_whitelisted_mode_and_own_journal(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
     admin_id = await _admin_id(client, admin)
-    _, member, member_id = await create_user(client, admin, role="developer")
+    _, member, member_id = await create_user(client, admin, role="user")
     body = unique("handler body").encode()
     document_id, legacy_key, _ = await _legacy_document(member_id, body)
 

@@ -13,6 +13,7 @@ from sqlalchemy import select
 from app.core.contracts import ToolInvocation, UserContext
 from app.core.exceptions import PermissionDeniedError, ToolError
 from app.infrastructure.database.session import init_db
+from app.modules.permission.service import role_permissions
 from app.modules.tool.exceptions import ToolDefinitionError, ToolExecutionError
 from app.modules.tool.mcp_client import MAX_RESULT_CHARS, normalize_call_result
 from app.modules.tool.mcp_service import MCPService, synced_tool_name
@@ -29,6 +30,9 @@ def _admin() -> UserContext:
         username="mcp-admin",
         display_name="MCP Admin",
         is_superuser=True,
+        roles=["admin"],
+        role="admin",
+        permissions=role_permissions("admin"),
     )
 
 

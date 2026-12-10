@@ -303,6 +303,6 @@ async def test_context_inspector_api_requires_superuser(client, admin) -> None:
     missing = await client.get(f"{API}/missing-execution", headers=admin)
     assert missing.status_code == 404, missing.text
 
-    _, headers, _ = await create_user(client, admin, role="developer")
+    _, headers, _ = await create_user(client, admin)
     denied = await client.get(f"{API}/summary", headers=headers)
     assert denied.status_code == 403, denied.text

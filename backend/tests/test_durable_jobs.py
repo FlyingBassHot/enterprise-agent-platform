@@ -777,7 +777,7 @@ async def _create_user(client: AsyncClient, admin: dict[str, str]) -> tuple[str,
             "username": username,
             "password": "job-user-pass-123",
             "display_name": "Job User",
-            "role_names": ["viewer"],
+            "role_names": ["user"],
         },
     )
     assert response.status_code == 201, response.text
@@ -827,7 +827,7 @@ async def test_job_api_is_actor_scoped_and_admin_access_is_audited(
     assert admin_list.status_code == 200
     assert job_id not in {item["id"] for item in admin_list.json()}
 
-    # Viewer cannot use the cross-user surface.
+    # A non-admin user cannot use the cross-user surface.
     forbidden = await client.get(
         f"{API}/admin/jobs/{job_id}?purpose=test", headers=user_headers
     )

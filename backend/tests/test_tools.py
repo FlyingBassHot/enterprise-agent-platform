@@ -23,7 +23,7 @@ from app.modules.tool.service import ToolService
 
 CALL_LOG: list[str] = []
 
-TOOL_PERMISSIONS = {"tools:read", "tools:write", "tools:execute"}
+TOOL_PERMISSIONS = {"tools:read", "tools:write"}
 
 
 def _actor(
@@ -323,7 +323,10 @@ async def test_permission_scope_denial_grant_and_superuser(
         ),
         _actor(superuser=True),
     )
-    assert superuser_result.ok is True
+    # Admin status never widens a tool's scope: the same scope check applies.
+    assert superuser_result.ok is False
+    assert superuser_result.status == "denied"
+    assert superuser_result.error == "permission_denied"
 
     statuses = list(
         (
@@ -334,8 +337,8 @@ async def test_permission_scope_denial_grant_and_superuser(
             )
         ).all()
     )
-    assert statuses.count("denied") == 1
-    assert statuses.count("success") == 3
+    assert statuses.count("denied") == 2
+    assert statuses.count("success") == 2
 
 
 async def test_high_risk_requires_approval(service: ToolService, clean_db) -> None:
@@ -750,28 +753,28 @@ async def test_api_crud_and_test_endpoint(
     assert still_there.status_code == 200
 
 
-async def test_developer_cannot_create_http_tools(
+async def test_user_cannot_create_http_tools(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
     await client.post(
         "/api/v1/users",
         headers=admin,
         json={
-            "username": "tool-developer",
-            "password": "developer-pass-123",
-            "role_names": ["developer"],
+            "username": "tool-user",
+            "password": "user-pass-123",
+            "role_names": ["user"],
         },
     )
     login = await client.post(
         "/api/v1/auth/login",
-        json={"username": "tool-developer", "password": "developer-pass-123"},
+        json={"username": "tool-user", "password": "user-pass-123"},
     )
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
     response = await client.post(
         "/api/v1/tools",
         headers=headers,
         json={
-            "name": "developer_http_tool",
+            "name": "user_http_tool",
             "source_type": "http",
             "config": {"method": "GET", "url": "https://api.example.test/x"},
         },

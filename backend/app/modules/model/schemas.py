@@ -255,6 +255,7 @@ class AvailableModelOut(BaseModel):
     name: str
     display_name: str
     provider_type: str
+    provider_name: str = ""
     model_name: str
     is_default: bool = False
     description: str = ""

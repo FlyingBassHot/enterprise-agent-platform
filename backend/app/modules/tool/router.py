@@ -13,6 +13,8 @@ from app.modules.tool.schemas import (
     MCPServerUpdate,
     MCPSyncResult,
     ToolCreate,
+    ToolDenialOut,
+    ToolDenialUpdate,
     ToolOut,
     ToolTestRequest,
     ToolTestResult,
@@ -95,6 +97,25 @@ async def disable_tool(
     db: AsyncSession = Depends(get_db),
 ):
     return await ToolService(db).set_enabled(tool_id, False, user)
+
+
+@router.get("/{tool_id}/denials", response_model=list[ToolDenialOut])
+async def list_tool_denials(
+    tool_id: str,
+    user: UserContext = Depends(require_permission("tools:admin")),
+    db: AsyncSession = Depends(get_db),
+):
+    return await ToolService(db).list_tool_denials(tool_id)
+
+
+@router.put("/{tool_id}/denials", response_model=list[ToolDenialOut])
+async def set_tool_denials(
+    tool_id: str,
+    payload: ToolDenialUpdate,
+    user: UserContext = Depends(require_permission("tools:admin")),
+    db: AsyncSession = Depends(get_db),
+):
+    return await ToolService(db).set_tool_denials(tool_id, payload.user_ids, user)
 
 
 # ---------------------------------------------------------------------------

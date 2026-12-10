@@ -5,7 +5,7 @@ import json
 import re
 import time
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from jsonschema import Draft202012Validator
@@ -30,8 +30,8 @@ from app.core.exceptions import (
 )
 from app.core.logging import get_logger
 from app.core.policy import (
+    PolicyDecision,
     PolicyEffect,
-    allow,
     decide_tool_access,
     decide_tool_call,
 )
@@ -59,13 +59,18 @@ from app.modules.tool.repository import ToolRepository
 from app.modules.tool.schemas import (
     HttpToolConfig,
     ToolCreate,
+    ToolDenialOut,
     ToolExecutionOut,
     ToolOut,
     ToolTestResult,
     ToolUpdate,
 )
 
-GRANT_ACTIONS = {"execute", "*", "tools:execute"}
+if TYPE_CHECKING:
+    from app.modules.workspace.service import WorkspaceFacts
+
+GRANT_ACTIONS = {"execute", "*"}
+DENY_ACTIONS = {"deny"}
 
 logger = get_logger(__name__)
 
@@ -140,9 +145,15 @@ class ToolService(ToolGateway):
     async def list_tools(self, actor: UserContext) -> list[ToolOut]:
         tools = await self.repo.list_tools()
         versions = await self.repo.latest_versions()
+        grants = await self.repo.grants_for_tools([tool.id for tool in tools])
         redact = not actor.is_superuser
         return [
-            self._out(tool, versions.get(tool.id, 0), redact_config=redact)
+            self._out(
+                tool,
+                versions.get(tool.id, 0),
+                redact_config=redact,
+                denied_user_ids=self._denied_user_ids(grants.get(tool.id, [])),
+            )
             for tool in tools
         ]
 
@@ -345,13 +356,71 @@ class ToolService(ToolGateway):
         await self.db.commit()
         return await self._to_out(tool)
 
+    # ------------------------------------------------------------------ denials
+
+    async def list_tool_denials(self, tool_id_or_name: str) -> list[ToolDenialOut]:
+        tool = await self._load(tool_id_or_name)
+        grants = await self.repo.grants_for_tool(tool.id)
+        users = await self.repo.users_by_ids(self._denied_user_ids(grants))
+        denials = [
+            ToolDenialOut(
+                user_id=user.id,
+                username=user.username,
+                display_name=user.display_name or "",
+            )
+            for user in users.values()
+        ]
+        denials.sort(key=lambda denial: (denial.username, denial.user_id))
+        return denials
+
+    async def set_tool_denials(
+        self, tool_id_or_name: str, user_ids: Sequence[str], actor: UserContext
+    ) -> list[ToolDenialOut]:
+        """Replace the per-user blacklist; allow actions on the same row survive."""
+
+        tool = await self._load(tool_id_or_name)
+        wanted = list(dict.fromkeys(user_id for user_id in user_ids if user_id))
+        users = await self.repo.users_by_ids(wanted)
+        missing = [user_id for user_id in wanted if user_id not in users]
+        if missing:
+            raise ValidationError(
+                "Unknown user ids: " + ", ".join(missing),
+                details={"missing": missing},
+            )
+        deny_subjects = set(wanted)
+        rows = {
+            grant.subject_id: grant
+            for grant in await self.repo.grants_for_tool(tool.id)
+            if grant.subject_type == "user"
+        }
+        for subject_id, grant in rows.items():
+            current = list(grant.actions or [])
+            actions = [action for action in current if action not in DENY_ACTIONS]
+            if subject_id in deny_subjects:
+                actions.append("deny")
+            if actions == current:
+                continue
+            if actions:
+                grant.actions = actions
+            else:
+                await self.db.delete(grant)
+        for subject_id in deny_subjects - set(rows):
+            self.db.add(
+                ToolPermission(
+                    tool_id=tool.id,
+                    subject_type="user",
+                    subject_id=subject_id,
+                    actions=["deny"],
+                )
+            )
+        await self.db.commit()
+        return await self.list_tool_denials(tool.id)
+
     # ------------------------------------------------------------------ execute
 
     async def execute(
         self, invocation: ToolInvocation, user: UserContext
     ) -> ToolExecutionResult:
-        if not user.has("tools:execute"):
-            raise PermissionDeniedError("Missing permission: tools:execute")
         tool = await self.repo.get_by_name(invocation.tool_name)
         if tool is None or not tool.enabled:
             raise NotFoundError(f"Tool {invocation.tool_name} not found or disabled")
@@ -374,9 +443,8 @@ class ToolService(ToolGateway):
     async def test_tool(
         self, tool_id_or_name: str, arguments: dict[str, Any], actor: UserContext
     ) -> ToolTestResult:
-        missing = [code for code in ("tools:write", "tools:execute") if not actor.has(code)]
-        if missing:
-            raise PermissionDeniedError(f"Missing permission: {', '.join(missing)}")
+        if not actor.has("tools:write"):
+            raise PermissionDeniedError("Missing permission: tools:write")
         tool = await self._load(tool_id_or_name)
         masked = mask_arguments(arguments, tool.sensitive_fields or [])
         decision = decide_tool_call(self._descriptor(tool), bound=True, access_allowed=True)
@@ -455,14 +523,23 @@ class ToolService(ToolGateway):
                     agent_id,
                     masked,
                     ToolExecutionStatus.DENIED,
-                    access.code,
+                    self._denial_text(access),
                     None,
                     started,
                     tool_call_id=tool_call_id,
                 )
 
+        workspace: WorkspaceFacts | None = None
+        personal_workspace = False
+        if tool.name in _WORKSPACE_TOOL_NAMES:
+            workspace = await self._workspace_context(execution_id, agent_id, user)
+            personal_workspace = workspace.personal
+
         approval = decide_tool_call(
-            self._descriptor(tool), bound=True, access_allowed=True
+            self._descriptor(tool),
+            bound=True,
+            access_allowed=True,
+            personal_workspace=personal_workspace,
         )
         if not approved and approval.effect is PolicyEffect.REQUIRE_APPROVAL:
             return await self._finish(
@@ -504,6 +581,7 @@ class ToolService(ToolGateway):
                     agent_id,
                     timeout_seconds,
                     tool_call_id,
+                    workspace,
                 ),
                 timeout=timeout_seconds,
             )
@@ -570,15 +648,14 @@ class ToolService(ToolGateway):
 
     async def _workspace_context(
         self, execution_id: str | None, agent_id: str | None, user: UserContext
-    ) -> tuple[str | None, bool]:
-        if not execution_id:
-            return None, False
-        from app.modules.workspace.service import WorkspaceService
+    ) -> WorkspaceFacts:
+        from app.modules.workspace.service import WorkspaceFacts, WorkspaceService
 
-        facts = await WorkspaceService(self.db).resolve_execution_workspace(
+        if not execution_id:
+            return WorkspaceFacts()
+        return await WorkspaceService(self.db).resolve_execution_workspace(
             user, execution_id, agent_id=agent_id
         )
-        return facts.path, facts.writable
 
     async def _search_tools(
         self,
@@ -641,21 +718,22 @@ class ToolService(ToolGateway):
         agent_id: str | None,
         timeout_seconds: float,
         tool_call_id: str | None = None,
+        workspace: WorkspaceFacts | None = None,
     ) -> Any:
         if tool.name == SEARCH_TOOL_NAME:
             return await self._search_tools(arguments, user)
         if tool.name == CAPABILITIES_TOOL_NAME:
             from app.modules.capability.service import CapabilityService
 
-            workspace_path, workspace_writable = await self._workspace_context(
+            facts = workspace or await self._workspace_context(
                 execution_id, agent_id, user
             )
             return await CapabilityService(self.db).query(
                 user=user,
                 execution_id=execution_id,
                 agent_id=agent_id,
-                workspace_path=workspace_path,
-                workspace_writable=workspace_writable,
+                workspace_path=facts.path,
+                workspace_writable=facts.writable,
                 category=arguments.get("category"),
                 query=arguments.get("query"),
                 include_unavailable=bool(arguments.get("include_unavailable", True)),
@@ -667,10 +745,9 @@ class ToolService(ToolGateway):
                 raise ToolExecutionError(
                     f"Native handler for tool {tool.name} is not registered in this process"
                 )
-            workspace_path: str | None = None
-            workspace_writable = False
+            workspace_facts: WorkspaceFacts | None = None
             if tool.name in _WORKSPACE_TOOL_NAMES:
-                workspace_path, workspace_writable = await self._workspace_context(
+                workspace_facts = workspace or await self._workspace_context(
                     execution_id, agent_id, user
                 )
             context = ToolContext(
@@ -679,8 +756,15 @@ class ToolService(ToolGateway):
                 execution_id=execution_id,
                 agent_id=agent_id,
                 tool_call_id=tool_call_id,
-                workspace_path=workspace_path,
-                workspace_writable=workspace_writable,
+                workspace_path=workspace_facts.path if workspace_facts else None,
+                workspace_writable=workspace_facts.writable if workspace_facts else False,
+                workspace_id=workspace_facts.workspace_id if workspace_facts else None,
+                workspace_personal=(
+                    workspace_facts.personal if workspace_facts else False
+                ),
+                workspace_owner_id=(
+                    workspace_facts.owner_id if workspace_facts else None
+                ),
             )
             return await entry.handler(dict(arguments), context)
         if tool.source_type == ToolSourceType.HTTP.value:
@@ -754,12 +838,17 @@ class ToolService(ToolGateway):
     def _decide_access(
         self, tool: Tool, user: UserContext, grants: Sequence[ToolPermission]
     ):
-        if user.is_superuser:
-            return allow("superuser")
+        # Administrator status never widens a tool's scope or grants: an admin
+        # running a normal Agent is subject to the same tool access rules.
         scope = list(tool.permission_scope or [])
         granted = any(
             self._grant_matches(grant, user)
             and bool(set(grant.actions or []) & GRANT_ACTIONS)
+            for grant in grants
+        )
+        denied = any(
+            self._grant_matches(grant, user)
+            and bool(set(grant.actions or []) & DENY_ACTIONS)
             for grant in grants
         )
         return decide_tool_access(
@@ -767,7 +856,16 @@ class ToolService(ToolGateway):
             required_scopes=scope,
             has_all_scopes=all(user.has(code) for code in scope),
             granted=granted,
+            denied=denied,
         )
+
+    @staticmethod
+    def _denial_text(decision: PolicyDecision) -> str:
+        # Access codes stay machine-readable; an administrator blacklist carries
+        # only a reason, which is the sole thing the caller can act on.
+        if decision.code == "tool_denied":
+            return decision.reason or decision.code
+        return decision.code
 
     @staticmethod
     def _grant_matches(grant: ToolPermission, user: UserContext) -> bool:
@@ -776,6 +874,17 @@ class ToolService(ToolGateway):
         if grant.subject_type == "role":
             return grant.subject_id in user.roles
         return False
+
+    @staticmethod
+    def _denied_user_ids(grants: Sequence[ToolPermission]) -> list[str]:
+        return sorted(
+            {
+                grant.subject_id
+                for grant in grants
+                if grant.subject_type == "user"
+                and set(grant.actions or []) & DENY_ACTIONS
+            }
+        )
 
     def _validate_arguments(self, tool: Tool, arguments: dict[str, Any]) -> str | None:
         if not isinstance(arguments, dict):
@@ -961,11 +1070,21 @@ class ToolService(ToolGateway):
 
     async def _to_out(self, tool: Tool, *, redact_config: bool = False) -> ToolOut:
         latest = await self.repo.latest_version(tool.id)
-        return self._out(tool, latest.version if latest else 0, redact_config=redact_config)
+        grants = await self.repo.grants_for_tool(tool.id)
+        return self._out(
+            tool,
+            latest.version if latest else 0,
+            redact_config=redact_config,
+            denied_user_ids=self._denied_user_ids(grants),
+        )
 
     @staticmethod
     def _out(
-        tool: Tool, current_version: int, *, redact_config: bool = False
+        tool: Tool,
+        current_version: int,
+        *,
+        redact_config: bool = False,
+        denied_user_ids: Sequence[str] = (),
     ) -> ToolOut:
         return ToolOut(
             id=tool.id,
@@ -988,6 +1107,7 @@ class ToolService(ToolGateway):
             created_by=tool.created_by,
             created_at=tool.created_at,
             updated_at=tool.updated_at,
+            denied_user_ids=list(denied_user_ids),
         )
 
     @staticmethod

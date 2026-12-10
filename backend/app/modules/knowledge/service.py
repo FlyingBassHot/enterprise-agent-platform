@@ -175,10 +175,14 @@ class KnowledgeService(KnowledgeGateway):
         self._embedding_provider = embedding_provider
 
     def _ingestor(self) -> DocumentIngestor:
+        # Pass the injection slot, not the resolved property: DocumentIngestor
+        # resolves the embedding role lazily on first use. Building the legacy
+        # env provider here would fail uploads whenever APP_EMBEDDING_MODEL is
+        # unset, even though a usable embedding role is bound.
         return DocumentIngestor(
             self.db,
             storage=self.storage,
-            embeddings=self.embeddings,
+            embeddings=self._embedding_provider,
             settings=self.settings,
         )
 
@@ -959,8 +963,18 @@ class KnowledgeService(KnowledgeGateway):
             user_id=document.owner_id,
             document_id=document.id,
             version=target,
-            generation=self.embeddings.index_version,
+            generation=await self._embedding_generation(),
         )
+
+    async def _embedding_generation(self) -> str:
+        """Index generation without eagerly building the legacy env provider."""
+
+        if self._embedding_provider is not None:
+            return self._embedding_provider.index_version
+        from app.modules.retrieval.roles import resolve_embedding_binding
+
+        binding = await resolve_embedding_binding(self.db, self.settings)
+        return binding.index_version
 
     async def process_document(
         self, document_id: str, expected_version: int | None = None

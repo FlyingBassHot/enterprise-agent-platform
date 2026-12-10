@@ -1,0 +1,8 @@
+--- backend image ---
+id=sha256:a429800ac29fe7f2b0f44008868e9bc0403f52cafad2f0f7421f158401d1ee7e created=2026-12-10T10:13:42.246648707+08:00
+--- containers ---
+enterprise-agent-platform-frontend-1 enterprise-agent-platform-frontend Up 13 minutes
+enterprise-agent-platform-frontend-user-1 enterprise-agent-platform-frontend-user Up 13 minutes
+enterprise-agent-platform-backend-1 enterprise-agent-platform-backend Up 13 minutes (healthy)
+enterprise-agent-platform-qdrant-1 qdrant/qdrant:v1.12.4 Up 22 hours (healthy)
+enterprise-agent-platform-opencode-go-adapter-1 af91cf76d3f8 Up 39 hours (healthy)

@@ -33,6 +33,7 @@ const statusFilter = ref('all')
 const validatingId = ref('')
 const publishingId = ref('')
 const unpublishingId = ref('')
+const deletingId = ref('')
 const validation = ref<AgentValidation | null>(null)
 const validationVisible = ref(false)
 
@@ -247,6 +248,28 @@ async function unpublishAgent(agent: AgentInfo) {
   }
 }
 
+async function deleteAgent(agent: AgentInfo) {
+  try {
+    await ElMessageBox.confirm(
+      `确定删除 Agent「${agent.name}」吗？删除后不可恢复，其版本、使用授权与文件根目录挂载将一并删除；正在运行的任务可能失败。`,
+      '删除确认',
+      { confirmButtonText: '删除', cancelButtonText: '取消', type: 'error' },
+    )
+  } catch {
+    return
+  }
+  deletingId.value = agent.id
+  try {
+    await agentsApi.remove(agent.id)
+    ElMessage.success('Agent 已删除')
+    await load()
+  } catch {
+    // interceptor surfaces the backend message
+  } finally {
+    deletingId.value = ''
+  }
+}
+
 async function openAccess(agent: AgentInfo) {
   accessAgent.value = agent
   accessVisible.value = true
@@ -380,6 +403,7 @@ onMounted(load)
         </li>
         <li>
           下架/停用只阻止新任务，已在运行的任务按平台策略继续或取消；再次上架需要重新发布。
+          <strong>删除</strong>会永久移除 Agent 及其版本、授权和文件根目录挂载，不可恢复。
         </li>
         <li>
           <code>max_concurrency</code> 控制该 Agent 的并行执行数，<code>max_queue_size</code> 控制排队上限；
@@ -461,7 +485,7 @@ onMounted(load)
         <el-table-column label="更新时间" width="168">
           <template #default="{ row }">{{ formatDate(row.updated_at) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="430" fixed="right">
+        <el-table-column label="操作" width="470" fixed="right">
           <template #default="{ row }">
             <div class="row-actions">
               <el-button
@@ -515,6 +539,15 @@ onMounted(load)
                 停用
               </el-button>
               <el-button link @click="openVersions(row)">版本</el-button>
+              <el-button
+                v-if="canWrite"
+                link
+                type="danger"
+                :loading="deletingId === row.id"
+                @click="deleteAgent(row)"
+              >
+                删除
+              </el-button>
             </div>
           </template>
         </el-table-column>

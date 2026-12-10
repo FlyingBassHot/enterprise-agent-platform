@@ -87,6 +87,10 @@ class AgentState(TypedDict, total=False):
     # Authorized file-root workspace for this execution; None means unbound.
     workspace_path: Annotated[str | None, _last_update]
     workspace_writable: Annotated[bool, _last_update]
+    # True when that root is the user's personal workspace; tool policy then
+    # applies the owner-only rule instead of shared-workspace grants.
+    workspace_personal: Annotated[bool, _last_update]
+    workspace_owner_id: Annotated[str | None, _last_update]
     # Current iteration budget; resume may raise it.
     max_iterations: int
     # Last-resort token cap for this execution; resume may raise it.

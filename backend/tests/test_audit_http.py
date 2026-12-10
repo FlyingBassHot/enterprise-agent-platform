@@ -22,9 +22,9 @@ async def test_audit_log_records_login_and_mutations(
         "/api/v1/users",
         headers=admin,
         json={
-            "username": "audit-operator",
-            "password": "operator-pass-123",
-            "role_names": ["operator"],
+            "username": "audit-user",
+            "password": "user-pass-123",
+            "role_names": ["user"],
         },
     )
     assert created.status_code == 201, created.text
@@ -41,7 +41,7 @@ async def test_audit_log_records_login_and_mutations(
 
     login = await client.post(
         "/api/v1/auth/login",
-        json={"username": "audit-operator", "password": "operator-pass-123"},
+        json={"username": "audit-user", "password": "user-pass-123"},
     )
     assert login.status_code == 200
     forbidden = await client.get(

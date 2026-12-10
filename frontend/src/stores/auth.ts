@@ -30,7 +30,7 @@ export const useAuthStore = defineStore('auth', () => {
         'agents:read', 'agents:write', 'agents:publish',
         'prompts:read', 'prompts:write',
         'models:read', 'models:write',
-        'tools:read', 'tools:write', 'tools:execute',
+        'tools:read', 'tools:write',
         'executions:read', 'executions:write',
         'approvals:read', 'approvals:write',
         'dashboard:read', 'audit:read',
@@ -44,7 +44,7 @@ export const useAuthStore = defineStore('auth', () => {
       ],
       operator: [
         'agents:read', 'executions:read', 'executions:write',
-        'tools:read', 'tools:execute', 'approvals:read',
+        'tools:read', 'approvals:read',
         'dashboard:read', 'audit:read', 'knowledge:read',
         'skills:read', 'workflows:read',
       ],

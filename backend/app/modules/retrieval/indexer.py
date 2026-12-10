@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
@@ -322,23 +322,78 @@ class KnowledgeIndexer:
             await self.db.commit()
             raise
 
-    async def delete_document(
-        self, document_id: str, *, generation_id: str | None = None
-    ) -> bool:
+    async def delete_document_points(
+        self,
+        document_id: str,
+        *,
+        version: int | None = None,
+        generation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Delete one document's points, optionally scoped to a content version.
+
+        The filter always pins ``document_id``; ``content_version`` is added only
+        for a single-version delete. A missing document id, an unconfigured
+        Qdrant client or no active knowledge generation is reported as
+        ``skipped`` instead of raised, so the job can still remove SQL rows.
+        """
+
+        if not document_id:
+            return {
+                "status": "skipped",
+                "reason": "missing_document_id",
+                "deleted": False,
+            }
         if self.index is None:
-            return False
+            return {
+                "status": "skipped",
+                "reason": "qdrant_not_configured",
+                "deleted": False,
+            }
         generation = (
             await self.generations.get(generation_id)
             if generation_id
             else await self.generations.active_for_kind("knowledge")
         )
         if generation is None:
-            return False
+            return {
+                "status": "skipped",
+                "reason": "no_active_generation",
+                "deleted": False,
+            }
+        must: list[dict[str, Any]] = [
+            {"key": "document_id", "match": {"value": document_id}}
+        ]
+        if version is not None:
+            must.append({"key": "content_version", "match": {"value": int(version)}})
         await self.index.delete_points(
-            generation.physical_collection,
-            {"must": [{"key": "document_id", "match": {"value": document_id}}]},
+            generation.physical_collection, {"must": must}
         )
-        return True
+        logger.info(
+            "knowledge points deleted",
+            extra={
+                "event": "index_delete",
+                "collection": generation.collection,
+                "generation": generation.generation,
+                "document_id": document_id,
+                "content_version": version,
+            },
+        )
+        return {
+            "status": "deleted",
+            "deleted": True,
+            "document_id": document_id,
+            "version": version,
+            "collection": generation.physical_collection,
+            "generation": generation.generation,
+        }
+
+    async def delete_document(
+        self, document_id: str, *, generation_id: str | None = None
+    ) -> bool:
+        result = await self.delete_document_points(
+            document_id, generation_id=generation_id
+        )
+        return bool(result.get("deleted"))
 
 
 class MemoryIndexer:
@@ -411,15 +466,21 @@ class MemoryIndexer:
         if not rows:
             return {"memories": 0, "points": 0}
         vectors = await provider.embed([row.content for row in rows])
-        points = [
-            VectorPoint(
-                id=memory_point_id(generation.generation, row.id, int(row.content_version)),
-                vector=vector,
-                payload=self._payload(row, generation),
+        points: list[VectorPoint] = []
+        written: list[UserMemory] = []
+        for row, vector in zip(rows, vectors, strict=True):
+            if not vector:
+                continue
+            points.append(
+                VectorPoint(
+                    id=memory_point_id(
+                        generation.generation, row.id, int(row.content_version)
+                    ),
+                    vector=vector,
+                    payload=self._payload(row, generation),
+                )
             )
-            for row, vector in zip(rows, vectors, strict=True)
-            if vector
-        ]
+            written.append(row)
         try:
             for batch in _chunks(points, self.settings.qdrant_batch_size):
                 await index.upsert(generation.physical_collection, batch)
@@ -443,6 +504,35 @@ class MemoryIndexer:
                 )
                 await self.db.commit()
             raise
+        if written:
+            # Single authoritative pending -> indexed transition: it runs only
+            # after every point upsert/delete succeeded, and the fence keeps a
+            # concurrent edit (new content_version/revision) or a delete
+            # (status != active) pending. Conflicted rows are never selected or
+            # matched here. Callers commit with the generation stats.
+            await self.db.execute(
+                update(UserMemory)
+                .where(
+                    UserMemory.status == "active",
+                    tuple_(
+                        UserMemory.id,
+                        UserMemory.content_version,
+                        UserMemory.revision,
+                    ).in_(
+                        [
+                            (
+                                row.id,
+                                int(row.content_version or 1),
+                                int(row.revision or 1),
+                            )
+                            for row in written
+                        ]
+                    ),
+                )
+                .values(index_status="indexed")
+                .execution_options(synchronize_session=False)
+            )
+            await self.db.flush()
         if incremental:
             actual = await index.count(generation.physical_collection)
             await self.generations.mark_incremental_finished(
@@ -476,6 +566,9 @@ class MemoryIndexer:
         cancel_check: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         generation = await self.generations.get(generation_id)
+        # A failed backfill of the live generation must not mark it failed:
+        # retrieval pins that row, and the rows themselves stay pending for retry.
+        was_active = generation.status == "active"
         try:
             statement = select(UserMemory.id).where(UserMemory.status == "active")
             if user_id:
@@ -517,6 +610,17 @@ class MemoryIndexer:
         except Exception as exc:
             await self.db.rollback()
             if type(exc).__name__ == "JobCancelled":
+                raise
+            if was_active:
+                logger.warning(
+                    "memory index rebuild failed on the active generation; "
+                    "index_status stays pending for retry",
+                    extra={
+                        "event": "index_rebuild",
+                        "generation": generation_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
+                )
                 raise
             await self.generations.fail(generation_id, f"{type(exc).__name__}: {exc}")
             await self.db.commit()

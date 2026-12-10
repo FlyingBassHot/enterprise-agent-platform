@@ -8,6 +8,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import func, select
 
+from app.core.config import get_settings
 from app.core.exceptions import ValidationError as AppValidationError
 from app.modules.audit_log.models import AuditLog
 from app.modules.jobs.models import Job
@@ -30,7 +31,7 @@ async def create_user(
     client: AsyncClient,
     admin: dict[str, str],
     *,
-    role_names: tuple[str, ...] = ("developer",),
+    role_names: tuple[str, ...] = ("user",),
 ) -> tuple[dict, dict[str, str]]:
     username = unique("personal")
     response = await client.post(
@@ -93,6 +94,41 @@ async def personal_base(client: AsyncClient, headers: dict[str, str]) -> dict:
     response = await client.get(f"{API}/user/knowledge", headers=headers)
     assert response.status_code == 200, response.text
     return response.json()
+
+
+async def bind_mock_embedding_role(
+    client: AsyncClient,
+    admin: dict[str, str],
+    *,
+    model_name: str = "qwen3.7-text-embedding-flash",
+    dimension: int = 1024,
+) -> None:
+    """Bind the embedding role to an offline mock provider for one test DB."""
+
+    provider = await client.post(
+        f"{API}/model-providers",
+        headers=admin,
+        json={"name": unique("embedding-provider"), "provider_type": "mock"},
+    )
+    assert provider.status_code == 201, provider.text
+    config = await client.post(
+        f"{API}/model-configs",
+        headers=admin,
+        json={
+            "name": unique("embedding-config"),
+            "provider_id": provider.json()["id"],
+            "model_name": model_name,
+            "extra": {"embedding_dimensions": dimension},
+        },
+    )
+    assert config.status_code == 201, config.text
+    bound = await client.put(
+        f"{API}/model-roles/embedding",
+        headers=admin,
+        json={"config_id": config.json()["id"]},
+    )
+    assert bound.status_code == 200, bound.text
+    assert bound.json()["available"] is True
 
 
 # ---------------------------------------------------------------- provisioning
@@ -491,11 +527,11 @@ async def test_user_settings_row_is_isolated_per_user(
 # ------------------------------------------------- admin roles / outbox / versions
 
 
-async def test_non_superuser_admin_reads_with_purpose_but_cannot_write(
+async def test_admin_reads_with_purpose_but_cannot_write_cross_user(
     client: AsyncClient, admin: dict[str, str], db
 ) -> None:
     user, user_headers = await create_user(client, admin)
-    _admin, admin_headers = await create_user(client, admin, role_names=("admin",))
+    admin_headers = admin
     base = await personal_base(client, user_headers)
     marker = unique("admin-role-marker")
     document = await upload(
@@ -540,7 +576,7 @@ async def test_non_superuser_admin_reads_with_purpose_but_cannot_write(
     assert chunks.status_code == 200
     assert chunks.json()["items"]
 
-    # Cross-user writes are never implicit for a non-superuser admin.
+    # Cross-user writes are never granted to an administrator.
     assert (
         await client.post(
             f"{API}/admin/documents/{document['id']}/reprocess",
@@ -563,29 +599,6 @@ async def test_non_superuser_admin_reads_with_purpose_but_cannot_write(
             params={"purpose": "maintenance"},
         )
     ).status_code == 403
-
-    # The explicitly granted permission is the only way to write cross-user.
-    writer_role = await client.post(
-        f"{API}/roles",
-        headers=admin,
-        json={
-            "name": unique("knowledge-writer"),
-            "description": "explicit cross-user knowledge writer",
-            "permission_codes": ["knowledge:read_all", "knowledge:write_all"],
-        },
-    )
-    assert writer_role.status_code == 201, writer_role.text
-    writer_role_name = writer_role.json()["name"]
-    _writer, writer_headers = await create_user(
-        client, admin, role_names=(writer_role_name,)
-    )
-    allowed = await client.post(
-        f"{API}/admin/documents/{document['id']}/reprocess",
-        headers=writer_headers,
-        params={"purpose": "explicit-grant-maintenance"},
-    )
-    assert allowed.status_code == 200, allowed.text
-    await wait_ready(client, user_headers, document["id"])
 
     rows = (
         await db.scalars(
@@ -671,6 +684,43 @@ async def test_upload_and_delete_use_the_durable_outbox(
             KnowledgeOriginal.document_id == document["id"]
         )
     ) == 0
+
+
+async def test_personal_upload_uses_bound_embedding_role_not_env_provider(
+    client: AsyncClient, admin: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Production shape: the legacy env embedder is unusable because no model is
+    # configured, while a semantic embedding role is bound. Uploads must resolve
+    # the role lazily instead of eagerly building the env provider (422).
+    settings = get_settings()
+    monkeypatch.setattr(settings, "embedding_provider", "openai_compatible")
+    monkeypatch.setattr(settings, "embedding_model", "")
+    monkeypatch.setattr(settings, "embedding_base_url", None)
+    with pytest.raises(AppValidationError):
+        from app.modules.knowledge.embeddings import create_embedding_provider
+
+        create_embedding_provider(settings)
+
+    await bind_mock_embedding_role(client, admin)
+    user, headers = await create_user(client, admin)
+
+    body = b"role bound personal upload content."
+    response = await client.post(
+        f"{API}/user/knowledge/documents",
+        headers=headers,
+        files={"file": ("role-bound.txt", body, "text/plain")},
+    )
+    assert response.status_code == 201, response.text
+    document = response.json()
+    assert document["filename"] == "role-bound.txt"
+    assert document["owner_id"] == user["id"]
+
+    listed = await client.get(f"{API}/user/knowledge/documents", headers=headers)
+    assert listed.status_code == 200, listed.text
+    assert [item["id"] for item in listed.json()] == [document["id"]]
+
+    ready = await wait_ready(client, headers, document["id"])
+    assert ready["status"] == "ready", ready
 
 
 async def test_search_keeps_old_ready_version_while_pending(

@@ -1,0 +1,132 @@
+ M backend/app/api/v1/sandbox.py
+ M backend/app/core/contracts.py
+ M backend/app/core/policy.py
+ M backend/app/modules/agent/service.py
+ M backend/app/modules/capability/service.py
+ M backend/app/modules/execution/artifact_manager.py
+ M backend/app/modules/execution/artifacts.py
+ M backend/app/modules/execution/environments.py
+ M backend/app/modules/execution/service.py
+ M backend/app/modules/execution/tasks.py
+ M backend/app/modules/files/service.py
+ M backend/app/modules/knowledge/document_jobs.py
+ M backend/app/modules/knowledge/parsers.py
+ M backend/app/modules/knowledge/service.py
+ M backend/app/modules/memory/management_service.py
+ M backend/app/modules/memory/router.py
+ M backend/app/modules/model/rag_roles.py
+ M backend/app/modules/model/schemas.py
+ M backend/app/modules/model/service.py
+ M backend/app/modules/permission/repository.py
+ M backend/app/modules/permission/router.py
+ M backend/app/modules/permission/schemas.py
+ M backend/app/modules/permission/service.py
+ M backend/app/modules/retrieval/generations.py
+ M backend/app/modules/retrieval/indexer.py
+ M backend/app/modules/retrieval/jobs.py
+ M backend/app/modules/retrieval/roles.py
+ M backend/app/modules/runtime/context.py
+ M backend/app/modules/runtime/graph.py
+ M backend/app/modules/runtime/service.py
+ M backend/app/modules/tool/builtin/files.py
+ M backend/app/modules/tool/repository.py
+ M backend/app/modules/tool/router.py
+ M backend/app/modules/tool/schemas.py
+ M backend/app/modules/tool/service.py
+ M backend/app/modules/workflow/engine.py
+ M backend/app/modules/workspace/models.py
+ M backend/app/modules/workspace/repository.py
+ M backend/app/modules/workspace/schemas.py
+ M backend/app/modules/workspace/service.py
+ M backend/tests/test_access_policies.py
+ M backend/tests/test_agent_publishing.py
+ M backend/tests/test_agents.py
+ M backend/tests/test_approvals.py
+ M backend/tests/test_audit_http.py
+ M backend/tests/test_audit_logs.py
+ M backend/tests/test_audit_tool_integration.py
+ M backend/tests/test_auth.py
+ M backend/tests/test_available_models.py
+ M backend/tests/test_builtin_tools.py
+ M backend/tests/test_capabilities_api.py
+ M backend/tests/test_context_integration.py
+ M backend/tests/test_conversation_branching.py
+ M backend/tests/test_dashboard.py
+ M backend/tests/test_durable_jobs.py
+ M backend/tests/test_environments.py
+ M backend/tests/test_executions.py
+ M backend/tests/test_fault_scenarios.py
+ M backend/tests/test_identity_data.py
+ M backend/tests/test_knowledge.py
+ M backend/tests/test_mcp.py
+ M backend/tests/test_memories_api.py
+ M backend/tests/test_memory_lifecycle.py
+ M backend/tests/test_memory_scope_api.py
+ M backend/tests/test_models.py
+ M backend/tests/test_personal_knowledge.py
+ M backend/tests/test_policy.py
+ M backend/tests/test_rag_roles.py
+ M backend/tests/test_rag_storage_migration.py
+ M backend/tests/test_retrieval.py
+ M backend/tests/test_sandbox_api.py
+ M backend/tests/test_skill_manager.py
+ M backend/tests/test_skills.py
+ M backend/tests/test_tasks.py
+ M backend/tests/test_tool_gateway.py
+ M backend/tests/test_tools.py
+ M backend/tests/test_user_admin.py
+ M backend/tests/test_workflows.py
+ M backend/tests/test_workspace.py
+ M frontend-user/src/api/user.ts
+ M frontend-user/src/components/chat/Composer.vue
+ M frontend-user/src/style.css
+ M frontend-user/src/types.ts
+ M frontend-user/src/views/ChatView.vue
+ M frontend-user/src/views/MemoryView.vue
+ M frontend/src/api/platform.ts
+ M frontend/src/components/model/ModelRolesPanel.vue
+ M frontend/src/stores/auth.ts
+ M frontend/src/style.css
+ M frontend/src/types/api.ts
+ M frontend/src/views/agent/AgentEditorView.vue
+ M frontend/src/views/chat/WorkspaceView.vue
+ M frontend/src/views/model/ModelView.vue
+ M frontend/src/views/tool/ToolListView.vue
+ M frontend/src/views/users/AdminView.vue
+?? .build/
+?? backend/app/modules/model/rerank.py
+?? backend/migrations/versions/a1b2c3d4e5f6_dual_roles_personal_roots.py
+?? backend/scripts/backfill_memory_index.py
+?? backend/scripts/cleanup_orphan_knowledge_points.py
+?? backend/scripts/memory_legacy_scope_migration.py
+?? backend/scripts/memory_legacy_scope_migration_verify.py
+?? backend/tests/test_dual_role_personal_workspace_acceptance.py
+?? backend/tests/test_index_delete.py
+?? backend/tests/test_knowledge_xlsx_markdown.py
+?? backend/tests/test_memory_admin_permissions.py
+?? backend/tests/test_memory_index_backfill.py
+?? backend/tests/test_personal_storage_sync.py
+?? backend/tests/test_personal_workspace.py
+?? backend/tests/test_tool_denials.py
+?? frontend-user/src/api/approvals.ts
+?? reports/rag-delivery/deploy-backup-20261210-092840/
+?? reports/rag-delivery/deploy-final-20261210-101648.md
+?? reports/rag-delivery/deploy-final3-20261210-102803.md
+?? reports/rag-delivery/deploy-freeze-20261210-100648/
+?? reports/rag-delivery/deploy-freeze3-20261210-102803/
+?? reports/rag-delivery/deploy-freeze4-20261210-131118/
+?? reports/rag-delivery/deployment-scope.md
+?? reports/rag-delivery/memory-legacy-migration-20261210T013226Z.json
+?? reports/rag-delivery/memory-legacy-migration-20261210T014500Z.json
+?? reports/rag-delivery/memory-legacy-migration-after-20261210T013226Z.json
+?? reports/rag-delivery/memory-legacy-migration-rollback-20261210T013226Z.sql
+?? reports/rag-delivery/memory-legacy-migration-snapshot-20261210T013226Z.json
+?? reports/rag-delivery/memory-legacy-migration-verify-20261210T014342Z.json
+?? reports/rag-delivery/memory-legacy-migration.md
+?? reports/rag-delivery/rag-index-delete-fix-20261210.md
+?? reports/rag-delivery/w-user-approval-dialog.md
+?? reports/rag-delivery/w2-memory-index-status.md
+?? reports/rag-delivery/w3-permissions-xlsx-vision-warning.md
+?? reports/rag-delivery/w45-memory-write-permission-upload.md
+?? reports/rag-delivery/w46-self-approval-audit.md
+?? "\346\234\252\345\256\214\346\210\220\344\272\213\351\241\271.md"

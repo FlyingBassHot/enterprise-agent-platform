@@ -22,16 +22,88 @@ from __future__ import annotations
 
 from typing import Any
 
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.config import get_settings
+from app.core.exceptions import ValidationError
 from app.core.logging import get_logger
+from app.modules.jobs.constants import TERMINAL_JOB_STATUSES
 from app.modules.jobs.handlers import JobContext, JobError, register_job_handler
-from app.modules.retrieval.generations import COLLECTION_ALIASES
+from app.modules.jobs.models import Job
+from app.modules.jobs.outbox import build_job_key, enqueue_outbox_job
+from app.modules.retrieval.generations import (
+    COLLECTION_ALIASES,
+    IndexGenerationService,
+    kind_for_alias,
+)
 from app.modules.retrieval.indexer import KnowledgeIndexer, MemoryIndexer
 from app.modules.retrieval.qdrant import build_qdrant_client
 
 logger = get_logger(__name__)
 
 INDEX_REBUILD_JOB = "index_rebuild"
+
+
+async def enqueue_memory_index_rebuild(
+    db: AsyncSession,
+    *,
+    generation_id: str | None = None,
+    user_id: str | None = None,
+    priority: int = 0,
+) -> Job:
+    """Queue an idempotent memory ``index_rebuild`` in the caller's transaction.
+
+    Resolves the live memory generation when ``generation_id`` is omitted and
+    reuses the in-flight backfill: the key includes the number of terminal runs
+    for the generation, so repeated calls while one is pending/running return
+    that row while a finished run can be repeated safely.
+    """
+
+    settings = get_settings()
+    generations = IndexGenerationService(
+        db, settings=settings, index=build_qdrant_client(settings)
+    )
+    generation = (
+        await generations.get(generation_id)
+        if generation_id
+        else await generations.active_for_kind("memory")
+    )
+    if generation is None:
+        raise ValidationError("No active memory index generation to backfill")
+    kind = (generation.stats or {}).get("kind") or kind_for_alias(
+        settings, generation.collection
+    )
+    if kind != "memory":
+        raise ValidationError(
+            f"Generation {generation.generation} is not a memory generation"
+        )
+    completed = int(
+        await db.scalar(
+            select(func.count())
+            .select_from(Job)
+            .where(
+                Job.job_type == INDEX_REBUILD_JOB,
+                Job.resource_id == generation.id,
+                Job.status.in_(TERMINAL_JOB_STATUSES),
+            )
+        )
+        or 0
+    )
+    payload: dict[str, Any] = {"kind": "memory", "generation_id": generation.id}
+    if user_id:
+        payload["user_id"] = user_id
+    return await enqueue_outbox_job(
+        db,
+        user_id=user_id or "",
+        job_type=INDEX_REBUILD_JOB,
+        resource_id=generation.id,
+        payload=payload,
+        idempotency_key=build_job_key(
+            INDEX_REBUILD_JOB, generation.id, "backfill", f"n{completed + 1}"
+        ),
+        priority=priority,
+    )
 
 
 async def handle_index_rebuild(ctx: JobContext) -> dict[str, Any]:
@@ -83,4 +155,9 @@ def register_job_handlers() -> frozenset[str]:
     return frozenset({INDEX_REBUILD_JOB})
 
 
-__all__ = ["INDEX_REBUILD_JOB", "handle_index_rebuild", "register_job_handlers"]
+__all__ = [
+    "INDEX_REBUILD_JOB",
+    "enqueue_memory_index_rebuild",
+    "handle_index_rebuild",
+    "register_job_handlers",
+]

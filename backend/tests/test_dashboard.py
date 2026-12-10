@@ -25,21 +25,22 @@ async def test_dashboard_stats_shape_and_permissions(
     assert 0.0 <= body["success_rate"] <= 100.0
     assert isinstance(body["recent_executions"], list)
 
-    await client.post(
+    created = await client.post(
         "/api/v1/users",
         headers=admin,
         json={
-            "username": "dashboard-viewer",
-            "password": "viewer-pass-123",
-            "role_names": ["viewer"],
+            "username": "dashboard-user",
+            "password": "user-pass-123",
+            "role_names": ["user"],
         },
     )
+    assert created.status_code == 201, created.text
     login = await client.post(
         "/api/v1/auth/login",
-        json={"username": "dashboard-viewer", "password": "viewer-pass-123"},
+        json={"username": "dashboard-user", "password": "user-pass-123"},
     )
-    viewer_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-    allowed = await client.get("/api/v1/dashboard/stats", headers=viewer_headers)
-    assert allowed.status_code == 200
-    assert allowed.json()["executions_total"] == 0
-    assert allowed.json()["recent_executions"] == []
+    user_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    # The dashboard needs the platform read permissions only admins hold.
+    denied = await client.get("/api/v1/dashboard/stats", headers=user_headers)
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["code"] == "permission_denied"
