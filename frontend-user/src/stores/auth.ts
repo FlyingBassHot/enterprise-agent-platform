@@ -64,6 +64,10 @@ export const useAuthStore = defineStore('user-auth', () => {
       persist(token.value, profile)
       return profile
     } catch {
+      // A rejected token must clear the in-memory session too: the HTTP
+      // interceptor only removes localStorage, and leaving ``token`` set makes
+      // the router guard retry /auth/me forever on the login page.
+      logout()
       return null
     }
   }

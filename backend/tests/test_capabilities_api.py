@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from uuid import uuid4
+
 import pytest
 from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.capability import service as capability_service
 from app.modules.runtime.platform_prompt import (
@@ -237,3 +240,65 @@ async def test_kernel_prompt_endpoint(client: AsyncClient, admin: dict[str, str]
 
     unauthenticated = await client.get(f"{API}/capabilities/kernel")
     assert unauthenticated.status_code == 401, unauthenticated.text
+
+
+async def test_capabilities_execution_scope_resolves_workspace_and_model(
+    client: AsyncClient, admin: dict[str, str], db: AsyncSession
+) -> None:
+    from app.modules.execution.models import AgentExecution
+
+    config_id = await create_model_config(client, admin)
+    prompt_bundle = await create_prompt(client, admin)
+    agent = await create_agent(
+        client, admin, config_id=config_id, prompt_id=prompt_bundle["prompt"]["id"]
+    )
+    published = await client.post(f"{API}/agents/{agent['id']}/publish", headers=admin)
+    assert published.status_code == 200, published.text
+    agent = published.json()
+    me = await client.get(f"{API}/auth/me", headers=admin)
+    assert me.status_code == 200, me.text
+    conversation = await client.post(
+        f"{API}/workspaces/agents/{agent['id']}/conversations",
+        headers=admin,
+        json={"title": "capability scope"},
+    )
+    assert conversation.status_code == 201, conversation.text
+
+    execution = AgentExecution(
+        id=str(uuid4()),
+        agent_id=agent["id"],
+        agent_version_id=agent["current_version_id"],
+        agent_version=agent["current_version"] or 1,
+        user_id=me.json()["id"],
+        conversation_id=conversation.json()["id"],
+        mode="agent",
+        status="completed",
+        input_text="capabilities",
+    )
+    db.add(execution)
+    await db.commit()
+
+    workspace = await client.get(
+        f"{API}/capabilities",
+        headers=admin,
+        params={"execution_id": execution.id, "category": "workspace"},
+    )
+    assert workspace.status_code == 200, workspace.text
+    workspace_items = {item["id"]: item for item in workspace.json()["capabilities"]}
+    assert workspace_items["workspace.current"]["status"] == "available"
+    assert workspace_items["workspace.current"]["constraints"]["writable"] is True
+
+    model = await client.get(
+        f"{API}/capabilities",
+        headers=admin,
+        params={"execution_id": execution.id, "category": "model"},
+    )
+    assert model.status_code == 200, model.text
+    model_items = {item["id"]: item for item in model.json()["capabilities"]}
+    assert model_items["model.current"]["status"] == "available"
+    assert model_items["model.current"]["constraints"]["config_id"] == config_id
+
+    missing = await client.get(
+        f"{API}/capabilities", headers=admin, params={"execution_id": "does-not-exist"}
+    )
+    assert missing.status_code == 404, missing.text

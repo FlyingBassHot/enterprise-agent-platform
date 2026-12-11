@@ -60,7 +60,7 @@ from app.modules.runtime.retrieval import (
     RetrievalPlanner,
     resolve_retrieval_generation,
 )
-from app.modules.tool.builtin import with_baseline_tools
+from app.modules.tool.builtin import with_baseline_tools, with_workspace_tools
 
 logger = get_logger(__name__)
 
@@ -436,6 +436,11 @@ class RuntimeService:
         artifact_ids: Sequence[str] = (),
     ) -> RuntimeResult:
         snapshot = with_baseline_tools(snapshot)
+        snapshot = with_workspace_tools(
+            snapshot,
+            workspace_path=workspace_path,
+            workspace_writable=workspace_writable,
+        )
         settings = get_settings()
         images: list[ChatImage] = []
         resolved_model: Any | None = None

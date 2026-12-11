@@ -3,14 +3,16 @@ import { computed, onMounted, ref } from 'vue'
 import { Refresh, Search } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import PageGuide from '@/components/PageGuide.vue'
-import { capabilitiesApi } from '@/api/platform'
+import { agentsApi, capabilitiesApi, executionsApi } from '@/api/platform'
 import type {
+  AgentInfo,
   CapabilityCategory,
   CapabilityCategorySummary,
   CapabilityDescriptor,
   CapabilityStatus,
+  ExecutionInfo,
 } from '@/types/api'
-import { formatDate } from '@/utils/format'
+import { formatDate, shortId } from '@/utils/format'
 
 interface CategoryMeta {
   value: CapabilityCategory
@@ -39,6 +41,10 @@ const error = ref('')
 const category = ref<CapabilityCategory | ''>('')
 const keyword = ref('')
 const appliedQuery = ref('')
+const agentId = ref('')
+const executionId = ref('')
+const agents = ref<AgentInfo[]>([])
+const executions = ref<ExecutionInfo[]>([])
 const capabilities = ref<CapabilityDescriptor[]>([])
 const categories = ref<CapabilityCategorySummary[]>([])
 const providerErrors = ref<Record<string, string>>({})
@@ -64,6 +70,46 @@ const statusCounts = computed(() => {
 const hasCapabilityList = computed(() => capabilities.value.length > 0)
 
 const providerErrorEntries = computed(() => Object.entries(providerErrors.value))
+
+function agentName(id: string): string {
+  return agents.value.find((item) => item.id === id)?.name || shortId(id)
+}
+
+function executionLabel(item: ExecutionInfo): string {
+  return `${agentName(item.agent_id)} · ${shortId(item.id, 10)} · ${item.status}`
+}
+
+async function loadAgents() {
+  try {
+    agents.value = await agentsApi.list()
+  } catch {
+    agents.value = []
+  }
+}
+
+async function loadExecutions() {
+  try {
+    executions.value = await executionsApi.list({
+      agent_id: agentId.value || undefined,
+      limit: 100,
+    })
+  } catch {
+    executions.value = []
+  }
+}
+
+function onAgentChange() {
+  executionId.value = ''
+  void loadExecutions()
+  void load()
+}
+
+function onExecutionChange() {
+  const selected = executions.value.find((item) => item.id === executionId.value)
+  if (selected) agentId.value = selected.agent_id
+  else void loadExecutions()
+  void load()
+}
 
 function categoryLabel(value: string): string {
   return CATEGORIES.find((item) => item.value === value)?.label || value
@@ -115,6 +161,8 @@ async function load() {
     const data = await capabilitiesApi.query({
       category: category.value || undefined,
       query: appliedQuery.value || undefined,
+      agent_id: agentId.value || undefined,
+      execution_id: executionId.value || undefined,
       include_unavailable: true,
       limit: 50,
     })
@@ -141,10 +189,15 @@ function resetFilters() {
   category.value = ''
   keyword.value = ''
   appliedQuery.value = ''
+  agentId.value = ''
+  executionId.value = ''
+  void loadExecutions()
   void load()
 }
 
 onMounted(() => {
+  void loadAgents()
+  void loadExecutions()
   void load()
 })
 </script>
@@ -174,6 +227,9 @@ onMounted(() => {
         <li>
           显示不可用时查看“降级原因”（缺二进制、缺配置、服务未启用等）；本页只读，不能直接修改配置。
         </li>
+        <li>
+          模型、知识库、工具和 Skill 依赖 Agent 上下文，工作区依赖具体执行：选择 Agent 或执行后按该上下文重新解析；都不选时只能看到平台级能力。
+        </li>
       </ul>
     </PageGuide>
 
@@ -197,6 +253,39 @@ onMounted(() => {
     <div class="card">
       <div class="toolbar filter-bar">
         <div class="filter-group">
+          <el-select
+            v-model="agentId"
+            size="small"
+            class="filter-select context-select"
+            placeholder="全部 Agent（平台视图）"
+            clearable
+            filterable
+            :disabled="Boolean(executionId)"
+            @change="onAgentChange"
+          >
+            <el-option
+              v-for="item in agents"
+              :key="item.id"
+              :label="item.display_name || item.name"
+              :value="item.id"
+            />
+          </el-select>
+          <el-select
+            v-model="executionId"
+            size="small"
+            class="filter-select execution-select"
+            placeholder="按执行查看（含工作区）"
+            clearable
+            filterable
+            @change="onExecutionChange"
+          >
+            <el-option
+              v-for="item in executions"
+              :key="item.id"
+              :label="executionLabel(item)"
+              :value="item.id"
+            />
+          </el-select>
           <el-select
             v-model="category"
             size="small"
@@ -229,7 +318,7 @@ onMounted(() => {
             查询
           </el-button>
           <el-button
-            v-if="category || keyword"
+            v-if="category || keyword || agentId || executionId"
             size="small"
             link
             @click="resetFilters"
@@ -368,6 +457,14 @@ onMounted(() => {
 
 .filter-select {
   width: 150px;
+}
+
+.context-select {
+  width: 200px;
+}
+
+.execution-select {
+  width: 260px;
 }
 
 .search-input {

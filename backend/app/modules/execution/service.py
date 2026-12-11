@@ -437,12 +437,6 @@ class ExecutionService:
             owner_id=conversation.user_id,
         )
 
-    @staticmethod
-    def _check_agent_access(actor: UserContext, snapshot: AgentSnapshot) -> None:
-        from app.modules.agent.service import AgentService
-
-        AgentService.require_snapshot_access(actor, snapshot)
-
     async def _require_target_access(
         self, actor: UserContext, execution: AgentExecution
     ) -> None:
@@ -464,19 +458,17 @@ class ExecutionService:
         if not execution.agent_id:
             raise ValidationError("执行没有 Agent 或工作流目标")
         loader = self._agent_loader or _agent_service(self.db)
-        snapshot = await loader.load_published(execution.agent_id)
-        self._check_agent_access(actor, snapshot)
+        await loader.load_published(execution.agent_id)
 
     async def _revalidate_agent_access(
         self, execution: AgentExecution, actor: UserContext
     ) -> None:
-        """Published + grant + snapshot checks right before a worker runs."""
+        """Published + grant checks right before a worker runs."""
 
         if execution.workflow_id or not execution.agent_id:
             return
         if self._agent_loader is not None:
-            snapshot = await self._agent_loader.load_published(execution.agent_id)
-            self._check_agent_access(actor, snapshot)
+            await self._agent_loader.load_published(execution.agent_id)
             return
         from app.modules.agent.service import AgentService
 
@@ -693,8 +685,8 @@ class ExecutionService:
         workflow_snapshot = None
         if payload.agent_id:
             if self._agent_loader is None:
-                # Published + grant + snapshot permission checks in one place,
-                # and the Agent row carries the runtime limits.
+                # Published + grant checks in one place, and the Agent row
+                # carries the runtime limits.
                 from app.modules.agent.service import AgentService
 
                 agent_row, snapshot = await AgentService(self.db).load_usable_agent(
@@ -702,7 +694,6 @@ class ExecutionService:
                 )
             else:
                 snapshot = await self._agent_loader.load_published(payload.agent_id)
-                self._check_agent_access(actor, snapshot)
                 from app.modules.agent.repository import AgentRepository
 
                 agent_row = await AgentRepository(self.db).get_agent(snapshot.agent_id)
@@ -929,6 +920,12 @@ class ExecutionService:
             offset=offset,
         )
         return [ExecutionOut.model_validate(row) for row in rows]
+
+    async def require_read_access(self, actor: UserContext, execution_id: str) -> None:
+        """Authorize read access to one execution without loading its detail."""
+        self._require(actor, "executions:read")
+        execution = await self._load_execution(execution_id)
+        await self._require_execution_read(actor, execution)
 
     async def get_execution(self, actor: UserContext, execution_id: str) -> ExecutionDetailOut:
         self._require(actor, "executions:read")

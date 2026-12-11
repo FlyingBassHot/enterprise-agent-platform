@@ -13,6 +13,8 @@ import {
   User,
 } from '@element-plus/icons-vue'
 import type { SessionWorkspace, UserProfile, WorkspaceSessionGroup } from '@own/types'
+import FlurryLogo from '@shared/components/FlurryLogo.vue'
+import FlurryWordmark from '@shared/components/FlurryWordmark.vue'
 import SidebarSessionList from './SidebarSessionList.vue'
 
 const props = withDefaults(
@@ -27,6 +29,7 @@ const props = withDefaults(
     error?: string
     agentName?: string
     user?: UserProfile | null
+    mode?: 'idle' | 'thinking' | 'output'
   }>(),
   {
     collapsed: false,
@@ -39,6 +42,7 @@ const props = withDefaults(
     error: '',
     agentName: '',
     user: null,
+    mode: 'idle',
   },
 )
 
@@ -162,9 +166,9 @@ onBeforeUnmount(() => {
     >
       <div class="sidebar-brand">
         <div class="brand-lockup">
-          <span class="brand-mark" aria-hidden="true">A</span>
+          <FlurryLogo class="brand-mark" :mode="mode" :size="28" tone="deep" />
           <span v-if="!rail" class="brand-text">
-            <span class="brand-name">Agent 工作台</span>
+            <FlurryWordmark class="brand-name" :height="27" />
             <span v-if="agentName" class="brand-agent" :title="agentName">{{ agentName }}</span>
           </span>
         </div>
@@ -376,17 +380,7 @@ onBeforeUnmount(() => {
 }
 
 .brand-mark {
-  display: grid;
   flex: 0 0 auto;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 9px;
-  background: var(--accent);
-  color: #fff;
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 1;
 }
 
 .brand-text {
@@ -397,12 +391,7 @@ onBeforeUnmount(() => {
 }
 
 .brand-name {
-  overflow: hidden;
   color: var(--text);
-  font-size: 15px;
-  font-weight: 600;
-  white-space: nowrap;
-  text-overflow: ellipsis;
 }
 
 .brand-agent {
@@ -427,8 +416,6 @@ onBeforeUnmount(() => {
 .app-sidebar.is-collapsed .brand-mark {
   width: 24px;
   height: 24px;
-  border-radius: 8px;
-  font-size: 12px;
 }
 
 .brand-toggle {

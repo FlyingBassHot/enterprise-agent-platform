@@ -37,6 +37,7 @@ from app.modules.runtime.context import (
 )
 from app.modules.runtime.graph import build_agent_graph
 from app.modules.runtime.service import RuntimeService
+from app.modules.tool.builtin import WORKSPACE_TOOL_NAMES, build_descriptors
 
 USER = UserContext(
     user_id="11111111-1111-1111-1111-111111111111",
@@ -333,6 +334,110 @@ def test_build_initial_messages_preserves_images() -> None:
     restored = to_chat_messages(messages)
     assert restored[-1].images == [image]
     assert restored[-1].to_provider()["content"][1]["type"] == "image_url"
+
+
+async def test_workspace_tools_follow_the_bound_root(checkpointer) -> None:
+    descriptors = [
+        descriptor
+        for descriptor in build_descriptors()
+        if descriptor.name in WORKSPACE_TOOL_NAMES
+    ]
+    write_names = {
+        "platform_write_file",
+        "platform_replace_in_file",
+        "platform_delete_file",
+    }
+
+    readonly_model = FakeModel([{"content": "done"}])
+    readonly = RuntimeService(
+        model_gateway=readonly_model,
+        tool_gateway=FakeTools(descriptors),
+        sink=FakeSink(),
+        checkpointer=checkpointer,
+    )
+    result = await readonly.run(
+        execution_id="exec-workspace-readonly",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="list the workspace",
+        workspace_path="/tmp/workspace",
+        workspace_writable=False,
+    )
+    assert result.status == "completed"
+    exposed = set(readonly_model.calls[0]["tools"])
+    assert {"platform_list_files", "platform_read_file"} <= exposed
+    assert not exposed & write_names
+
+    writable_model = FakeModel([{"content": "done"}])
+    writable = RuntimeService(
+        model_gateway=writable_model,
+        tool_gateway=FakeTools(descriptors),
+        sink=FakeSink(),
+        checkpointer=checkpointer,
+    )
+    result = await writable.run(
+        execution_id="exec-workspace-writable",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="save the game",
+        workspace_path="/tmp/workspace",
+        workspace_writable=True,
+    )
+    assert result.status == "completed"
+    assert write_names <= set(writable_model.calls[0]["tools"])
+
+    # The Agent never bound the file tools, so its snapshot pins no version for
+    # them; the runtime must still let an injected call execute.
+    write_gateway = FakeTools(descriptors)
+    write_model = FakeModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "id": "call-write",
+                        "name": "platform_write_file",
+                        "arguments": {"path": "game.html", "content": "<html></html>"},
+                    }
+                ]
+            },
+            {"content": "saved"},
+        ]
+    )
+    write_runtime = RuntimeService(
+        model_gateway=write_model,
+        tool_gateway=write_gateway,
+        sink=FakeSink(),
+        checkpointer=checkpointer,
+    )
+    result = await write_runtime.run(
+        execution_id="exec-workspace-write-call",
+        snapshot=make_snapshot(tool_versions={"echo": "1.0.0"}),
+        user=USER,
+        user_text="save the game",
+        workspace_path="/tmp/workspace",
+        workspace_writable=True,
+        workspace_personal=True,
+    )
+    assert result.status == "completed"
+    assert [item.tool_name for item in write_gateway.invocations] == [
+        "platform_write_file"
+    ]
+
+    bare_model = FakeModel([{"content": "done"}])
+    bare = RuntimeService(
+        model_gateway=bare_model,
+        tool_gateway=FakeTools(descriptors),
+        sink=FakeSink(),
+        checkpointer=checkpointer,
+    )
+    result = await bare.run(
+        execution_id="exec-no-workspace",
+        snapshot=make_snapshot(),
+        user=USER,
+        user_text="hello",
+    )
+    assert result.status == "completed"
+    assert not set(bare_model.calls[0]["tools"]) & set(WORKSPACE_TOOL_NAMES)
 
 
 class FakeImageLoader:

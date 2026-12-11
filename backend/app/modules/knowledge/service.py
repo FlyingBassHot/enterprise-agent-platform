@@ -23,7 +23,11 @@ from app.infrastructure.database.session import get_session_factory
 from app.infrastructure.storage.base import StorageBackend
 from app.infrastructure.storage.local import get_storage
 from app.modules.audit_log.service import AuditService
-from app.modules.knowledge.document_jobs import enqueue_document_job, enqueue_index
+from app.modules.knowledge.document_jobs import (
+    build_document_ingestor,
+    enqueue_document_job,
+    enqueue_index,
+)
 from app.modules.knowledge.embeddings import EmbeddingProvider, create_embedding_provider
 from app.modules.knowledge.exceptions import (
     DocumentTooLargeError,
@@ -174,12 +178,12 @@ class KnowledgeService(KnowledgeGateway):
         self.storage = storage or get_storage()
         self._embedding_provider = embedding_provider
 
-    def _ingestor(self) -> DocumentIngestor:
-        # Pass the injection slot, not the resolved property: DocumentIngestor
-        # resolves the embedding role lazily on first use. Building the legacy
-        # env provider here would fail uploads whenever APP_EMBEDDING_MODEL is
-        # unset, even though a usable embedding role is bound.
-        return DocumentIngestor(
+    async def _ingestor(self) -> DocumentIngestor:
+        # Reuse the job builder so the manual reprocess/revision path also gets
+        # the bound Vision role; building a bare DocumentIngestor silently fell
+        # back to Tesseract OCR (garbage for Chinese scans) while the document
+        # still became "ready", poisoning RAG chunks.
+        return await build_document_ingestor(
             self.db,
             storage=self.storage,
             embeddings=self._embedding_provider,
@@ -641,7 +645,8 @@ class KnowledgeService(KnowledgeGateway):
             had_ready = document.status == "ready"
             # Parse without promotion: the ready version stays authoritative and
             # searchable while the new parsed row is prepared.
-            parsed = await self._ingestor().parse_version(
+            ingestor = await self._ingestor()
+            parsed = await ingestor.parse_version(
                 document.id, target, promote=False, enqueue_index=False
             )
             document = await self.repo.get_document(document.id)
@@ -908,6 +913,13 @@ class KnowledgeService(KnowledgeGateway):
                 )
             except FileNotFoundError:
                 warnings.append("parsed_preview_missing")
+            # The stored rendition starts with a provenance HTML comment for
+            # citations. Markdown viewers render it as literal text, so the
+            # reader-facing preview starts at the body instead.
+            if text.startswith("<!-- source:"):
+                end = text.find("-->")
+                if end != -1:
+                    text = text[end + 3 :].lstrip("\n")
         chunks = await self.repo.list_chunks(document.id, version=document.version)
         if not text:
             if chunks:
@@ -999,7 +1011,7 @@ class KnowledgeService(KnowledgeGateway):
             if meta.get("pending_version") is None and document.status == "ready":
                 return "ready"
             kind = str(meta.get("pending_kind") or "original")
-            ingestor = self._ingestor()
+            ingestor = await self._ingestor()
             if kind == "edited":
                 outcome = await ingestor.index_version(
                     document_id, target_int, promote=True
@@ -1509,7 +1521,14 @@ class KnowledgeService(KnowledgeGateway):
     ) -> str:
         """Persist original bytes through w42b's per-user object store."""
 
-        stored = await self._ingestor().save_upload(
+        # Saving bytes never parses images, so skip the Vision role lookup.
+        ingestor = DocumentIngestor(
+            self.db,
+            storage=self.storage,
+            embeddings=self._embedding_provider,
+            settings=self.settings,
+        )
+        stored = await ingestor.save_upload(
             owner_id=owner_id,
             document_id=document_id,
             version=version,

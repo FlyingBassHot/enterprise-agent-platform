@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { AgentSuggestion } from '@own/types'
+import FlurryLogo from '@shared/components/FlurryLogo.vue'
 
 const props = defineProps<{
   agentName?: string
@@ -20,15 +21,7 @@ function pick(prompt: string) {
 <template>
   <section class="empty-state" aria-labelledby="empty-state-title">
     <div class="inner">
-      <div class="mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
-          <path
-            d="M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9L12 17.5l-1.9-5.1L5 10.5l5.1-1.9L12 3.5Z"
-            stroke-linejoin="round"
-          />
-          <path d="M18.5 16.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7.7-1.8Z" stroke-linejoin="round" />
-        </svg>
-      </div>
+      <FlurryLogo class="mark" :size="52" tone="deep" />
 
       <p v-if="agentName" class="agent-pill">
         <span class="dot" aria-hidden="true" />
@@ -78,21 +71,7 @@ function pick(prompt: string) {
 }
 
 .mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 46px;
-  height: 46px;
   margin-bottom: 18px;
-  border-radius: 14px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--accent);
-}
-
-.mark svg {
-  width: 24px;
-  height: 24px;
 }
 
 .agent-pill {

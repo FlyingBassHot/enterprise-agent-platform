@@ -233,7 +233,7 @@ function sourceLocation(citation: KnowledgeCitation): string {
 .citation-open {
   border: 0;
   background: transparent;
-  color: var(--accent, #4f46e5);
+  color: var(--accent, #1f6fa8);
   font: inherit;
   font-size: 12px;
   padding: 0;

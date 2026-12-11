@@ -229,12 +229,6 @@ export interface AgentExecutionSettings {
   streaming: boolean
 }
 
-export interface AgentPermissionSettings {
-  required_permissions: string[]
-  /** Legacy field; the editor no longer writes it and always submits an empty list. */
-  allowed_roles?: string[]
-}
-
 export interface AgentConfig {
   model?: AgentModelBinding | null
   prompt: AgentPromptBinding
@@ -243,7 +237,6 @@ export interface AgentConfig {
   skill_names: string[]
   retrieval: AgentKnowledgeSettings
   execution: AgentExecutionSettings
-  permissions: AgentPermissionSettings
   metadata: Record<string, unknown>
 }
 

@@ -48,6 +48,7 @@ client.interceptors.response.use(
 
     if (status === 401) {
       localStorage.removeItem('access_token')
+      localStorage.removeItem('user_profile')
       if (!window.location.pathname.startsWith('/login')) {
         const redirect = encodeURIComponent(window.location.pathname + window.location.search)
         window.location.assign(`/login?redirect=${redirect}`)

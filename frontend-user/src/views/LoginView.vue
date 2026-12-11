@@ -4,6 +4,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Lock, User } from '@element-plus/icons-vue'
 import { useAuthStore } from '@own/stores/auth'
+import FlurryLogo from '@shared/components/FlurryLogo.vue'
+import FlurryWordmark from '@shared/components/FlurryWordmark.vue'
 
 const auth = useAuthStore()
 const router = useRouter()
@@ -33,8 +35,10 @@ async function submit() {
   <div class="login-page">
     <div class="login-panel">
       <div class="login-brand">
-        <div class="logo">A</div>
-        <h1>Agent 工作台</h1>
+        <FlurryLogo class="login-logo" :size="56" />
+        <h1 class="login-wordmark" aria-label="Flurry">
+          <FlurryWordmark :height="44" />
+        </h1>
         <p>使用管理员分配的账号登录，与获授权的 Agent 对话并管理个人文件。</p>
         <ul class="highlights">
           <li>流式对话与产物预览</li>
@@ -90,9 +94,9 @@ async function submit() {
   place-items: center;
   padding: 32px;
   background:
-    radial-gradient(900px 600px at 15% 10%, rgba(47, 107, 255, 0.18), transparent 60%),
-    radial-gradient(800px 500px at 90% 90%, rgba(124, 58, 237, 0.14), transparent 60%),
-    #0b1220;
+    radial-gradient(900px 600px at 15% 10%, rgba(118, 183, 238, 0.2), transparent 60%),
+    radial-gradient(800px 500px at 90% 90%, rgba(31, 111, 168, 0.22), transparent 60%),
+    #081521;
 }
 
 .login-panel {
@@ -108,26 +112,17 @@ async function submit() {
   padding: 24px 20px;
 }
 
-.logo {
-  width: 52px;
-  height: 52px;
-  border-radius: 14px;
-  display: grid;
-  place-items: center;
-  font-weight: 750;
-  font-size: 22px;
-  background: linear-gradient(135deg, #2f6bff, #7c3aed);
-  margin-bottom: 22px;
+.login-logo {
+  margin-bottom: 14px;
 }
 
-.login-brand h1 {
-  font-size: 30px;
+.login-wordmark {
   margin: 0 0 12px;
-  line-height: 1.25;
+  color: #f2f9ff;
 }
 
 .login-brand p {
-  color: #93a4c3;
+  color: #9fb6c9;
   margin: 0;
   line-height: 1.7;
   font-size: 13px;

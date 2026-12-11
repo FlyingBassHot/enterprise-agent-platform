@@ -9,6 +9,8 @@ import {
   type KnowledgeCitation,
 } from '@shared/components/knowledgeCitations'
 import { formatBytes } from '@shared/utils/format'
+import { toolLabel } from '@shared/utils/approvalView'
+import ApprovalDetails from '@shared/components/ApprovalDetails.vue'
 import {
   appendReasoning,
   createReasoningState,
@@ -235,15 +237,6 @@ let approvalsToken = 0
 const currentApproval = computed<ApprovalRequest | null>(
   () => pendingApprovals.value[0] || null,
 )
-const approvalArgumentsText = computed(() => {
-  const args = currentApproval.value?.arguments
-  if (!args || !Object.keys(args).length) return ''
-  try {
-    return JSON.stringify(args, null, 2)
-  } catch {
-    return ''
-  }
-})
 const approvalRiskLabel = computed(() => {
   const risk = currentApproval.value?.risk_level || ''
   return RISK_LABELS[risk] || risk || '未标注'
@@ -316,6 +309,11 @@ const headerStatusLabel = computed(() =>
   status.value === 'queued' ? queueLabel.value : statusLabel.value,
 )
 const isActive = computed(() => ACTIVE_STATUSES.has(status.value))
+/** Flurry logo state: reasoning/tool phase vs streaming answer vs idle. */
+const flurryMode = computed<'idle' | 'thinking' | 'output'>(() => {
+  if (!isActive.value) return 'idle'
+  return answering.value ? 'output' : 'thinking'
+})
 const canStop = computed(() => isActive.value && Boolean(execution.value) && !cancelLoading.value)
 const streamConnected = computed(() =>
   isActive.value && execution.value ? connected.value : true,
@@ -652,14 +650,51 @@ async function loadAvailableModels() {
   try {
     const models = await modelsApi.available()
     availableModels.value = models
-    if (!selectedModelId.value) {
-      selectedModelId.value =
-        models.find((item) => item.is_default)?.id || models[0]?.id || ''
-    }
+    restoreModelSelection(models)
   } catch {
     availableModels.value = []
   }
 }
+
+const MODEL_SELECTION_KEY = 'selected_model_id'
+
+function modelSelectionKey(): string {
+  return `${MODEL_SELECTION_KEY}:${auth.user?.id || 'anon'}`
+}
+
+function readStoredModel(): string {
+  try {
+    return localStorage.getItem(modelSelectionKey()) || ''
+  } catch {
+    return ''
+  }
+}
+
+function rememberModel(id: string) {
+  try {
+    if (id) localStorage.setItem(modelSelectionKey(), id)
+    else localStorage.removeItem(modelSelectionKey())
+  } catch {
+    // Storage may be unavailable; the selection still works for this session.
+  }
+}
+
+function restoreModelSelection(models: AvailableModel[]) {
+  const available = new Set(models.map((item) => item.id))
+  // Keep the current pick, then the stored pick, then the platform default.
+  // Switching Agents or reloading must not silently move the user back to
+  // another model (e.g. the seeded offline Mock).
+  if (selectedModelId.value && available.has(selectedModelId.value)) return
+  const stored = readStoredModel()
+  if (stored && available.has(stored)) {
+    selectedModelId.value = stored
+    return
+  }
+  selectedModelId.value =
+    models.find((item) => item.is_default)?.id || models[0]?.id || ''
+}
+
+watch(selectedModelId, (id) => rememberModel(id))
 
 async function loadConversations(autoSelect = false) {
   const currentAgentId = agentId.value
@@ -1866,7 +1901,6 @@ watch(
   async (next, previous) => {
     if (next === previous) return
     if (next) persistAgent(next)
-    selectedModelId.value = ''
     void loadAvailableModels()
     clearChat()
     resetRuntimes()
@@ -1919,6 +1953,7 @@ onBeforeUnmount(() => {
       :error="conversationsError"
       :agent-name="selectedAgent?.displayName || ''"
       :user="auth.user"
+      :mode="flurryMode"
       @toggle="toggleSidebar"
       @new-chat="handleNewChat"
       @select-workspace="applyWorkspace"
@@ -1952,6 +1987,7 @@ onBeforeUnmount(() => {
           :agent="selectedAgent"
           :status-label="headerStatusLabel"
           :status-class="statusClass(status)"
+          :mode="flurryMode"
           :connected="streamConnected"
           :artifact-count="panelArtifacts.length"
           :right-open="rightVisible"
@@ -2167,7 +2203,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="currentApproval && !approvalVisible" class="approval-reminder" role="alert">
-      <span>工具「{{ currentApproval.tool_name }}」等待审批</span>
+      <span>工具「{{ toolLabel(currentApproval.tool_name) }}」等待审批</span>
       <el-button size="small" type="primary" @click="approvalVisible = true">查看</el-button>
     </div>
 
@@ -2184,18 +2220,18 @@ onBeforeUnmount(() => {
       <div v-if="currentApproval" class="approval-body">
         <div class="approval-head">
           <div class="approval-tool">
-            <span class="approval-tool-name">{{ currentApproval.tool_name }}</span>
+            <span class="approval-tool-name">{{ toolLabel(currentApproval.tool_name) }}</span>
             <el-tag size="small" :type="approvalRiskType" effect="light">
               风险：{{ approvalRiskLabel }}
             </el-tag>
           </div>
           <p v-if="approvalPolicyLabel" class="approval-reason">{{ approvalPolicyLabel }}</p>
         </div>
-        <div class="approval-section">
-          <span class="approval-label">调用参数</span>
-          <pre v-if="approvalArgumentsText" class="approval-arguments">{{ approvalArgumentsText }}</pre>
-          <p v-else class="approval-empty">该工具没有参数。</p>
-        </div>
+        <ApprovalDetails
+          class="approval-section"
+          :tool-name="currentApproval.tool_name"
+          :arguments="currentApproval.arguments"
+        />
         <div class="approval-section">
           <span class="approval-label">备注（可选）</span>
           <el-input
@@ -2752,28 +2788,6 @@ onBeforeUnmount(() => {
   font-weight: 500;
 }
 
-.approval-arguments {
-  max-height: 240px;
-  margin: 0;
-  padding: 10px 12px;
-  overflow: auto;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  color: var(--text);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.approval-empty {
-  margin: 0;
-  color: var(--muted);
-  font-size: 12.5px;
-}
-
 .approval-queue {
   margin: 0;
   color: var(--muted);
@@ -2846,10 +2860,6 @@ onBeforeUnmount(() => {
   .approval-reminder {
     bottom: 84px;
     width: calc(100vw - 24px);
-  }
-
-  .approval-arguments {
-    max-height: 180px;
   }
 }
 

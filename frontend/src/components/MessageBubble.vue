@@ -125,7 +125,7 @@ const showPlaceholder = computed(
 }
 
 .user .bubble {
-  background: linear-gradient(135deg, #2f6bff, #4b83ff);
+  background: linear-gradient(135deg, var(--el-color-primary), #5fa8d3);
   border-color: transparent;
   color: #fff;
 }

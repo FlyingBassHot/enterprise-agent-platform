@@ -100,12 +100,10 @@ async def upload(
     )
 
 
-async def test_usable_agents_honor_snapshot_permissions(
+async def test_usable_agents_list_published_only(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    # Plain users cannot manage agents, so the published agent must not
-    # require administrator permissions to run.
-    published = await published_agent(client, admin, required_permissions=[])
+    published = await published_agent(client, admin)
 
     draft_config = await create_model_config(client, admin)
     draft_prompt = await create_prompt(client, admin)
@@ -369,7 +367,7 @@ async def test_task_cannot_be_continued_across_agents(
 async def test_file_access_intersects_user_and_agent_permissions(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    agent = await published_agent(client, admin, required_permissions=[])
+    agent = await published_agent(client, admin)
     root = await create_root(client, admin)
     await grant_agent(client, admin, root["id"], agent["id"], "write")
     uploaded = await upload(
@@ -595,35 +593,6 @@ async def test_disabled_agent_is_hidden_and_rejects_new_work(
         headers=admin,
     )
     assert history.status_code == 404, history.text
-
-
-async def test_enabled_agent_cannot_be_used_by_wrong_role(
-    client: AsyncClient, admin: dict[str, str]
-) -> None:
-    config_id = await create_model_config(client, admin)
-    prompt_bundle = await create_prompt(client, admin)
-    # An administrator-only audience excludes the plain user role.
-    agent = await create_agent(
-        client,
-        admin,
-        config_id=config_id,
-        prompt_id=prompt_bundle["prompt"]["id"],
-        required_permissions=[],
-        allowed_roles=["admin"],
-    )
-    published = await client.post(f"{API}/agents/{agent['id']}/publish", headers=admin)
-    assert published.status_code == 200, published.text
-
-    _, member_headers, _ = await create_user(client, admin)
-    listed = await client.get(f"{WORKSPACES}/agents", headers=member_headers)
-    assert listed.status_code == 200, listed.text
-    assert agent["id"] not in {row["id"] for row in listed.json()}
-    denied = await client.post(
-        f"{API}/executions",
-        headers=member_headers,
-        json={"agent_id": agent["id"], "input": "blocked"},
-    )
-    assert denied.status_code == 403, denied.text
 
 
 async def test_execution_requires_explicit_agent(
@@ -1578,7 +1547,7 @@ async def wait_for_status(
 async def test_delete_conversation_is_owner_scoped(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    agent = await published_agent(client, admin, required_permissions=[])
+    agent = await published_agent(client, admin)
     base = f"{WORKSPACES}/agents/{agent['id']}/conversations"
     created = await client.post(base, headers=admin, json={"title": "delete me"})
     assert created.status_code == 201, created.text

@@ -22,6 +22,8 @@ import {
   UserFilled,
 } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
+import FlurryLogo from '@/components/FlurryLogo.vue'
+import FlurryWordmark from '@/components/FlurryWordmark.vue'
 
 const auth = useAuthStore()
 const router = useRouter()
@@ -99,9 +101,9 @@ onMounted(() => {
   <el-container class="app-shell">
     <el-aside width="232px" class="sidebar">
       <div class="brand">
-        <div class="brand-mark">AP</div>
-        <div>
-          <div class="brand-name">Agent Platform</div>
+        <FlurryLogo :size="36" />
+        <div class="brand-copy">
+          <FlurryWordmark class="brand-name" :height="30" />
           <div class="brand-sub">Enterprise Runtime</div>
         </div>
       </div>
@@ -127,7 +129,7 @@ onMounted(() => {
       <el-header class="topbar">
         <div>
           <div class="page-title">{{ route.meta.title }}</div>
-          <div class="page-sub">Enterprise Agent Platform · V1</div>
+          <div class="page-sub">Flurry · Enterprise Runtime</div>
         </div>
         <el-dropdown trigger="click" @command="handleCommand">
           <div class="user-chip">
@@ -177,8 +179,8 @@ onMounted(() => {
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
-  background: linear-gradient(180deg, #101828 0%, #0b1220 100%);
-  border-right: 1px solid rgba(255, 255, 255, 0.06);
+  background: linear-gradient(180deg, #0e2133 0%, #091724 100%);
+  border-right: 1px solid rgba(148, 197, 232, 0.12);
   padding: 18px 12px;
 }
 
@@ -189,28 +191,20 @@ onMounted(() => {
   padding: 6px 10px 22px;
 }
 
-.brand-mark {
-  width: 38px;
-  height: 38px;
-  border-radius: 11px;
-  display: grid;
-  place-items: center;
-  color: #fff;
-  font-weight: 700;
-  letter-spacing: 0.5px;
-  background: linear-gradient(135deg, var(--el-color-primary), #7c3aed);
+.brand-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
 .brand-name {
   color: #fff;
-  font-weight: 650;
-  font-size: 15px;
 }
 
 .brand-sub {
-  color: #7d8bab;
+  color: #7d9ab3;
   font-size: 11px;
-  margin-top: 2px;
+  margin-top: 1px;
 }
 
 .sidebar-menu {
@@ -228,12 +222,12 @@ onMounted(() => {
 }
 
 .sidebar-menu :deep(.el-menu-item.is-active) {
-  background: rgba(64, 128, 255, 0.18);
-  box-shadow: inset 0 0 0 1px rgba(64, 128, 255, 0.35);
+  background: rgba(118, 183, 238, 0.16);
+  box-shadow: inset 0 0 0 1px rgba(118, 183, 238, 0.32);
 }
 
 .sidebar-footer {
-  color: #70809f;
+  color: #6f8aa2;
   font-size: 11px;
   padding: 12px 10px 4px;
   display: flex;
@@ -255,7 +249,7 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  background: rgba(255, 255, 255, 0.72);
+  background: rgba(255, 255, 255, 0.78);
   backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--app-border);
 }

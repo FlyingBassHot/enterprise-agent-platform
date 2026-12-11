@@ -36,8 +36,6 @@ async def _published_agent(client: AsyncClient, admin: dict[str, str]) -> dict:
     config_id = await create_model_config(client, admin)
     bundle = await create_prompt(client, admin)
     config = agent_config(config_id=config_id, prompt_id=bundle["prompt"]["id"])
-    config["permissions"]["required_permissions"] = []
-    config["permissions"]["allowed_roles"] = ["admin", "user"]
     created = await client.post(
         f"{API}/agents",
         headers=admin,

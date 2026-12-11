@@ -5,7 +5,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, View } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
-import { agentsApi, capabilitiesApi, modelsApi, promptsApi, skillsApi, usersApi, workflowApi } from '@/api/platform'
+import { agentsApi, capabilitiesApi, modelsApi, promptsApi, skillsApi, workflowApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
 import type {
   AgentConfig,
@@ -14,7 +14,6 @@ import type {
   AgentValidation,
   CapabilityKernel,
   ModelConfig,
-  PermissionInfo,
   PromptInfo,
   PromptVersion,
   ResolvedPrompt,
@@ -50,7 +49,6 @@ const skills = ref<SkillInfo[]>([])
 const skillsLoading = ref(false)
 const workflows = ref<WorkflowInfo[]>([])
 const workflowsLoading = ref(false)
-const permissions = ref<PermissionInfo[]>([])
 
 const validation = ref<AgentValidation | null>(null)
 const validationVisible = ref(false)
@@ -76,7 +74,6 @@ const riskLevels = [
 
 const canWrite = computed(() => auth.has('agents:write'))
 const canPublish = computed(() => auth.has('agents:publish'))
-const canManageRoles = computed(() => auth.has('roles:manage'))
 const isEdit = computed(() => Boolean(agentId.value))
 
 const selectedPrompt = computed(
@@ -155,18 +152,8 @@ function emptyConfig(): AgentConfig {
       approval_risk_levels: ['high', 'critical'],
       streaming: true,
     },
-    permissions: { required_permissions: [] },
     metadata: {},
   }
-}
-
-/** Drop the legacy allowed_roles field; access is governed by required_permissions. */
-function normalizeConfig(source: AgentConfig): AgentConfig {
-  const cloned = structuredClone(source)
-  cloned.permissions = {
-    required_permissions: cloned.permissions?.required_permissions || [],
-  }
-  return cloned
 }
 
 function describeError(value: unknown): string {
@@ -202,13 +189,6 @@ async function loadOptions() {
 
   if (workflowResult.status === 'fulfilled') workflows.value = workflowResult.value
   workflowsLoading.value = false
-
-  if (canManageRoles.value) {
-    const permissionResult = await Promise.allSettled([usersApi.permissions()])
-    if (permissionResult[0].status === 'fulfilled') {
-      permissions.value = permissionResult[0].value
-    }
-  }
 }
 
 async function loadPromptVersions(promptId: string) {
@@ -265,7 +245,7 @@ async function loadAgent(id: string) {
     agent.value = data
     name.value = data.name
     description.value = data.description
-    config.value = normalizeConfig(data.draft_config)
+    config.value = structuredClone(data.draft_config)
     await loadPromptVersions(data.draft_config.prompt.prompt_id)
     syncPromptVariables()
   } catch (err) {
@@ -308,7 +288,7 @@ async function saveDraft(silent = false): Promise<boolean> {
       agentId.value = data.id
       await router.replace(`/agents/${data.id}/edit`)
     }
-    config.value = normalizeConfig(data.draft_config)
+    config.value = structuredClone(data.draft_config)
     if (!silent) ElMessage.success('草稿已保存')
     return true
   } catch {
@@ -818,51 +798,6 @@ onMounted(async () => {
           />
         </el-form-item>
       </div>
-
-      <div class="card">
-        <div class="section-head">
-          <h3>权限</h3>
-          <span class="muted">限制可调用该 Agent 的权限；服务端最终裁决</span>
-        </div>
-        <div class="grid-2">
-          <el-form-item label="所需权限 required_permissions">
-            <el-select
-              v-if="permissions.length"
-              v-model="config.permissions.required_permissions"
-              multiple
-              filterable
-              placeholder="选择权限"
-              class="full"
-            >
-              <el-option
-                v-for="permission in permissions"
-                :key="permission.code"
-                :label="permission.name"
-                :value="permission.code"
-              >
-                <div class="option-row">
-                  <span>{{ permission.name }}</span>
-                  <span class="mono muted">{{ permission.code }}</span>
-                </div>
-              </el-option>
-            </el-select>
-            <div v-else class="readonly-tags">
-              <el-tag
-                v-for="code in config.permissions.required_permissions"
-                :key="code"
-                size="small"
-                class="perm-tag"
-              >
-                {{ code }}
-              </el-tag>
-              <span v-if="!config.permissions.required_permissions.length" class="muted">未配置</span>
-              <div class="inline-hint muted">
-                当前账号无权读取权限清单，已保留现有配置且不可编辑。
-              </div>
-            </div>
-          </el-form-item>
-        </div>
-      </div>
     </el-form>
 
     <el-dialog v-model="validationVisible" title="校验结果" width="560px">
@@ -1251,10 +1186,6 @@ onMounted(async () => {
   align-items: center;
   width: 100%;
   min-height: 32px;
-}
-
-.perm-tag {
-  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
 }
 
 .validation-head {

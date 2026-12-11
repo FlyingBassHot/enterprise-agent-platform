@@ -1,7 +1,9 @@
 FROM node:22-alpine AS build
+ARG NPM_REGISTRY=https://registry.npmjs.org
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci --legacy-peer-deps
+RUN npm config set registry "$NPM_REGISTRY" \
+    && npm ci --legacy-peer-deps
 COPY . .
 RUN npm run build
 

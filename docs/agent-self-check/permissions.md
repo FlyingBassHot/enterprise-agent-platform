@@ -52,7 +52,7 @@
 | 知识库 | 写/删除文档 | ✓（owner） | ✗（非 owner） | 仅 owner/superuser；`POST/PATCH/DELETE /knowledge-bases` | `knowledge/service.py:149-181,183-215` |
 | 长期记忆 | 读/写/删 | ✓（仅本人） | ✗ | 所有查询按 `user_id` 过滤；`/memories` | `backend/app/modules/memory/router.py:31-150` |
 | 记忆（workspace 范围） | 读 | ✓ | ✗（仅本人） | 需该 FileRoot read ACL；`/memories?scope=workspace` | `management_service.py:619-641` |
-| Agent 使用 | 列出/运行 | ✓（发布可见或获授权） | △ `user_agent_permissions` | `visibility=all/selected`；快照 required_permissions/allowed_roles | `agent/service.py:427-475`；`execution/service.py:404-455` |
+| Agent 使用 | 列出/运行 | ✓（发布可见或获授权） | △ `user_agent_permissions` | `visibility=all/selected`；快照不再带权限门槛 | `agent/service.py:419-472`；`execution/service.py:440-475` |
 | Agent 管理 | 创建/编辑/发布 | △ `agents:write/publish` | — | 普通 user 角色无这些权限 | `permission/service.py:72-138`；`agent/router.py:42-113` |
 | FileRoot | 浏览/注册/授权 | △ `agents:write` + root owner | — | 本地目录浏览还受 `workspace_roots` 限制 | `workspace/router.py:233-308`；`workspace/service.py:771-905` |
 | 审计日志 | 读 | ✗ | △ `audit:logs:read` | 普通 user 角色无；无自助视图 | `audit_log/router.py:17-49`；`audit_log/service.py:126-158` |

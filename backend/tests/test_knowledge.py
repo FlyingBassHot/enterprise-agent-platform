@@ -603,6 +603,12 @@ async def test_upload_chunks_embeddings_and_search(
     assert [row["chunk_index"] for row in chunk_rows] == list(range(len(chunk_rows)))
     assert all(row["char_count"] == len(row["content"]) for row in chunk_rows)
 
+    preview = await client.get(f"{DOCUMENTS}/{document['id']}/preview", headers=admin)
+    assert preview.status_code == 200, preview.text
+    preview_markdown = preview.json()["markdown"]
+    assert not preview_markdown.lstrip().startswith("<!-- source:")
+    assert "Quarterly revenue audit" in preview_markdown
+
     stored_chunks = await db.scalar(
         select(func.count(DocumentChunk.id)).where(
             DocumentChunk.document_id == document["id"]

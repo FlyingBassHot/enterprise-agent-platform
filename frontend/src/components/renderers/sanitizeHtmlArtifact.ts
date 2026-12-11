@@ -7,7 +7,7 @@ const CSP =
 const BASE_CSS =
   'html,body{margin:0;padding:14px;font-family:"Noto Sans CJK SC","Microsoft YaHei",system-ui,sans-serif;font-size:14px;line-height:1.7;color:#1f2937;background:#fff}' +
   'img{max-width:100%;height:auto} table{border-collapse:collapse;max-width:100%} td,th{border:1px solid #d7dee8;padding:5px 8px}' +
-  'pre{overflow:auto;background:#f6f8fa;padding:10px;border-radius:6px} a{color:#2f6bff}'
+  'pre{overflow:auto;background:#f6f8fa;padding:10px;border-radius:6px} a{color:#1f6fa8}'
 
 const STRIPPED_ATTRIBUTES = ['href', 'src', 'srcset', 'poster', 'action', 'xlink:href']
 

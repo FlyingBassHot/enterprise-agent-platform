@@ -180,7 +180,7 @@ make build-user  # 用户端生产构建
 
 ### 内置基础工具
 
-平台自带一组原生工具，启动时自动注册并 `sync` 为 Tool 记录。其中 L1 基线工具由运行时自动注入，无需 Agent 逐个绑定；可选附件解析（`platform_parse_artifact`）与工作区文件工具属于扩展工具，可由 Agent 显式绑定，也可经 `platform_search_tools` 全局发现（仍受访问策略约束）。工作区工具在执行时还要求当前会话绑定文件根目录、Agent 获得授权且用户在文件根上具备相应 ACL。
+平台自带一组原生工具，启动时自动注册并 `sync` 为 Tool 记录。其中 L1 基线工具由运行时自动注入，无需 Agent 逐个绑定；可选附件解析（`platform_parse_artifact`）属于扩展工具，可由 Agent 显式绑定，也可经 `platform_search_tools` 全局发现（仍受访问策略约束）。工作区文件工具在会话绑定文件根目录时由运行时自动注入：只读根注入 `platform_list_files` / `platform_read_file`，可写根再注入写入、替换与删除工具，无需 Agent 绑定；共享根仍要求 Agent 获得授权且用户在文件根上具备相应 ACL。
 
 | 工具 | 风险 | 基线 | 说明 |
 |---|---|---|---|
@@ -194,9 +194,9 @@ make build-user  # 用户端生产构建
 | `platform_web_search` | low | 是 | 调用 `APP_SEARCH_URL` 配置的 SearXNG 兼容搜索服务，返回标题、链接与摘要 |
 | `platform_web_fetch` | low | 是 | 读取公开网页并抽取标题、正文和链接；拒绝内网/回环地址，逐跳校验重定向 |
 | `platform_search_tools` | low | 是 | 在已启用的扩展工具中按自然语言检索；命中的工具在下一轮自动加入可用列表 |
-| `platform_list_files` / `platform_read_file` | low | 否 | 查看当前工作区目录、读取 UTF-8 文本；路径限制在当前会话绑定的文件根目录 |
-| `platform_write_file` / `platform_replace_in_file` | high | 否 | 新建/覆盖或精确替换工作区文本文件；只读工作区拒绝，高风险默认触发人工审批 |
-| `platform_delete_file` | high | 否 | 删除当前工作区内文件，或递归删除子目录；拒绝根目录、挂载点、符号链接目标和越界路径，高风险默认触发人工审批 |
+| `platform_list_files` / `platform_read_file` | low | 条件 | 查看当前工作区目录、读取 UTF-8 文本；路径限制在当前会话绑定的文件根目录 |
+| `platform_write_file` / `platform_replace_in_file` | high | 条件 | 新建/覆盖或精确替换工作区文本文件；只读工作区拒绝，高风险默认触发人工审批 |
+| `platform_delete_file` | high | 条件 | 删除当前工作区内文件，或递归删除子目录；拒绝根目录、挂载点、符号链接目标和越界路径，高风险默认触发人工审批 |
 
 出网白名单通过环境变量配置（逗号分隔，精确主机名或以 `.` 开头的后缀）：
 

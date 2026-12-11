@@ -16,11 +16,13 @@ from app.modules.capability.service import (
     CapabilityResponse,
     CapabilityService,
 )
+from app.modules.execution.service import ExecutionService
 from app.modules.permission.service import PermissionService
 from app.modules.runtime.platform_prompt import (
     PLATFORM_KERNEL_PROMPT,
     PLATFORM_KERNEL_VERSION,
 )
+from app.modules.workspace.service import WorkspaceFacts, WorkspaceService
 
 router = APIRouter(prefix="/capabilities", tags=["capabilities"])
 
@@ -35,6 +37,7 @@ async def list_capabilities(
     category: CapabilityCategory | None = Query(default=None),
     query: str | None = Query(default=None),
     agent_id: str | None = Query(default=None),
+    execution_id: str | None = Query(default=None),
     include_unavailable: bool = Query(default=True),
     limit: int = Query(default=20, ge=1, le=50),
     user: UserContext = Depends(require_permission("tools:read")),
@@ -49,9 +52,18 @@ async def list_capabilities(
             action="read",
             owner_id=agent.owner_id,
         )
+    workspace = WorkspaceFacts()
+    if execution_id is not None:
+        await ExecutionService(db).require_read_access(user, execution_id)
+        workspace = await WorkspaceService(db).resolve_execution_workspace(
+            user, execution_id, agent_id=agent_id
+        )
     return await CapabilityService(db).query(
         user=user,
+        execution_id=execution_id,
         agent_id=agent_id,
+        workspace_path=workspace.path,
+        workspace_writable=workspace.writable,
         category=category.value if category is not None else None,
         query=query,
         include_unavailable=include_unavailable,

@@ -277,8 +277,6 @@ class AgentSnapshot(BaseModel):
     token_budget_auto: bool = True
     workflow_id: str | None = None
     workflow_version_id: str | None = None
-    required_permissions: list[str] = Field(default_factory=list)
-    allowed_roles: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 

@@ -33,6 +33,9 @@ services:
       APP_LLM_MODEL: ${APP_LLM_MODEL:-local-model}
       APP_HTTP_TOOL_ALLOWED_HOSTS: ${APP_HTTP_TOOL_ALLOWED_HOSTS:-}
       APP_HTTP_TOOL_MAX_RESPONSE_KB: ${APP_HTTP_TOOL_MAX_RESPONSE_KB:-256}
+      # SearXNG sidecar; its settings.yml enables the JSON response format.
+      APP_SEARCH_URL: ${APP_SEARCH_URL:-http://searxng:8080/search}
+      APP_SEARCH_TIMEOUT_SECONDS: ${APP_SEARCH_TIMEOUT_SECONDS:-20}
       # Semantic embeddings are required in prod; the hash provider is blocked
       # unless APP_EMBEDDING_ALLOW_HASH_IN_PRODUCTION is explicitly true.
       APP_EMBEDDING_PROVIDER: ${APP_EMBEDDING_PROVIDER:-openai_compatible}
@@ -62,6 +65,9 @@ services:
       - ${HOME:-/home}:/host-home
     ports:
       - "8000:8000"
+    depends_on:
+      searxng:
+        condition: service_healthy
     networks:
       - default
       - rag-net
@@ -93,9 +99,33 @@ services:
       retries: 5
     restart: unless-stopped
 
+  searxng:
+    # JSON search sidecar for platform_web_search. Docker Hub is unreachable
+    # from this host, so the image is pulled through a registry mirror.
+    image: docker.m.daocloud.io/searxng/searxng:latest
+    environment:
+      SEARXNG_BASE_URL: http://127.0.0.1:8888/
+      SEARXNG_SECRET: ${SEARXNG_SECRET:?Set SEARXNG_SECRET in .env}
+      # Keep the bind-mounted settings.yml editable by the host user.
+      FORCE_OWNERSHIP: "false"
+    volumes:
+      - ./searxng:/etc/searxng
+    ports:
+      - "127.0.0.1:8888:8080"
+    networks:
+      - default
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
   frontend:
     build:
       context: ./frontend
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
     depends_on:
       backend:
         condition: service_healthy
@@ -109,6 +139,8 @@ services:
     build:
       context: .
       dockerfile: frontend-user/Dockerfile
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
     depends_on:
       backend:
         condition: service_healthy

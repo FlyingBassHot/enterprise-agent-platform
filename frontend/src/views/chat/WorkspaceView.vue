@@ -23,6 +23,7 @@ import WorkspaceRootSidebar from '@/components/WorkspaceRootSidebar.vue'
 import WorkspaceFilePreview from '@/components/WorkspaceFilePreview.vue'
 import WorkspaceFileTree from '@/components/WorkspaceFileTree.vue'
 import StatusTag from '@/components/StatusTag.vue'
+import { toolLabel } from '@/utils/approvalView'
 import {
   approvalsApi,
   artifactsApi,
@@ -77,6 +78,18 @@ interface LiveApproval {
 }
 
 const ACTIVE_STATUSES = ['pending', 'running', 'waiting_approval']
+
+/** Persisted event types that rebuild the live thinking/tool panel for history. */
+const TRACE_EVENT_TYPES = new Set([
+  'execution_started',
+  'model_thinking_delta',
+  'model_thinking_completed',
+  'tool_call_started',
+  'tool_call_completed',
+  'llm_call_completed',
+  'knowledge_retrieved',
+  'web_citations_updated',
+])
 
 const route = useRoute()
 const router = useRouter()
@@ -333,6 +346,41 @@ function availableModelLabel(model: AvailableModel): string {
   return `${provider} · ${model.model_name}`
 }
 
+const MODEL_SELECTION_KEY = 'workspace_model_id'
+
+function modelSelectionKey(): string {
+  return `${MODEL_SELECTION_KEY}:${auth.user?.id || 'anon'}`
+}
+
+function readStoredModel(): string {
+  try {
+    return localStorage.getItem(modelSelectionKey()) || ''
+  } catch {
+    return ''
+  }
+}
+
+function rememberModel(id: string) {
+  try {
+    if (id) localStorage.setItem(modelSelectionKey(), id)
+    else localStorage.removeItem(modelSelectionKey())
+  } catch {
+    // Storage may be unavailable; the selection still works for this session.
+  }
+}
+
+function restoreModelSelection(models: AvailableModel[]) {
+  const available = new Set(models.map((item) => item.id))
+  if (selectedModelId.value && available.has(selectedModelId.value)) return
+  // The stored choice wins over the Agent default, so switching Agents or
+  // reloading never silently falls back to another model.
+  selectedModelId.value = ''
+  const stored = readStoredModel()
+  if (stored && available.has(stored)) selectedModelId.value = stored
+}
+
+watch(selectedModelId, (id) => rememberModel(id))
+
 async function loadAvailableModels() {
   try {
     availableModels.value = await modelsApi.available()
@@ -340,6 +388,7 @@ async function loadAvailableModels() {
     // The selector is optional; an Agent-specific model remains the default.
     availableModels.value = []
   }
+  restoreModelSelection(availableModels.value)
 }
 
 async function loadAgents() {
@@ -569,6 +618,36 @@ function stopResize() {
   resizing = false
 }
 
+async function replayExecutionTrace(executionId: string, conversationId: string) {
+  try {
+    const events = await executionsApi.events(executionId, 0, 2000)
+    if (
+      execution.value?.id !== executionId ||
+      selectedConversationId.value !== conversationId
+    ) {
+      return
+    }
+    for (const event of events) {
+      if (!TRACE_EVENT_TYPES.has(event.type)) continue
+      handleStreamEvent(event)
+    }
+    const status = execution.value?.status
+    if (status === 'completed') {
+      markThinkingSteps('success')
+      finishReasoningSegment(reasoning)
+      reasoning.stopped = false
+    } else {
+      markThinkingSteps('failed')
+      stopReasoning(reasoning)
+    }
+    answering.value = false
+    thinkingHint.value = ''
+    if (status) liveStatus.value = status
+  } catch {
+    // Messages stay readable when the trace endpoint is unavailable.
+  }
+}
+
 async function restoreConversationExecution(conversationId: string) {
   if (!conversationId) return
   const currentAgentId = agentId.value
@@ -582,14 +661,22 @@ async function restoreConversationExecution(conversationId: string) {
     }
     const latest = list.find((item) => item.conversation_id === conversationId)
     if (!latest) return
+    if (latest.error) chatError.value = latest.error
+    if (ACTIVE_STATUSES.includes(latest.status)) {
+      execution.value = latest
+      liveStatus.value = latest.status
+      // The browser may have left this conversation while it was still running.
+      // Reconnect from seq 0 and rebuild the draft/tool cards from persisted events.
+      resetLiveState()
+      startStream(latest.id, 0)
+      return
+    }
+    // A finished run keeps its trace: replay the persisted thinking/tool events
+    // so reopening the conversation does not lose the panel.
+    resetLiveState()
     execution.value = latest
     liveStatus.value = latest.status
-    if (latest.error) chatError.value = latest.error
-    if (!ACTIVE_STATUSES.includes(latest.status)) return
-    // The browser may have left this conversation while it was still running.
-    // Reconnect from seq 0 and rebuild the draft/tool cards from persisted events.
-    resetLiveState()
-    startStream(latest.id, 0)
+    await replayExecutionTrace(latest.id, conversationId)
   } catch {
     // A failed execution lookup must not prevent reading the conversation.
   }
@@ -1648,7 +1735,6 @@ watch(
     previewFile.value = null
     closeArtifact()
     conversationArtifacts.value = []
-    selectedModelId.value = ''
     await loadAgents()
     if (selectedAgent.value) {
       await loadConversations()
@@ -1917,8 +2003,8 @@ onMounted(async () => {
 
             <div v-if="dialogApproval && !approvalDialogVisible" class="approval-prompt">
               <div>
-                <strong>{{ dialogApproval.tool_name }}</strong> 等待审批
-                <span class="muted">（风险 {{ dialogApproval.risk_level }}）</span>
+                <strong>{{ toolLabel(dialogApproval.tool_name) }}</strong> 等待审批
+                <StatusTag v-if="dialogApproval.risk_level" :status="dialogApproval.risk_level" />
               </div>
               <el-button
                 v-if="canDecide"
@@ -2679,7 +2765,7 @@ onMounted(async () => {
   padding: 3px 9px;
   border-radius: 999px;
   background: rgba(47, 107, 255, 0.09);
-  color: #2f6bff;
+  color: var(--el-color-primary);
   font-size: 11.5px;
   font-weight: 600;
   overflow: hidden;

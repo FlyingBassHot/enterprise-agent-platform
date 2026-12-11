@@ -36,7 +36,6 @@ async def create_publishable_agent(
     """Agent whose snapshot imposes no extra permission, so plain users can use it."""
 
     config = agent_config(config_id=config_id, prompt_id=prompt_id, **config_overrides)
-    config["permissions"] = {"required_permissions": [], "allowed_roles": []}
     response = await client.post(
         AGENTS,
         headers=headers,

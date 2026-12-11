@@ -753,7 +753,7 @@ async def test_vision_falls_back_to_ocr(monkeypatch) -> None:
 async def test_worker_ingestor_uses_explicit_vision_role(
     client: AsyncClient, db: AsyncSession
 ) -> None:
-    from app.modules.knowledge.document_jobs import _ingestor
+    from app.modules.knowledge.document_jobs import build_document_ingestor
 
     provider = ModelProvider(
         id=new_id(),
@@ -785,7 +785,51 @@ async def test_worker_ingestor_uses_explicit_vision_role(
     roles = RagRoleService(db)
     await roles.set_role(ROLE_VISION, config_id=config_id, enabled=True)
     try:
-        ingestor = await _ingestor(db)
+        ingestor = await build_document_ingestor(db)
+        assert ingestor.vision is not None
+        assert ingestor.vision.model_config_id == config_id
+    finally:
+        await roles.reset(ROLE_VISION)
+
+
+async def test_service_ingestor_uses_explicit_vision_role(
+    client: AsyncClient, db: AsyncSession
+) -> None:
+    """Manual reprocess must not fall back to OCR while Vision is bound."""
+
+    from app.modules.knowledge.service import KnowledgeService
+
+    provider = ModelProvider(
+        id=new_id(),
+        name=unique("vision-provider"),
+        provider_type="mock",
+        base_url=None,
+        api_key_encrypted="",
+        enabled=True,
+        extra={},
+    )
+    db.add(provider)
+    await db.flush()
+    config = ModelConfig(
+        id=new_id(),
+        name=unique("vision-config"),
+        display_name="Vision",
+        provider_id=provider.id,
+        model_name="mock-vision",
+        params={},
+        capabilities={"supports_vision": True},
+        extra={},
+        roles=["vision"],
+        enabled=True,
+        is_default=False,
+    )
+    db.add(config)
+    await db.commit()
+    config_id = config.id
+    roles = RagRoleService(db)
+    await roles.set_role(ROLE_VISION, config_id=config_id, enabled=True)
+    try:
+        ingestor = await KnowledgeService(db)._ingestor()
         assert ingestor.vision is not None
         assert ingestor.vision.model_config_id == config_id
     finally:

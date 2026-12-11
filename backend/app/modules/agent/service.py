@@ -42,11 +42,6 @@ from app.modules.runtime.platform_prompt import (
 
 ToolCatalog = Callable[[Sequence[str], UserContext], Awaitable[Sequence[ToolDescriptor]]]
 
-# Roles an agent snapshot may gate on. Snapshots published before this
-# narrowing may still name developer/viewer/operator/approver; they are legacy
-# and need a republish migration instead of being silently honoured.
-AGENT_ALLOWED_ROLES = frozenset({"admin", "user"})
-
 
 class AgentService:
     def __init__(self, db: AsyncSession, *, tool_catalog: ToolCatalog | None = None) -> None:
@@ -212,8 +207,6 @@ class AgentService:
             workflow_version_id=(
                 workflow_snapshot.version_id if workflow_snapshot else None
             ),
-            required_permissions=list(config.permissions.required_permissions),
-            allowed_roles=list(config.permissions.allowed_roles),
             metadata=dict(config.metadata),
         )
 
@@ -425,31 +418,6 @@ class AgentService:
 
     # ----------------------------------------------------------------- workspace
 
-    @staticmethod
-    def require_snapshot_access(actor: UserContext, snapshot: AgentSnapshot) -> None:
-        """Enforce the permissions / roles captured in the published snapshot."""
-
-        if snapshot.required_permissions:
-            missing = [code for code in snapshot.required_permissions if not actor.has(code)]
-            if missing:
-                raise PermissionDeniedError(
-                    f"缺少 Agent 所需权限：{'、'.join(missing)}"
-                )
-        allowed = set(snapshot.allowed_roles)
-        if not allowed:
-            return
-        if allowed - AGENT_ALLOWED_ROLES:
-            # Legacy snapshot: its retired role names no longer describe a
-            # supported audience. Fail closed to admin-only until republished;
-            # never widen the gate to whatever role happens to match.
-            if "admin" not in actor.roles:
-                raise PermissionDeniedError(
-                    "Agent 快照使用了已停用的角色；仅管理员可以使用"
-                )
-            return
-        if not allowed.intersection(actor.roles):
-            raise PermissionDeniedError("你的角色不允许使用该 Agent")
-
     async def _published_snapshot(self, agent: Agent) -> AgentSnapshot | None:
         if agent.status != "published" or not agent.current_version_id:
             return None
@@ -472,7 +440,7 @@ class AgentService:
         return agent.id in granted
 
     async def list_usable(self, actor: UserContext) -> list[tuple[Agent, AgentSnapshot]]:
-        """Published agents the actor may use (publishing rules + snapshot permissions)."""
+        """Published agents the actor may use, scoped by publishing visibility."""
 
         granted = await self.repo.granted_agent_ids(actor.user_id)
         usable: list[tuple[Agent, AgentSnapshot]] = []
@@ -481,10 +449,6 @@ class AgentService:
                 continue
             snapshot = await self._published_snapshot(agent)
             if snapshot is None:
-                continue
-            try:
-                self.require_snapshot_access(actor, snapshot)
-            except PermissionDeniedError:
                 continue
             usable.append((agent, snapshot))
         return usable
@@ -505,7 +469,6 @@ class AgentService:
         granted = await self.repo.granted_agent_ids(actor.user_id)
         if not self._has_user_access(agent, actor, granted):
             raise PermissionDeniedError(f"无权访问 Agent {agent.id}")
-        self.require_snapshot_access(actor, snapshot)
         return agent, snapshot
 
     async def list_available(self, actor: UserContext) -> list[AvailableAgentOut]:
@@ -637,24 +600,6 @@ class AgentService:
         elif config.retrieval.enabled:
             warnings.append(
                 "已启用检索；执行时将使用已认证用户的个人知识库"
-            )
-
-        permission_service = PermissionService(self.db)
-        known_permissions = {
-            permission.code for permission in await permission_service.repo.list_permissions()
-        }
-        unknown_permissions = sorted(
-            set(config.permissions.required_permissions) - known_permissions
-        )
-        if unknown_permissions:
-            errors.append("未知权限：" + "、".join(unknown_permissions))
-        unsupported_roles = sorted(
-            set(config.permissions.allowed_roles) - AGENT_ALLOWED_ROLES
-        )
-        if unsupported_roles:
-            errors.append(
-                "allowed_roles 仅支持 admin/user："
-                + "、".join(unsupported_roles)
             )
 
         result = AgentValidationResult(valid=not errors, errors=errors, warnings=warnings)

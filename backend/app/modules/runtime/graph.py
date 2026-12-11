@@ -91,7 +91,11 @@ from app.modules.runtime.turn_policy import (
     TurnOutcome,
     bounded_length_outcome,
 )
-from app.modules.tool.builtin import BASELINE_TOOL_NAMES, SEARCH_TOOL_NAME
+from app.modules.tool.builtin import (
+    BASELINE_TOOL_NAMES,
+    SEARCH_TOOL_NAME,
+    WORKSPACE_TOOL_NAMES,
+)
 
 if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
@@ -1695,6 +1699,7 @@ def build_agent_graph(
                     continue
                 if (
                     descriptor.name not in BASELINE_TOOL_NAMES
+                    and descriptor.name not in WORKSPACE_TOOL_NAMES
                     and descriptor.name not in discovered
                 ):
                     if pinned_versions and pinned_versions.get(descriptor.name) != descriptor.version:

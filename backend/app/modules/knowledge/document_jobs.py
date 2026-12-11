@@ -16,7 +16,9 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings
 from app.core.logging import get_logger
+from app.infrastructure.storage.base import StorageBackend
 from app.modules.jobs.handlers import JobContext, JobError, register_job_handler
 from app.modules.jobs.outbox import (
     build_job_key,
@@ -24,6 +26,7 @@ from app.modules.jobs.outbox import (
     enqueue_document_parse,
     enqueue_outbox_job,
 )
+from app.modules.knowledge.embeddings import EmbeddingProvider
 from app.modules.knowledge.ingestion import DocumentIngestor, IngestionOutcome
 from app.modules.knowledge.ingestion_vision import VisionMarkdownExtractor
 from app.modules.knowledge.models import DocumentChunk
@@ -123,15 +126,24 @@ def _document_id(ctx: JobContext) -> str:
     return str(ctx.payload.get("document_id") or ctx.resource_id or "")
 
 
-async def _ingestor(db: AsyncSession) -> DocumentIngestor:
+async def build_document_ingestor(
+    db: AsyncSession,
+    *,
+    storage: StorageBackend | None = None,
+    embeddings: EmbeddingProvider | None = None,
+    settings: Settings | None = None,
+) -> DocumentIngestor:
     """Ingestor with the explicitly bound Vision role for image documents.
 
     Role/provider resolution is a short DB phase; the returned Vision gateway
-    holds a prepared provider so the image/model call runs outside any database
-    transaction.
+    holds a prepared provider. Callers that own pending writes (reprocess saves
+    a version first) must keep their transaction, so this builder never rolls
+    back; job handlers do that explicitly before the long external parse.
     """
 
-    ingestor = DocumentIngestor(db)
+    ingestor = DocumentIngestor(
+        db, storage=storage, embeddings=embeddings, settings=settings
+    )
     try:
         from app.modules.knowledge.ingestion_vision import PreparedModelGateway
         from app.modules.model.rag_roles import ROLE_VISION, RagRoleService
@@ -142,7 +154,6 @@ async def _ingestor(db: AsyncSession) -> DocumentIngestor:
             service = ModelService(db)
             resolved = await service.resolve(role.config_id)
             provider = await service._provider_instance(role.config_id)
-            await db.rollback()  # external vision call must run without a DB tx
             ingestor.vision = VisionMarkdownExtractor(
                 PreparedModelGateway(provider, resolved),
                 model_config_id=role.config_id,
@@ -193,7 +204,10 @@ async def handle_document_parse(ctx: JobContext) -> dict[str, Any]:
     document_id = _document_id(ctx)
     version = _version(ctx)
     async with ctx.session_factory() as db:
-        ingestor = await _ingestor(db)
+        ingestor = await build_document_ingestor(db)
+        # The job session holds no pending writes; close the role-resolution
+        # read transaction before the long external vision call.
+        await db.rollback()
         outcome = await ingestor.parse_version(document_id, version, promote=True)
     ctx.raise_if_stopped()
     return _finish(outcome, "document_parse")
@@ -208,7 +222,7 @@ async def handle_document_index(ctx: JobContext) -> dict[str, Any]:
     document_id = _document_id(ctx)
     version = _version(ctx)
     async with ctx.session_factory() as db:
-        ingestor = await _ingestor(db)
+        ingestor = await build_document_ingestor(db)
         outcome = await ingestor.index_version(
             document_id,
             version,

@@ -565,30 +565,6 @@ class _WorkflowExecutor:
             snapshot = await self._with_retry(
                 node, lambda: loader.load_published(agent_id)  # type: ignore[union-attr]
             )
-        if snapshot.required_permissions:
-            missing = [
-                code for code in snapshot.required_permissions if not self.user.has(code)
-            ]
-            if missing:
-                raise PermissionError(
-                    f"agent 节点 {node.id} 需要以下权限：{', '.join(missing)}"
-                )
-        if snapshot.allowed_roles:
-            # Same audience rule as AgentService.require_snapshot_access:
-            # admin/user are the only meaningful roles, an empty list means
-            # unrestricted, and retired role names fail closed to admins.
-            from app.modules.agent.service import AGENT_ALLOWED_ROLES
-
-            allowed = set(snapshot.allowed_roles)
-            if allowed - AGENT_ALLOWED_ROLES:
-                if "admin" not in self.user.roles:
-                    raise PermissionError(
-                        f"agent 节点 {node.id} 使用了已废弃的角色，仅管理员可运行"
-                    )
-            elif not allowed.intersection(self.user.roles):
-                raise PermissionError(
-                    f"agent 节点 {node.id} 的当前角色无权运行该 Agent"
-                )
         descriptors = []
         if snapshot.tool_names:
             descriptors = await self._with_retry(
