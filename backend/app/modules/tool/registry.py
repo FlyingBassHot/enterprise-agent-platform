@@ -40,28 +40,28 @@ class NativeToolRegistry:
     def register(self, descriptor: ToolDescriptor, handler: NativeHandler) -> None:
         name = (descriptor.name or "").strip()
         if not name:
-            raise ToolDefinitionError("Native tool descriptor requires a non-empty name")
+            raise ToolDefinitionError("原生工具描述符的 name 不能为空")
         schema = descriptor.input_schema or {"type": "object", "properties": {}}
         if not isinstance(schema, dict):
-            raise ToolDefinitionError(f"Tool {name}: input_schema must be an object schema")
+            raise ToolDefinitionError(f"工具 {name}：input_schema 必须是对象 schema")
         try:
             Draft202012Validator.check_schema(schema)
         except SchemaError as exc:
             raise ToolDefinitionError(
-                f"Tool {name}: invalid input_schema: {exc.message}"
+                f"工具 {name}：input_schema 无效：{exc.message}"
             ) from exc
         if schema.get("type", "object") != "object":
-            raise ToolDefinitionError(f"Tool {name}: input_schema must describe an object")
+            raise ToolDefinitionError(f"工具 {name}：input_schema 必须描述对象")
         if not callable(handler):
-            raise ToolDefinitionError(f"Tool {name}: handler must be callable")
+            raise ToolDefinitionError(f"工具 {name}：handler 必须可调用")
         if not inspect.iscoroutinefunction(handler):
-            raise ToolDefinitionError(f"Tool {name}: handler must be an async callable")
+            raise ToolDefinitionError(f"工具 {name}：handler 必须是异步可调用对象")
         if not isinstance(descriptor, ToolDescriptor):
-            raise ToolDefinitionError(f"Tool {name}: descriptor must be a ToolDescriptor")
+            raise ToolDefinitionError(f"工具 {name}：descriptor 必须是 ToolDescriptor")
         if descriptor.risk_level not in RISK_LEVELS:
-            raise ToolDefinitionError(f"Tool {name}: unsupported risk_level {descriptor.risk_level}")
+            raise ToolDefinitionError(f"工具 {name}：不支持的 risk_level {descriptor.risk_level}")
         if descriptor.timeout_seconds < 1:
-            raise ToolDefinitionError(f"Tool {name}: timeout_seconds must be positive")
+            raise ToolDefinitionError(f"工具 {name}：timeout_seconds 必须为正数")
         registered = descriptor.model_copy(
             update={"name": name, "source_type": "native", "input_schema": schema}, deep=True
         )

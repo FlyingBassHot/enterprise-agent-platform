@@ -3,9 +3,12 @@ from __future__ import annotations
 import uuid
 
 from httpx import AsyncClient, Response
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.memory.models import UserMemory
+from app.modules.permission.models import Permission, RolePermission
+from app.modules.permission.repository import PermissionRepository
 from tests.test_agents import create_user
 
 API = "/api/v1/memories"
@@ -72,7 +75,21 @@ async def _create(
 
 async def _row(db: AsyncSession, memory_id: str) -> UserMemory | None:
     await db.rollback()
+    # A clean instance already in the identity map is not refreshed by a
+    # rollback, so expire it to make every read observe committed writes.
+    db.expire_all()
     return await db.get(UserMemory, memory_id)
+
+
+async def _grant_memory_write_all(db: AsyncSession) -> None:
+    """Store the explicit cross-user write grant the admin role never implies."""
+
+    role = await PermissionRepository(db).get_role_by_name("admin")
+    assert role is not None
+    permission = await db.scalar(select(Permission).where(Permission.code == "memory:write_all"))
+    assert permission is not None
+    db.add(RolePermission(role_id=role.id, permission_id=permission.id))
+    await db.commit()
 
 
 async def test_legacy_list_is_active_and_soft_delete_blocks_resurrection(
@@ -339,10 +356,19 @@ async def test_clear_by_scope_soft_deletes_and_admin_stats_by_scope(
     assert read.status_code == 200, read.text
     assert [item["content"] for item in read.json()] == ["保留的 Agent 记忆"]
 
-    # Admin delete is a soft delete too.
-    deleted = await client.delete(
-        f"{ADMIN_API}/{user_id}/{agent.json()['id']}", headers=admin
-    )
+    # Admin delete is a soft delete too, but the admin role alone is not a
+    # cross-user write grant: without one the row stays untouched.
+    admin_delete = f"{ADMIN_API}/{user_id}/{agent.json()['id']}"
+    denied = await client.delete(admin_delete, headers=admin)
+    assert denied.status_code == 403, denied.text
+    untouched = await _row(db, agent.json()["id"])
+    assert untouched is not None
+    assert untouched.status == "active"
+    assert untouched.content == "保留的 Agent 记忆"
+
+    await _grant_memory_write_all(db)
+
+    deleted = await client.delete(admin_delete, headers=admin)
     assert deleted.status_code == 204, deleted.text
     stored_agent = await _row(db, agent.json()["id"])
     assert stored_agent is not None

@@ -2,17 +2,21 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { ArrowLeft, Delete, EditPen, Plus, Refresh, Search } from '@element-plus/icons-vue'
+import { ArrowLeft, Clock, Delete, EditPen, Plus, Refresh, Search } from '@element-plus/icons-vue'
 import PageHeader from '@shared/components/PageHeader.vue'
 import { formatDate, shortId } from '@shared/utils/format'
-import { describeError } from '@own/api/client'
+import { describeError, httpStatus } from '@own/api/client'
 import { memoryApi } from '@own/api/user'
 import type {
+  MemoryConsolidationRun,
+  MemoryDetail,
   MemoryInfo,
   MemoryKind,
   MemoryScope,
   MemorySettings,
+  MemorySource,
   MemoryStats,
+  MemoryVersion,
 } from '@own/types'
 
 type TagType = 'success' | 'warning' | 'danger' | 'info'
@@ -62,11 +66,32 @@ const settings = ref<MemorySettings>({
   share_user: false,
   share_workspace: false,
 })
-const filters = reactive<{ query: string; kind: MemoryKind | ''; scope: MemoryScope | '' }>({
+const filters = reactive<{
+  query: string
+  kind: MemoryKind | ''
+  scope: MemoryScope | ''
+  status: '' | 'active' | 'conflicted' | 'archived' | 'deleted'
+}>({
   query: '',
   kind: '',
   scope: '',
+  status: '',
 })
+
+const STATUS_OPTIONS = [
+  { value: '', label: '全部状态' },
+  { value: 'active', label: '正常' },
+  { value: 'conflicted', label: '待确认冲突' },
+  { value: 'archived', label: '已归档' },
+  { value: 'deleted', label: '已删除' },
+] as const
+
+const STATUS_LABELS: Record<string, string> = {
+  active: '正常',
+  conflicted: '冲突待确认',
+  archived: '已归档',
+  deleted: '已删除',
+}
 
 const loading = ref(false)
 const statsLoading = ref(false)
@@ -75,6 +100,28 @@ const error = ref('')
 const metaError = ref('')
 const deletingId = ref('')
 const clearing = ref(false)
+
+const versionsDrawerVisible = ref(false)
+const versionMemory = ref<MemoryInfo | null>(null)
+const versionDetail = ref<MemoryDetail | null>(null)
+const conflictMemories = ref<MemoryDetail[]>([])
+const versions = ref<MemoryVersion[]>([])
+const sources = ref<MemorySource[]>([])
+const historyLoading = ref(false)
+const historyError = ref('')
+
+const resolveVisible = ref(false)
+const resolveMemoryTarget = ref<MemoryInfo | null>(null)
+const resolveAction = ref<'accept' | 'reject' | 'merge'>('accept')
+const resolveSupersedes = ref('')
+const resolveMergedContent = ref('')
+const resolving = ref(false)
+
+const consolidating = ref(false)
+const consolidationVisible = ref(false)
+const consolidationRuns = ref<MemoryConsolidationRun[]>([])
+const consolidationLoading = ref(false)
+const consolidationError = ref('')
 
 const dialogVisible = ref(false)
 const editingId = ref('')
@@ -97,7 +144,11 @@ const form = reactive<{
 })
 
 const total = computed(() => stats.value?.total ?? memories.value.length)
-const hasFilters = computed(() => Boolean(filters.query.trim() || filters.kind || filters.scope))
+const hasFilters = computed(() =>
+  Boolean(filters.query.trim() || filters.kind || filters.scope || filters.status),
+)
+
+const conflictCount = computed(() => conflictMemories.value.length)
 const dialogTitle = computed(() => (editingId.value ? '编辑记忆' : '新增记忆'))
 const widening = computed(
   () => Boolean(editingId.value) && isScopeWidening(editingScope.value, form.scope),
@@ -152,6 +203,21 @@ function scopeLabel(scope: MemoryScope | null | undefined): string {
 
 function scopeTagType(scope: MemoryScope | null | undefined): TagType {
   return scopeOption(memoryScopeOf(scope))?.type || 'success'
+}
+
+function memoryStatus(memory: MemoryInfo): string {
+  return memory.status || 'active'
+}
+
+function statusLabel(status: string): string {
+  return STATUS_LABELS[status] || status
+}
+
+function statusTagType(status: string): 'success' | 'warning' | 'danger' | 'info' {
+  if (status === 'active') return 'success'
+  if (status === 'conflicted') return 'warning'
+  if (status === 'deleted') return 'danger'
+  return 'info'
 }
 
 function memoryScopeOf(scope: MemoryScope | null | undefined): MemoryScope {
@@ -214,25 +280,37 @@ function listParams() {
     query: filters.query.trim() || undefined,
     kind: filters.kind || undefined,
     scope: filters.scope || undefined,
+    status: filters.status || undefined,
+  }
+}
+
+function clearParams() {
+  return {
+    query: filters.query.trim() || undefined,
+    kind: filters.kind || undefined,
+    scope: filters.scope || undefined,
   }
 }
 
 function backendDetail(err: unknown): string {
-  const payload = (err as { response?: { data?: unknown } })?.response?.data
+  if (typeof err !== 'object' || err === null || !('response' in err)) return ''
+  const response = err.response
+  if (typeof response !== 'object' || response === null || !('data' in response)) return ''
+  const payload = response.data
   if (typeof payload === 'string') return payload
   if (!payload || typeof payload !== 'object') return ''
-  const record = payload as { message?: unknown; detail?: unknown; error?: unknown }
-  const detail = record.detail ?? record.message ?? record.error
+  let detail: unknown
+  if ('detail' in payload) detail = payload.detail
+  else if ('message' in payload) detail = payload.message
+  else if ('error' in payload) detail = payload.error
   if (typeof detail === 'string') return detail
   if (Array.isArray(detail)) {
     return detail
-      .map((item) =>
-        typeof item === 'string'
-          ? item
-          : item && typeof item === 'object' && 'msg' in item
-            ? String((item as { msg?: unknown }).msg || '')
-            : '',
-      )
+      .map((item) => {
+        if (typeof item === 'string') return item
+        if (item && typeof item === 'object' && 'msg' in item) return String(item.msg || '')
+        return ''
+      })
       .filter(Boolean)
       .join('；')
   }
@@ -240,7 +318,7 @@ function backendDetail(err: unknown): string {
 }
 
 function mutationFailed(err: unknown, action: string) {
-  const status = (err as { response?: { status?: number } })?.response?.status
+  const status = httpStatus(err)
   const reason =
     status === 422
       ? '请求不符合作用域规则'
@@ -291,13 +369,22 @@ async function loadMeta() {
 }
 
 function refreshAll() {
-  return Promise.all([load(), loadMeta()])
+  return Promise.all([load(), loadMeta(), loadConflicts()])
+}
+
+async function loadConflicts() {
+  try {
+    conflictMemories.value = await memoryApi.conflicts(200)
+  } catch {
+    conflictMemories.value = []
+  }
 }
 
 function resetFilters() {
   filters.query = ''
   filters.kind = ''
   filters.scope = ''
+  filters.status = ''
   void load()
 }
 
@@ -433,9 +520,8 @@ async function removeMemory(memory: MemoryInfo) {
   deletingId.value = memory.id
   try {
     await memoryApi.remove(memory.id)
-    memories.value = memories.value.filter((item) => item.id !== memory.id)
     ElMessage.success('记忆已删除')
-    await loadMeta()
+    await refreshAll()
   } catch (err) {
     mutationFailed(err, '删除记忆')
   } finally {
@@ -448,7 +534,7 @@ async function clearMemories() {
   const condition = filters.query.trim() || filters.kind ? '（并匹配当前搜索与类型筛选）' : ''
   try {
     await ElMessageBox.confirm(
-      `确定清空${scopeText}下${condition}的长期记忆吗？该操作不可撤销。`,
+      `确定清空${scopeText}下${condition}的长期记忆吗？包含待确认冲突与已归档记忆，该操作不可撤销。`,
       '清空长期记忆',
       {
         confirmButtonText: '确认清空',
@@ -461,13 +547,138 @@ async function clearMemories() {
   }
   clearing.value = true
   try {
-    await memoryApi.clear(listParams())
+    await memoryApi.clear(clearParams())
     await refreshAll()
     ElMessage.success('长期记忆已清空')
   } catch (err) {
     mutationFailed(err, '清空长期记忆')
   } finally {
     clearing.value = false
+  }
+}
+
+async function archiveMemory(memory: MemoryInfo) {
+  try {
+    await ElMessageBox.confirm(
+      `归档后该记忆将停止被召回，但历史版本会保留。确定归档吗？\n\n「${memory.content.slice(0, 80)}」`,
+      '归档记忆',
+      { confirmButtonText: '归档', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  deletingId.value = memory.id
+  try {
+    await memoryApi.archive(memory.id)
+    ElMessage.success('记忆已归档')
+    await refreshAll()
+  } catch (err) {
+    mutationFailed(err, '归档记忆')
+  } finally {
+    deletingId.value = ''
+  }
+}
+
+function openResolve(memory: MemoryInfo) {
+  resolveMemoryTarget.value = memory
+  resolveAction.value = 'accept'
+  resolveSupersedes.value = memory.superseded_by || ''
+  resolveMergedContent.value = memory.content
+  resolveVisible.value = true
+}
+
+async function submitResolve() {
+  const memory = resolveMemoryTarget.value
+  if (!memory || resolving.value) return
+  resolving.value = true
+  try {
+    const payload: {
+      resolution: 'accept' | 'reject' | 'merge'
+      supersedes?: string
+      merged_content?: string
+    } = {
+      resolution: resolveAction.value,
+    }
+    if (resolveAction.value === 'accept' && resolveSupersedes.value.trim()) {
+      payload.supersedes = resolveSupersedes.value.trim()
+    }
+    if (resolveAction.value === 'merge') {
+      const merged = resolveMergedContent.value.trim()
+      if (merged.length < 3) {
+        ElMessage.warning('合并内容至少需要 3 个字符')
+        return
+      }
+      payload.merged_content = merged
+    }
+    await memoryApi.resolve(memory.id, payload)
+    resolveVisible.value = false
+    ElMessage.success('冲突已处理')
+    await refreshAll()
+  } catch (err) {
+    mutationFailed(err, '处理冲突')
+  } finally {
+    resolving.value = false
+  }
+}
+
+async function openHistory(memory: MemoryInfo) {
+  versionMemory.value = memory
+  versionDetail.value = null
+  versionsDrawerVisible.value = true
+  historyLoading.value = true
+  historyError.value = ''
+  versions.value = []
+  sources.value = []
+  const [detailResult, versionResult, sourceResult] = await Promise.allSettled([
+    memoryApi.detail(memory.id),
+    memoryApi.versions(memory.id),
+    memoryApi.sources(memory.id),
+  ])
+  if (detailResult.status === 'fulfilled') versionDetail.value = detailResult.value
+  if (versionResult.status === 'fulfilled') versions.value = versionResult.value
+  else historyError.value = describeError(versionResult.reason)
+  if (sourceResult.status === 'fulfilled') sources.value = sourceResult.value
+  historyLoading.value = false
+}
+
+async function loadConsolidationRuns() {
+  consolidationLoading.value = true
+  consolidationError.value = ''
+  try {
+    consolidationRuns.value = await memoryApi.consolidationRuns({ limit: 20 })
+  } catch (err) {
+    consolidationRuns.value = []
+    consolidationError.value = describeError(err)
+  } finally {
+    consolidationLoading.value = false
+  }
+}
+
+function openConsolidation() {
+  consolidationVisible.value = true
+  void loadConsolidationRuns()
+}
+
+async function runConsolidation() {
+  if (consolidating.value) return
+  try {
+    await ElMessageBox.confirm(
+      '立即整理会召回当前用户的记忆候选，判断重复、补充、更新、归档与冲突。该过程会消耗模型额度。',
+      '立即整理长期记忆',
+      { confirmButtonText: '开始整理', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  consolidating.value = true
+  try {
+    await memoryApi.consolidate(filters.scope ? { scope: filters.scope } : {})
+    ElMessage.success('整理任务已创建，完成后可在整理记录中查看结果')
+    await loadConsolidationRuns()
+  } catch (err) {
+    mutationFailed(err, '创建整理任务')
+  } finally {
+    consolidating.value = false
   }
 }
 
@@ -503,6 +714,16 @@ onMounted(() => {
         <template #actions>
           <el-button :icon="ArrowLeft" @click="router.push('/chat')">返回对话</el-button>
           <el-button :icon="Refresh" :loading="loading" @click="refreshAll">刷新</el-button>
+          <el-button
+            :icon="Clock"
+            :loading="consolidating"
+            @click="openConsolidation"
+          >
+            整理记录
+          </el-button>
+          <el-button type="primary" plain :icon="Refresh" :loading="consolidating" @click="runConsolidation">
+            立即整理
+          </el-button>
           <el-button type="primary" :icon="Plus" @click="openCreate">新增记忆</el-button>
           <el-button
             type="danger"
@@ -630,6 +851,19 @@ onMounted(() => {
           />
         </el-select>
         <el-select
+          v-model="filters.status"
+          class="filter-scope"
+          placeholder="全部状态"
+          @change="load"
+        >
+          <el-option
+            v-for="option in STATUS_OPTIONS"
+            :key="option.value"
+            :label="option.label"
+            :value="option.value"
+          />
+        </el-select>
+        <el-select
           v-model="filters.kind"
           class="filter-kind"
           placeholder="全部类型"
@@ -647,8 +881,34 @@ onMounted(() => {
         <el-button :disabled="!hasFilters" @click="resetFilters">重置</el-button>
       </div>
 
+      <el-alert
+        v-if="conflictCount"
+        type="warning"
+        :closable="false"
+        show-icon
+        :title="`有 ${conflictCount} 条记忆处于冲突待确认状态`"
+        description="冲突不会自动合并；请在操作列处理，选择接受、驳回或归档。"
+      >
+        <el-button link type="primary" @click="filters.status = 'conflicted'; load()">
+          只看冲突
+        </el-button>
+      </el-alert>
+
       <div class="card table-card">
-        <el-table v-loading="loading" :data="memories" row-key="id" empty-text="暂无长期记忆">
+        <el-table
+          v-loading="loading"
+          :data="memories"
+          row-key="id"
+          empty-text="暂无长期记忆"
+        >
+          <el-table-column label="状态" width="116">
+            <template #default="{ row }">
+              <el-tag size="small" effect="light" round :type="statusTagType(memoryStatus(row))">
+                {{ statusLabel(memoryStatus(row)) }}
+              </el-tag>
+            </template>
+          </el-table-column>
+
           <el-table-column label="作用域" width="96">
             <template #default="{ row }">
               <el-tag size="small" effect="light" round :type="scopeTagType(row.scope)">
@@ -667,7 +927,9 @@ onMounted(() => {
 
           <el-table-column label="内容" min-width="280">
             <template #default="{ row }">
-              <div class="memory-content">{{ row.content }}</div>
+              <div class="memory-content">
+                {{ row.content || (memoryStatus(row) === 'deleted' ? '（已删除，内容已清除）' : '') }}
+              </div>
               <div v-if="row.summary" class="memory-summary muted">{{ row.summary }}</div>
             </template>
           </el-table-column>
@@ -722,12 +984,50 @@ onMounted(() => {
             </template>
           </el-table-column>
 
-          <el-table-column label="操作" width="136" fixed="right">
+          <el-table-column label="操作" width="250" fixed="right">
             <template #default="{ row }">
-              <el-button link type="primary" :icon="EditPen" @click="openEdit(row)">
+              <el-button
+                v-if="memoryStatus(row) !== 'deleted'"
+                link
+                type="primary"
+                :icon="Clock"
+                @click="openHistory(row)"
+              >
+                历史
+              </el-button>
+              <el-button
+                v-if="memoryStatus(row) === 'conflicted'"
+                link
+                type="warning"
+                @click="openResolve(row)"
+              >
+                处理冲突
+              </el-button>
+              <el-button
+                v-if="memoryStatus(row) === 'active'"
+                link
+                type="primary"
+                :icon="EditPen"
+                @click="openEdit(row)"
+              >
                 编辑
               </el-button>
-              <el-button link type="danger" :loading="deletingId === row.id" @click="removeMemory(row)">
+              <el-button
+                v-if="memoryStatus(row) === 'active'"
+                link
+                type="info"
+                :loading="deletingId === row.id"
+                @click="archiveMemory(row)"
+              >
+                归档
+              </el-button>
+              <el-button
+                v-if="memoryStatus(row) !== 'deleted'"
+                link
+                type="danger"
+                :loading="deletingId === row.id"
+                @click="removeMemory(row)"
+              >
                 删除
               </el-button>
             </template>
@@ -847,6 +1147,161 @@ onMounted(() => {
           {{ editingId ? '保存' : '添加' }}
         </el-button>
       </template>
+    </el-dialog>
+
+    <el-drawer
+      v-model="versionsDrawerVisible"
+      :title="`记忆历史${versionMemory ? ' · ' + shortId(versionMemory.id) : ''}`"
+      size="640px"
+    >
+      <div v-loading="historyLoading" class="history-stack">
+        <el-descriptions v-if="versionDetail" :column="2" border size="small">
+          <el-descriptions-item label="状态">{{ versionDetail.status }}</el-descriptions-item>
+          <el-descriptions-item label="索引状态">{{ versionDetail.index_status || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="内容版本">{{ versionDetail.content_version ?? '-' }}</el-descriptions-item>
+          <el-descriptions-item label="观察次数">{{ versionDetail.observation_count ?? '-' }}</el-descriptions-item>
+          <el-descriptions-item label="主体">
+            {{ versionDetail.subject_type || 'user' }}
+            <template v-if="versionDetail.subject_key">:{{ versionDetail.subject_key }}</template>
+          </el-descriptions-item>
+          <el-descriptions-item label="属性">{{ versionDetail.attribute_key || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="召回次数">{{ versionDetail.access_count ?? 0 }}</el-descriptions-item>
+          <el-descriptions-item label="最近召回">{{ formatDate(versionDetail.last_accessed_at) }}</el-descriptions-item>
+          <el-descriptions-item v-if="versionDetail.superseded_by" label="被替代为" :span="2">
+            <span class="mono">{{ versionDetail.superseded_by }}</span>
+          </el-descriptions-item>
+        </el-descriptions>
+        <el-alert
+          v-if="historyError"
+          type="error"
+          :closable="false"
+          show-icon
+          :title="historyError"
+        />
+        <div class="history-section">
+          <h4>内容版本</h4>
+          <el-timeline v-if="versions.length">
+            <el-timeline-item
+              v-for="version in versions"
+              :key="version.id"
+              :timestamp="formatDate(version.created_at)"
+              placement="top"
+            >
+              <div class="version-head">
+                <el-tag size="small" effect="plain" round>
+                  {{ version.action }}
+                </el-tag>
+                <span class="muted mono">rev {{ version.revision }}</span>
+                <el-tag size="small" effect="light" round>{{ version.kind }}</el-tag>
+                <span class="muted">{{ version.actor_type }}</span>
+              </div>
+              <p class="version-content">{{ version.content }}</p>
+            </el-timeline-item>
+          </el-timeline>
+          <el-empty v-else :image-size="70" description="暂无版本记录" />
+        </div>
+        <div class="history-section">
+          <h4>来源</h4>
+          <el-table :data="sources" row-key="id" size="small" empty-text="暂无来源记录">
+            <el-table-column label="类型" width="110" prop="source_type" />
+            <el-table-column label="来源 ID" min-width="150">
+              <template #default="{ row }">
+                <span class="mono">{{ row.source_id || row.conversation_id || row.message_id || '-' }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="已验证" width="90">
+              <template #default="{ row }">
+                <el-tag v-if="row.verified" size="small" type="success" effect="plain">是</el-tag>
+                <span v-else class="muted">-</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="时间" width="150">
+              <template #default="{ row }">{{ formatDate(row.created_at) }}</template>
+            </el-table-column>
+          </el-table>
+        </div>
+      </div>
+    </el-drawer>
+
+    <el-dialog v-model="resolveVisible" title="处理记忆冲突" width="520px">
+      <el-alert
+        type="warning"
+        :closable="false"
+        show-icon
+        title="冲突不会自动合并"
+        description="接受：保留当前内容并转为正常；驳回：归档当前内容；归档：直接归档。被替代记录只能通过明确操作移除。"
+      />
+      <el-form label-position="top" class="resolve-form">
+        <el-form-item label="处理方式">
+          <el-radio-group v-model="resolveAction">
+            <el-radio-button value="accept">接受当前</el-radio-button>
+            <el-radio-button value="reject">驳回归档</el-radio-button>
+            <el-radio-button value="merge">合并为新内容</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item v-if="resolveAction === 'merge'" label="合并后的正文（3–300 字）">
+          <el-input
+            v-model="resolveMergedContent"
+            type="textarea"
+            :rows="3"
+            maxlength="300"
+            show-word-limit
+          />
+        </el-form-item>
+        <el-form-item v-if="resolveAction === 'accept'" label="被替代记忆 ID（可选）">
+          <el-input v-model="resolveSupersedes" placeholder="接受后归档此记忆，防止重复召回" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="resolveVisible = false">取消</el-button>
+        <el-button type="primary" :loading="resolving" @click="submitResolve">提交</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="consolidationVisible" title="记忆整理记录" width="860px" top="6vh">
+      <div class="consolidation-head">
+        <span class="muted">
+          手动整理会创建持久任务；周期整理按写前、累计 50 条或每 7 天触发（后端策略）。
+        </span>
+        <el-button :icon="Refresh" :loading="consolidationLoading" @click="loadConsolidationRuns">
+          刷新
+        </el-button>
+      </div>
+      <el-alert
+        v-if="consolidationError"
+        type="error"
+        :closable="false"
+        show-icon
+        :title="consolidationError"
+      />
+      <el-table
+        v-loading="consolidationLoading"
+        :data="consolidationRuns"
+        row-key="id"
+        empty-text="暂无整理记录"
+      >
+        <el-table-column label="状态" width="100">
+          <template #default="{ row }">
+            <el-tag size="small" effect="light" round>{{ row.status }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="触发" width="90" prop="trigger" />
+        <el-table-column label="候选" width="70" prop="candidate_count" />
+        <el-table-column label="新增" width="64" prop="added" />
+        <el-table-column label="合并" width="64" prop="merged" />
+        <el-table-column label="更新" width="64" prop="updated" />
+        <el-table-column label="归档" width="64" prop="archived" />
+        <el-table-column label="冲突" width="64" prop="conflicted" />
+        <el-table-column label="开始" width="150">
+          <template #default="{ row }">{{ formatDate(row.started_at || row.created_at) }}</template>
+        </el-table-column>
+        <el-table-column label="错误" min-width="140">
+          <template #default="{ row }">
+            <span v-if="row.error" class="muted">{{ row.error }}</span>
+            <span v-else class="muted">-</span>
+          </template>
+        </el-table-column>
+      </el-table>
     </el-dialog>
   </div>
 </template>
@@ -1028,6 +1483,48 @@ onMounted(() => {
 
 .confidence-field :deep(.el-slider) {
   flex: 1 1 auto;
+}
+
+.memory-lifecycle {
+  margin-top: 2px;
+  font-size: 11.5px;
+}
+
+.history-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.history-section h4 {
+  margin: 0 0 10px;
+  font-size: 13.5px;
+}
+
+.version-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.version-content {
+  margin: 6px 0 0;
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.resolve-form {
+  margin-top: 12px;
+}
+
+.consolidation-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
 }
 
 .confidence-value {

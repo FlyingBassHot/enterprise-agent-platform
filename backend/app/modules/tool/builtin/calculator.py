@@ -33,7 +33,7 @@ def _evaluate(node: ast.AST) -> float:
     if isinstance(node, ast.Constant):
         value = node.value
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ToolError("Only numbers are allowed in expressions")
+            raise ToolError("表达式中只允许使用数字")
         return value
     if isinstance(node, ast.UnaryOp):
         operand = _evaluate(node.operand)
@@ -41,29 +41,29 @@ def _evaluate(node: ast.AST) -> float:
             return +operand
         if isinstance(node.op, ast.USub):
             return -operand
-        raise ToolError("Unsupported unary operator")
+        raise ToolError("不支持的一元运算符")
     if isinstance(node, ast.BinOp):
         operation = _BINOPS.get(type(node.op))
         if operation is None:
-            raise ToolError("Unsupported binary operator")
+            raise ToolError("不支持的二元运算符")
         left = _evaluate(node.left)
         right = _evaluate(node.right)
         if isinstance(node.op, ast.Pow) and abs(right) > 100:
-            raise ToolError("Exponent is too large (maximum absolute value is 100)")
+            raise ToolError("指数过大（绝对值上限为 100）")
         try:
             result = operation(left, right)
         except ZeroDivisionError as exc:
-            raise ToolError("Division by zero") from exc
+            raise ToolError("除数不能为零") from exc
         except OverflowError as exc:
-            raise ToolError("Result is too large") from exc
+            raise ToolError("结果过大") from exc
         try:
             finite = math.isfinite(float(result))
         except (OverflowError, ValueError) as exc:
-            raise ToolError("Result is not a finite number") from exc
+            raise ToolError("结果不是有限数值") from exc
         if not finite:
-            raise ToolError("Result is not a finite number")
+            raise ToolError("结果不是有限数值")
         return result
-    raise ToolError("Unsupported expression")
+    raise ToolError("不支持的表达式")
 
 
 async def calculator_tool(
@@ -71,13 +71,13 @@ async def calculator_tool(
 ) -> dict[str, Any]:
     expression = str(arguments.get("expression") or "").strip()
     if not expression:
-        raise ToolError("expression is required")
+        raise ToolError("expression 不能为空")
     if len(expression) > _MAX_EXPRESSION_CHARS:
-        raise ToolError(f"expression is limited to {_MAX_EXPRESSION_CHARS} characters")
+        raise ToolError(f"expression 长度不能超过 {_MAX_EXPRESSION_CHARS} 个字符")
     try:
         tree = ast.parse(expression, mode="eval")
     except SyntaxError as exc:
-        raise ToolError(f"Invalid expression: {exc.msg}") from exc
+        raise ToolError(f"无效表达式：{exc.msg}") from exc
     result = _evaluate(tree)
     if isinstance(result, float) and result.is_integer():
         result = int(result)

@@ -6,6 +6,13 @@ from pathlib import Path
 
 from app.core.config import get_settings
 from app.infrastructure.storage.base import StoredObject
+from app.infrastructure.storage.paths import (
+    assert_no_symlink,
+    owner_from_key,
+)
+from app.infrastructure.storage.paths import (
+    is_shared_object_key as _is_shared_object_key,
+)
 
 
 class LocalFileStorage:
@@ -16,12 +23,14 @@ class LocalFileStorage:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def _path(self, key: str) -> Path:
-        path = (self.root / key).resolve()
-        try:
-            path.relative_to(self.root)
-        except ValueError as exc:
-            raise ValueError("invalid storage key") from exc
-        return path
+        # Reject traversal, symlinked components, and ``users/<a>`` keys that
+        # resolve into another owner's subtree. The owner prefix is implied by
+        # the server-generated key, so callers cannot opt out.
+        return assert_no_symlink(
+            self.root,
+            key,
+            owner_id=owner_from_key(key),
+        )
 
     async def put(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> StoredObject:
         path = self._path(key)
@@ -48,7 +57,13 @@ class LocalFileStorage:
     def open(self, key: str):
         return self._path(key).open("rb")
 
-    async def delete(self, key: str) -> None:
+    async def delete(self, key: str, *, include_objects: bool = False) -> None:
+        # Content-addressed blobs under users/<owner>/objects are shared by
+        # knowledge originals and artifacts. Raw deletion (e.g. deleting one
+        # document version) must never remove a blob another row still points
+        # at; only UserObjectStore/cleanup may do that with include_objects.
+        if not include_objects and _is_shared_object_key(key):
+            return
         path = self._path(key)
         if path.exists():
             await asyncio.to_thread(path.unlink)

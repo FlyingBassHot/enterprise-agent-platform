@@ -15,6 +15,8 @@ export interface RoleInfo {
   created_at: string
 }
 
+export type UserRole = 'admin' | 'user'
+
 export interface UserInfo {
   id: string
   username: string
@@ -22,13 +24,33 @@ export interface UserInfo {
   display_name: string
   is_active: boolean
   is_superuser: boolean
-  role: string
+  role: UserRole
   status: string
   avatar: string
   storage_quota_bytes: number | null
   department_id: string | null
   roles: string[]
   created_at: string
+}
+
+export interface UserCreate {
+  username: string
+  password: string
+  display_name?: string
+  email?: string | null
+  role?: UserRole
+  avatar?: string
+  storage_quota_bytes?: number | null
+}
+
+export interface UserUpdate {
+  display_name?: string
+  email?: string | null
+  password?: string
+  role?: UserRole
+  is_active?: boolean
+  avatar?: string
+  storage_quota_bytes?: number | null
 }
 
 export interface ModelProvider {
@@ -90,6 +112,19 @@ export interface ModelProbe {
   latency_ms: number
 }
 
+export interface ProviderModel {
+  id: string
+  owned_by: string
+}
+
+export interface ProviderProbe {
+  ok: boolean
+  message: string
+  latency_ms: number
+  context_window: number | null
+  models: ProviderModel[]
+}
+
 export interface ModelCatalogLookup {
   model_name: string
   entry: ModelCatalogEntry | null
@@ -106,6 +141,7 @@ export interface ModelConfig {
   model_name: string
   params: ModelParams
   capabilities: ModelCapabilities
+  roles: RagModelRoleName[]
   enabled: boolean
   is_default: boolean
   description: string
@@ -119,6 +155,7 @@ export interface AvailableModel {
   name: string
   display_name: string
   provider_type: string
+  provider_name: string
   model_name: string
   is_default: boolean
   description: string
@@ -194,7 +231,8 @@ export interface AgentExecutionSettings {
 
 export interface AgentPermissionSettings {
   required_permissions: string[]
-  allowed_roles: string[]
+  /** Legacy field; the editor no longer writes it and always submits an empty list. */
+  allowed_roles?: string[]
 }
 
 export interface AgentConfig {
@@ -285,6 +323,7 @@ export interface FileRootInfo {
   name: string
   description: string
   owner_id: string
+  kind?: 'shared' | 'personal'
   created_at: string
   updated_at: string
 }
@@ -378,11 +417,18 @@ export interface ToolInfo {
   requires_approval: boolean
   enabled: boolean
   is_baseline: boolean
+  denied_user_ids: string[]
   config: Record<string, unknown>
   sensitive_fields: string[]
   created_by: string | null
   created_at: string
   updated_at: string
+}
+
+export interface ToolDenialUser {
+  user_id: string
+  username: string
+  display_name: string
 }
 
 export interface ToolTestResult {
@@ -532,21 +578,6 @@ export interface ArtifactInfo {
   created_at: string
 }
 
-export interface AuditRuleInfo {
-  rule: string
-  name: string
-  description: string
-  severity: string
-  default_options: Record<string, unknown>
-}
-
-export interface AuditRulesResponse {
-  total: number
-  rules: AuditRuleInfo[]
-  sample_file_available: boolean
-  sample_labels_available: boolean
-}
-
 export interface ToolCallRecord {
   id: string
   tool_id: string | null
@@ -562,13 +593,6 @@ export interface ToolCallRecord {
   created_at: string
 }
 
-export interface AuditReportResponse {
-  format: string
-  markdown: string
-  truncated: boolean
-  summary: Record<string, unknown>
-}
-
 export interface KnowledgeBaseInfo {
   id: string
   name: string
@@ -577,6 +601,7 @@ export interface KnowledgeBaseInfo {
   tenant_id: string
   department_id: string | null
   access_scope: 'public' | 'department' | 'private' | string
+  is_personal?: boolean
   status: string
   embedding_model: string
   chunk_size: number
@@ -1031,4 +1056,198 @@ export interface ContextBudgetReport {
   cache_hit: boolean
   warnings: string[]
   items: ContextBudgetItem[]
+}
+
+export interface AdminKnowledgeStats {
+  users: number
+  knowledge_bases: number
+  personal_bases: number
+  documents: number
+  ready_documents: number
+  failed_documents: number
+  chunks: number
+  bytes: number
+}
+
+export interface AdminKnowledgeUser {
+  user_id: string
+  username: string
+  display_name: string
+  personal_base_id: string | null
+  documents: number
+  chunks: number
+  bytes: number
+}
+
+export interface AdminKnowledgePage<T> {
+  items: T[]
+  total: number | null
+  limit: number
+  offset: number
+}
+
+export interface AdminDocumentVersionInfo {
+  id: string
+  document_id: string
+  version: number
+  kind: string
+  status: string
+  size: number
+  checksum: string
+  created_by: string | null
+  created_at: string
+}
+
+export interface KnowledgePreviewInfo {
+  document_id: string
+  version: number | null
+  markdown: string
+  text: string
+  sections: Array<{ title: string; page: number | null; content: string }>
+  parser_version: string | null
+  original_available: boolean | null
+  warnings: string[]
+}
+
+export interface JobInfo {
+  id: string
+  user_id: string
+  job_type: string
+  resource_id: string | null
+  status: string
+  payload: Record<string, unknown>
+  result: Record<string, unknown>
+  priority: number
+  attempts: number
+  max_attempts: number
+  idempotency_key: string | null
+  available_at: string
+  lease_until: string | null
+  worker_id: string | null
+  error_code: string
+  error_message: string
+  started_at: string | null
+  finished_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface JobStats {
+  total: number
+  by_status: Record<string, number>
+  by_type: Record<string, number>
+}
+
+export interface MemoryConsolidationRun {
+  id: string
+  user_id: string
+  trigger: string
+  status: string
+  scope: string | null
+  agent_id: string | null
+  workspace_id: string | null
+  candidate_count: number
+  added: number
+  merged: number
+  updated: number
+  skipped: number
+  archived: number
+  conflicted: number
+  error: string | null
+  started_at: string | null
+  finished_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type RagModelRoleName = 'chat' | 'vision' | 'embedding' | 'memory' | 'reranker'
+
+export interface ModelRoleInfo {
+  role: RagModelRoleName
+  label: string
+  enabled: boolean
+  optional: boolean
+  available: boolean
+  direct_config_id: string | null
+  config_id: string | null
+  inherited_from: string | null
+  config_name: string
+  provider_name: string
+  provider_type: string
+  model_name: string
+  supports_vision: boolean
+  embedding_dimensions: number | null
+  max_input_tokens: number | null
+  batch_size: number | null
+  issues: string[]
+}
+
+export interface ModelRoleProbeResult {
+  role: string
+  ok: boolean
+  message: string
+  latency_ms: number
+  config_id: string | null
+  config_name: string
+  provider_type: string
+  model_name: string
+  inherited_from: string | null
+  optional: boolean
+  dimension: number | null
+}
+
+export interface RetrievalGenerationInfo {
+  id: string
+  collection: string
+  generation: string
+  physical_collection: string
+  provider: string
+  model: string
+  dimension: number
+  index_version: string
+  status: string
+  created_by: string | null
+  activated_at: string | null
+  retired_at: string | null
+  stats: Record<string, unknown>
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface RetrievalStatusInfo {
+  config: {
+    aliases: Record<string, string>
+    qdrant_configured: boolean
+    vector_enabled: boolean
+    embedding_provider: string
+    embedding_model: string
+    embedding_dimension: number
+    embedding_index_version: string
+    production_hash_allowed: boolean
+    rrf_k: number
+    keyword_fallback: boolean
+  }
+  generations: Array<{
+    kind: string
+    alias: string
+    active: RetrievalGenerationInfo | null
+    recent: RetrievalGenerationInfo[]
+  }>
+  metrics: {
+    since_minutes: number
+    groups: Array<{
+      kind: string
+      mode: string
+      count: number
+      avg_latency_ms: number
+      max_latency_ms: number
+      degraded: number
+    }>
+    errors: Array<{ kind: string; error_code: string | null; count: number }>
+  }
+  health?: {
+    qdrant?: { ok?: boolean; configured?: boolean; [key: string]: unknown }
+    embedding?: { ok?: boolean; [key: string]: unknown }
+    generations?: Array<Record<string, unknown>>
+  }
 }

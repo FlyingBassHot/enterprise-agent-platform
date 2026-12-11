@@ -21,7 +21,7 @@ async def current_time_tool(arguments: dict[str, Any], ctx: ToolContext) -> dict
     try:
         zone = ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError) as exc:
-        raise ToolError(f"Unknown timezone '{name}'; use an IANA name such as Asia/Shanghai") from exc
+        raise ToolError(f"未知时区 '{name}'；请使用 IANA 名称，例如 Asia/Shanghai") from exc
     now = datetime.now(zone)
     offset = now.utcoffset()
     return {

@@ -133,7 +133,7 @@ async def test_invalid_arguments_never_reach_the_handler(
     try:
         await ToolService(db).sync_native()
         actor = UserContext(
-            user_id="u-invalid", username="tester", permissions={"tools:execute"}
+            user_id="u-invalid", username="tester", permissions=set()
         )
         result = await ToolService(db).execute(
             ToolInvocation(tool_name=name, arguments={"n": "not-an-int"}, user_id="u-invalid"),
@@ -166,7 +166,7 @@ async def test_stale_execution_is_marked_resumable(client, db) -> None:  # noqa:
     stored = await repo.get_execution(execution.id)
     assert stored is not None
     assert stored.status == ExecutionStatus.FAILED.value
-    assert "resumable" in (stored.error or "")
+    assert "可恢复" in (stored.error or "")
 
     events = await repo.list_events(execution.id)
     assert any(
@@ -302,7 +302,7 @@ async def test_tool_result_replay_does_not_repeat_side_effects(
     try:
         await ToolService(db).sync_native()
         actor = UserContext(
-            user_id="u-replay", username="tester", permissions={"tools:execute"}
+            user_id="u-replay", username="tester", permissions=set()
         )
         invocation = ToolInvocation(
             tool_name=name,
@@ -332,20 +332,20 @@ async def test_unauthorized_artifact_read_is_denied(
     )
     assert upload.status_code == 201, upload.text
 
-    username = f"viewer_{uuid.uuid4().hex[:8]}"
+    username = f"user_{uuid.uuid4().hex[:8]}"
     created = await client.post(
         f"{API}/users",
         headers=admin,
-        json={"username": username, "password": "viewer-pass-123", "role_names": ["viewer"]},
+        json={"username": username, "password": "user-pass-123", "role_names": ["user"]},
     )
     assert created.status_code == 201, created.text
     permissions = PermissionService(db)
     user = await permissions.repo.get_user_by_username(username)
     assert user is not None
-    viewer = await permissions.load_context(user.id)
+    member = await permissions.load_context(user.id)
 
     with pytest.raises(PermissionDeniedError):
-        await read_artifact_for_tool(upload.json()["id"], viewer)
+        await read_artifact_for_tool(upload.json()["id"], member)
 
     # The tool surfaces the denial without leaking content.
     from app.modules.tool.builtin.artifacts import read_artifact_tool
@@ -353,7 +353,7 @@ async def test_unauthorized_artifact_read_is_denied(
     with pytest.raises(PermissionDeniedError):
         await read_artifact_tool(
             {"artifact_id": upload.json()["id"]},
-            ToolContext(user=viewer, tool_name="platform_read_artifact"),
+            ToolContext(user=member, tool_name="platform_read_artifact"),
         )
 
 
@@ -378,7 +378,7 @@ async def test_replaying_a_failed_call_does_not_break_uniqueness(client, db) -> 
     try:
         await ToolService(db).sync_native()
         actor = UserContext(
-            user_id="u-fail-replay", username="tester", permissions={"tools:execute"}
+            user_id="u-fail-replay", username="tester", permissions=set()
         )
         invocation = ToolInvocation(
             tool_name=name,
@@ -399,7 +399,7 @@ async def test_replaying_a_failed_call_does_not_break_uniqueness(client, db) -> 
         mismatched = invocation.model_copy(update={"arguments": {"value": 1}})
         third = await ToolService(db).execute(mismatched, actor)
         assert third.ok is False
-        assert "reused" in (third.error or "")
+        assert "复用" in (third.error or "")
         assert calls == ["run"]
 
         # The session stays usable after these paths.

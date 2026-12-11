@@ -81,12 +81,12 @@ class FilesService:
         if path == PurePosixPath("."):
             return ""
         if any(len(part) > 255 for part in path.parts):
-            raise ValidationError("A path component is too long")
+            raise ValidationError("路径片段过长")
         return path.as_posix()
 
     def owner_root(self, owner_id: str) -> Path:
         if not owner_id or not _OWNER_PATTERN.fullmatch(owner_id) or owner_id in {".", ".."}:
-            raise ValidationError("Invalid user id")
+            raise ValidationError("无效的用户 ID")
         base = Path(get_settings().storage_dir).expanduser()
         base.mkdir(parents=True, exist_ok=True)
         base = base.resolve()
@@ -97,7 +97,7 @@ class FilesService:
         try:
             root.resolve().relative_to(base)
         except (OSError, ValueError) as exc:
-            raise ValidationError("Invalid user storage path") from exc
+            raise ValidationError("无效的用户存储路径") from exc
         return root.resolve()
 
     def _target(self, root: Path, path: str) -> Path:
@@ -228,6 +228,49 @@ class FilesService:
             await self.db.delete(row)
         await self.db.commit()
 
+    # ------------------------------------------------------- agent-side writes
+
+    @staticmethod
+    def invalidate_owner(owner_id: str) -> None:
+        """Force the next ``ensure_owner`` to rescan this owner's root."""
+
+        _SCANNED.discard((id(asyncio.get_running_loop()), owner_id))
+
+    @staticmethod
+    def invalidate_all() -> None:
+        _SCANNED.clear()
+
+    @classmethod
+    async def note_workspace_write(cls, actor: UserContext) -> None:
+        """Agent wrote into the owner's root; reconcile metadata on next read."""
+
+        cls.invalidate_owner(actor.user_id)
+
+    @classmethod
+    async def note_workspace_delete(cls, actor: UserContext) -> None:
+        """Agent removed files from the owner's root; reconcile on next read."""
+
+        cls.invalidate_owner(actor.user_id)
+
+    async def assert_workspace_quota(
+        self,
+        actor: UserContext,
+        relative_path: str,
+        new_size: int,
+        old_size: int = 0,
+    ) -> None:
+        """Raise when an agent write would push the owner over their quota."""
+
+        await self.ensure_owner(actor.user_id)
+        used = await self.repo.sum_file_sizes(actor.user_id)
+        used += await self.executions.sum_artifact_size(actor.user_id)
+        limit = await self._quota_limit(actor.user_id)
+        if used - old_size + max(new_size, 0) > limit:
+            raise PayloadTooLargeError(
+                "存储配额已超出；"
+                f"{relative_path or '文件'} 无法放入剩余可用空间"
+            )
+
     # ------------------------------------------------------------ authorization
 
     async def _resolve_owner(
@@ -301,7 +344,7 @@ class FilesService:
         needed = set(codes)
         if effective.isdisjoint(needed):
             raise PermissionDeniedError(
-                "Missing directory permission: " + ", ".join(sorted(needed))
+                "缺少目录权限：" + ", ".join(sorted(needed))
             )
 
     async def _audit(
@@ -333,9 +376,9 @@ class FilesService:
         self._target(root, relative)
         row = await self.repo.get_entry(owner, relative)
         if row is None:
-            raise NotFoundError("Path not found")
+            raise NotFoundError("路径不存在")
         if row.kind != KIND_DIR:
-            raise ValidationError("Path is not a directory")
+            raise ValidationError("路径不是目录")
         await self._require(actor, owner, relative, ("READ",))
         children = await self.repo.list_children(owner, row.id)
         return FileListingOut(
@@ -350,16 +393,16 @@ class FilesService:
     ) -> Path:
         relative = self.normalize_path(path)
         if relative == "":
-            raise ValidationError("A file path is required")
+            raise ValidationError("文件路径不能为空")
         owner = await self._resolve_owner(actor, relative, owner_id)
         await self.ensure_owner(owner)
         root = self.owner_root(owner)
         target = self._target(root, relative)
         row = await self.repo.get_entry(owner, relative)
         if row is None or row.kind != KIND_FILE:
-            raise NotFoundError("File not found")
+            raise NotFoundError("文件不存在")
         if not target.is_file():
-            raise NotFoundError("File not found")
+            raise NotFoundError("文件不存在")
         await self._require(actor, owner, _parent_path(relative), ("READ", "DOWNLOAD"))
         return target
 
@@ -374,7 +417,7 @@ class FilesService:
     ) -> FileEntryOut:
         relative = self.normalize_path(path)
         if relative == "":
-            raise ValidationError("A directory path is required")
+            raise ValidationError("目录路径不能为空")
         owner = await self._resolve_owner(actor, relative, owner_id)
         await self.ensure_owner(owner)
         root = self.owner_root(owner)
@@ -382,9 +425,9 @@ class FilesService:
         parent_path = _parent_path(relative)
         parent = await self.repo.get_entry(owner, parent_path)
         if parent is None or parent.kind != KIND_DIR:
-            raise NotFoundError("Parent directory not found")
+            raise NotFoundError("父目录不存在")
         if entry.exists() or entry.is_symlink() or await self.repo.get_entry(owner, relative):
-            raise ConflictError("Path already exists")
+            raise ConflictError("路径已存在")
         await self._require(actor, owner, parent_path, ("CREATE",))
 
         entry.mkdir()
@@ -417,20 +460,20 @@ class FilesService:
     ) -> FileEntryOut:
         relative = self.normalize_path(path)
         if relative == "":
-            raise ValidationError("An upload path is required")
+            raise ValidationError("上传路径不能为空")
         owner = await self._resolve_owner(actor, relative, owner_id)
         await self.ensure_owner(owner)
         root = self.owner_root(owner)
         entry = self._entry(root, relative)
         if entry.is_symlink():
-            raise ValidationError("Upload target cannot be a symbolic link")
+            raise ValidationError("上传目标不能是符号链接")
         if entry.exists() and entry.is_dir():
-            raise ValidationError("Upload path is a directory")
+            raise ValidationError("上传路径是目录")
 
         parent_path = _parent_path(relative)
         parent = await self.repo.get_entry(owner, parent_path)
         if parent is None or parent.kind != KIND_DIR:
-            raise NotFoundError("Parent directory not found")
+            raise NotFoundError("父目录不存在")
         existing = await self.repo.get_entry(owner, relative)
         needed = ("WRITE",) if existing is not None else ("CREATE",)
         await self._require(actor, owner, parent_path, needed)
@@ -449,7 +492,7 @@ class FilesService:
                     total += len(chunk)
                     if total > max_bytes:
                         raise PayloadTooLargeError(
-                            f"File exceeds the {get_settings().max_upload_mb} MB limit"
+                            f"文件超过 {get_settings().max_upload_mb} MB 上限"
                         )
                     stream.write(chunk)
 
@@ -458,7 +501,7 @@ class FilesService:
                 await self.db.rollback()
                 parent = await self.repo.get_entry(owner, parent_path)
                 if parent is None or parent.kind != KIND_DIR:
-                    raise NotFoundError("Parent directory not found")
+                    raise NotFoundError("父目录不存在")
                 existing = await self.repo.get_entry(owner, relative)
                 needs_write = existing is not None or entry.exists()
                 await self._require(
@@ -473,7 +516,7 @@ class FilesService:
                 limit = await self._quota_limit(owner)
                 if used + total - previous > limit:
                     raise PayloadTooLargeError(
-                        "Storage quota exceeded; remove files before uploading"
+                        "存储配额已超出；请先删除文件再上传"
                     )
 
                 os.replace(tmp_name, entry)
@@ -522,23 +565,23 @@ class FilesService:
         source = self.normalize_path(path)
         destination = self.normalize_path(new_path)
         if source == "" or destination == "":
-            raise ValidationError("Source and destination paths are required")
+            raise ValidationError("源路径和目标路径不能为空")
         owner = await self._resolve_owner(actor, source, owner_id)
         await self.ensure_owner(owner)
         root = self.owner_root(owner)
         row = await self.repo.get_entry(owner, source)
         if row is None:
-            raise NotFoundError("File not found")
+            raise NotFoundError("文件不存在")
         if row.kind == KIND_DIR and (
             destination == source or destination.startswith(f"{source}/")
         ):
-            raise ValidationError("A directory cannot be moved into itself")
+            raise ValidationError("目录不能移动到自身内部")
 
         source_parent = _parent_path(source)
         destination_parent = _parent_path(destination)
         parent_row = await self.repo.get_entry(owner, destination_parent)
         if parent_row is None or parent_row.kind != KIND_DIR:
-            raise NotFoundError("Destination directory not found")
+            raise NotFoundError("目标目录不存在")
         await self._require(actor, owner, source_parent, ("WRITE",))
         await self._require(actor, owner, destination_parent, ("WRITE",))
 
@@ -549,7 +592,7 @@ class FilesService:
             or destination_path.exists()
             or destination_path.is_symlink()
         ):
-            raise ConflictError("Destination already exists")
+            raise ConflictError("目标已存在")
 
         os.rename(source_path, destination_path)
         for item in await self.repo.list_subtree(owner, source):
@@ -576,31 +619,31 @@ class FilesService:
     ) -> None:
         relative = self.normalize_path(path)
         if relative == "":
-            raise ValidationError("A file path is required")
+            raise ValidationError("文件路径不能为空")
         owner = await self._resolve_owner(actor, relative, owner_id)
         await self.ensure_owner(owner)
         root = self.owner_root(owner)
         entry = self._entry(root, relative)
         row = await self.repo.get_entry(owner, relative)
         if row is None:
-            raise NotFoundError("File not found")
+            raise NotFoundError("文件不存在")
         parent_path = _parent_path(relative)
         await self._require(actor, owner, parent_path, ("DELETE",))
 
         if row.kind == KIND_DIR:
             if entry.is_symlink():
-                raise ValidationError("Path cannot be a symbolic link")
+                raise ValidationError("路径不能是符号链接")
             if not entry.is_dir():
-                raise NotFoundError("Directory not found")
+                raise NotFoundError("目录不存在")
             if any(entry.iterdir()):
-                raise ConflictError("Directory is not empty")
+                raise ConflictError("目录不为空")
             entry.rmdir()
             await self.repo.delete_permissions_for_directory(row.id)
         else:
             if entry.is_symlink():
-                raise ValidationError("Path cannot be a symbolic link")
+                raise ValidationError("路径不能是符号链接")
             if not entry.is_file():
-                raise NotFoundError("File not found")
+                raise NotFoundError("文件不存在")
             entry.unlink()
         await self.db.delete(row)
         await self._audit(
@@ -663,9 +706,9 @@ class FilesService:
     ) -> FileMetadata:
         directory = await self.repo.get_entry_by_id(directory_id)
         if directory is None or directory.kind != KIND_DIR:
-            raise NotFoundError("Directory not found")
+            raise NotFoundError("目录不存在")
         if require_owner and directory.owner_id != actor.user_id:
-            raise PermissionDeniedError("Only the directory owner can manage permissions")
+            raise PermissionDeniedError("只有目录所有者才能管理权限")
         return directory
 
     async def list_permissions(
@@ -682,11 +725,11 @@ class FilesService:
             actor, directory_id, require_owner=True
         )
         if payload.grantee_id == directory.owner_id:
-            raise ValidationError("The owner already has full access")
+            raise ValidationError("所有者已拥有全部权限")
         if not payload.allow and not payload.deny:
-            raise ValidationError("At least one permission must be granted or denied")
+            raise ValidationError("至少需要授予或拒绝一项权限")
         if await self.db.get(User, payload.grantee_id) is None:
-            raise NotFoundError("Grantee not found")
+            raise NotFoundError("被授权用户不存在")
 
         grant = await self.repo.get_permission(directory_id, payload.grantee_id)
         if grant is None:
@@ -729,7 +772,7 @@ class FilesService:
         )
         grant = await self.repo.get_permission(directory_id, grantee_id)
         if grant is None:
-            raise NotFoundError("Permission not found")
+            raise NotFoundError("权限不存在")
         await self.repo.delete_permission(grant)
         await self._audit(
             actor,

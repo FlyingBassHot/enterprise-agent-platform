@@ -130,22 +130,22 @@ async def test_workspace_declares_only_attached_artifacts(
 async def test_workspace_rejects_other_users(
     client: AsyncClient, admin: dict[str, str], db: AsyncSession
 ) -> None:
-    username = f"viewer_{uuid.uuid4().hex[:8]}"
+    username = f"user_{uuid.uuid4().hex[:8]}"
     created = await client.post(
         f"{API}/users",
         headers=admin,
-        json={"username": username, "password": "viewer-pass-123", "role_names": ["viewer"]},
+        json={"username": username, "password": "user-pass-123", "role_names": ["user"]},
     )
     assert created.status_code == 201, created.text
     permissions = PermissionService(db)
     user = await permissions.repo.get_user_by_username(username)
     assert user is not None
-    viewer = await permissions.load_context(user.id)
+    member = await permissions.load_context(user.id)
     owner = await _admin_actor(db)
     execution_id = await _execution_row(db, owner, [])
 
     with pytest.raises(PermissionDeniedError):
-        await ArtifactWorkspace(db).open(execution_id=execution_id, user=viewer)
+        await ArtifactWorkspace(db).open(execution_id=execution_id, user=member)
 
 
 async def test_workspace_enforces_read_cap(
@@ -159,7 +159,7 @@ async def test_workspace_enforces_read_cap(
     execution_id = await _execution_row(db, actor, [artifact_id])
 
     monkeypatch.setattr(get_settings(), "environment_max_resource_bytes", 100)
-    with pytest.raises(ValidationError, match="read limit"):
+    with pytest.raises(ValidationError, match="读取限制"):
         await ArtifactWorkspace(db).read(
             execution_id=execution_id, user=actor, resource_id=artifact_id
         )

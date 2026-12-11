@@ -20,7 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
-from app.core.contracts import AgentSnapshot, UserContext
+from app.core.contracts import AgentSnapshot, UserContext, apply_model_override
 from app.modules.agent.models import Agent, AgentVersion
 from app.modules.execution.models import AgentExecution
 from app.modules.knowledge.models import KnowledgeBase
@@ -109,22 +109,22 @@ _PLAN: dict[str, _Plan] = {
     "runtime.browser": _Plan(
         version="1.1.0",
         dependencies=("binary.chromium", "binary.chromedriver", "settings.browser_enabled"),
-        required_permissions=("tools:execute",),
+        required_permissions=(),
         approval_policy="user_approval",
     ),
     "runtime.code_sandbox": _Plan(
         version="1.1.0",
         dependencies=("binary.docker", "settings.sandbox_enabled"),
-        required_permissions=("tools:execute",),
+        required_permissions=(),
         approval_policy="user_approval",
     ),
     "runtime.web_search": _Plan(
         dependencies=("settings.search_url",),
-        required_permissions=("tools:execute",),
+        required_permissions=(),
     ),
     "runtime.web_fetch": _Plan(
         dependencies=("settings.web_fetch_allowed_hosts",),
-        required_permissions=("tools:execute",),
+        required_permissions=(),
     ),
     "knowledge.retrieval": _Plan(
         dependencies=("knowledge.repository", "agent.retrieval_enabled"),
@@ -132,7 +132,7 @@ _PLAN: dict[str, _Plan] = {
     ),
     "workspace.current": _Plan(
         dependencies=("execution.workspace",),
-        required_permissions=("tools:execute",),
+        required_permissions=(),
     ),
     "model.tool_calling": _Plan(
         dependencies=("model.config", "model.provider", "model.supports_tools"),
@@ -142,13 +142,17 @@ _PLAN: dict[str, _Plan] = {
         dependencies=("model.config",),
         required_permissions=("models:read",),
     ),
+    "model.current": _Plan(
+        dependencies=("model.config", "model.provider"),
+        required_permissions=("models:read",),
+    ),
     "memory.long_term": _Plan(dependencies=("memory.store",)),
 }
 
 _PLAN_BY_PREFIX: dict[str, _Plan] = {
     "tool": _Plan(
         dependencies=("tool.registry",),
-        required_permissions=("tools:execute",),
+        required_permissions=(),
         approval_policy="runtime_policy",
     ),
     "skill": _Plan(
@@ -161,7 +165,7 @@ _PLAN_BY_PREFIX: dict[str, _Plan] = {
     ),
     "workspace": _Plan(
         dependencies=("execution.workspace",),
-        required_permissions=("tools:execute",),
+        required_permissions=(),
     ),
     "model": _Plan(
         dependencies=("model.config",),
@@ -473,36 +477,45 @@ class KnowledgeCapabilityProvider:
     category = CapabilityCategory.KNOWLEDGE
 
     async def resolve(self, ctx: CapabilityContext) -> list[CapabilityDescriptor]:
-        ids = list(ctx.agent.knowledge_base_ids) if ctx.agent else []
-        rows = []
-        if ids:
-            result = await ctx.db.scalars(
-                select(KnowledgeBase).where(KnowledgeBase.id.in_(ids))
+        """Describe keyword-only retrieval availability without old bindings.
+
+        The runtime always resolves the authenticated user's personal library;
+        legacy snapshot ids are neither authority nor metadata.  Never return
+        knowledge-base names/ids here: this descriptor may be shown to a model.
+        """
+
+        agent = ctx.agent
+        enabled = bool(agent and agent.retrieval_enabled)
+        personal = await ctx.db.scalar(
+            select(KnowledgeBase.id)
+            .where(
+                KnowledgeBase.owner_id == ctx.user.user_id,
+                KnowledgeBase.is_personal.is_(True),
+                KnowledgeBase.status == "active",
             )
-            rows = [row for row in result.all() if row.status == "active"]
-        available = bool(ids) and bool(rows) and bool(ctx.agent and ctx.agent.retrieval_enabled)
+            .limit(1)
+        )
         reason = ""
-        if not ids:
-            reason = "当前 Agent 未绑定知识库。"
-        elif not rows:
-            reason = "绑定知识库不存在或未启用。"
-        elif ctx.agent and not ctx.agent.retrieval_enabled:
+        if agent is None:
+            reason = "当前执行没有 Agent 快照。"
+        elif not enabled:
             reason = "当前 Agent 已关闭知识检索。"
         return [
             _descriptor(
                 id="knowledge.retrieval",
                 category=self.category,
                 title="知识库检索",
-                description="从当前 Agent 绑定的知识库检索片段并注入引用。",
-                status=_status(available),
+                description="从当前认证用户的个人知识库检索片段并注入 [K#] 引用。",
+                status=_status(enabled),
                 scope="agent",
                 constraints={
-                    "knowledge_bases": [row.name for row in rows],
-                    "top_k": ctx.agent.retrieval_top_k if ctx.agent else 0,
+                    # Boolean only: never leak another owner's base name/id.
+                    "personal_library": bool(personal),
+                    "top_k": agent.retrieval_top_k if agent else 0,
                 },
                 reason=reason,
-                usage="直接提问；运行时自动检索并生成引用。",
-                source="agent_snapshot+knowledge_repository",
+                usage="直接提问；运行时按认证用户动态检索个人库并生成引用。",
+                source="agent_snapshot+personal_knowledge_repository",
             )
         ]
 
@@ -534,9 +547,20 @@ class ModelCapabilityProvider:
         config_id = ctx.agent.model.config_id if ctx.agent else None
         config = await ctx.db.get(ModelConfig, config_id) if config_id else None
         if config is None:
-            reason = "当前 Agent 没有可解析的模型配置。"
+            reason = "当前执行没有可解析的模型配置。"
             probe = "model_config+model_provider+supports_tools"
             return [
+                _descriptor(
+                    id="model.current",
+                    category=self.category,
+                    title="当前模型",
+                    description="本次执行实际调用的模型配置与供应商。",
+                    status=CapabilityStatus.UNAVAILABLE,
+                    reason=reason,
+                    usage="由管理员配置模型 Provider。",
+                    source="execution_model",
+                    health=_health(CapabilityStatus.UNAVAILABLE, probe, reason),
+                ),
                 _descriptor(
                     id="model.runtime",
                     category=self.category,
@@ -544,7 +568,7 @@ class ModelCapabilityProvider:
                     status=CapabilityStatus.UNAVAILABLE,
                     reason=reason,
                     usage="由管理员配置模型 Provider。",
-                    source="agent_snapshot",
+                    source="execution_model",
                     health=_health(CapabilityStatus.UNAVAILABLE, probe, reason),
                 ),
                 _descriptor(
@@ -555,7 +579,7 @@ class ModelCapabilityProvider:
                     status=CapabilityStatus.UNAVAILABLE,
                     reason=reason,
                     usage="由管理员配置支持工具调用的模型。",
-                    source="agent_snapshot",
+                    source="execution_model",
                     health=_health(CapabilityStatus.UNAVAILABLE, probe, reason),
                 ),
             ]
@@ -570,6 +594,29 @@ class ModelCapabilityProvider:
         reason = "" if available else "模型配置或 Provider 未启用，或模型不支持工具调用。"
         return [
             _descriptor(
+                id="model.current",
+                category=self.category,
+                title="当前模型",
+                description="本次执行实际调用的模型配置与供应商。",
+                status=_status(available),
+                constraints={
+                    "config_id": config.id,
+                    "model": config.model_name,
+                    "provider": provider.name if provider else "",
+                    "provider_type": provider.provider_type if provider else "",
+                    "context_window": capabilities.get("context_window"),
+                    "supports_tools": bool(capabilities.get("supports_tools", True)),
+                },
+                reason=reason,
+                usage="每次执行按用户选择的模型配置解析；未选择时使用 Agent 默认模型。",
+                source="execution_model+model_repository",
+                health=_health(
+                    _status(available),
+                    "model_config+model_provider",
+                    reason or "模型配置与 Provider 均可用。",
+                ),
+            ),
+            _descriptor(
                 id="model.tool_calling",
                 category=self.category,
                 title="模型工具调用",
@@ -582,13 +629,13 @@ class ModelCapabilityProvider:
                 },
                 reason=reason,
                 usage="运行时自动使用。",
-                source="agent_snapshot+model_repository",
+                source="execution_model+model_repository",
                 health=_health(
                     _status(available),
                     "model_config+model_provider+supports_tools",
                     reason or "模型配置与 Provider 均可用，且支持工具调用。",
                 ),
-            )
+            ),
         ]
 
 
@@ -635,7 +682,13 @@ async def _load_snapshot(
         if execution is not None:
             version = await db.get(AgentVersion, execution.agent_version_id)
             if version is not None:
-                return AgentSnapshot.model_validate(version.snapshot)
+                snapshot = AgentSnapshot.model_validate(version.snapshot)
+                # Capabilities describe the model this execution actually
+                # runs, not the model pinned on the Agent version.
+                return apply_model_override(
+                    snapshot,
+                    (execution.input_payload or {}).get("model_config_id"),
+                )
             agent_id = agent_id or execution.agent_id
     if agent_id:
         agent = await db.get(Agent, agent_id)
@@ -647,7 +700,13 @@ async def _load_snapshot(
 
 
 def _matches(query: str, item: CapabilityDescriptor) -> bool:
-    terms = [term for term in query.casefold().split() if term]
+    terms: list[str] = []
+    for token in query.casefold().split():
+        terms.append(token)
+        # Chinese queries usually have no spaces; two-character bigrams keep
+        # keyword filtering useful without matching on single characters.
+        if len(token) > 2 and any("\u4e00" <= ch <= "\u9fff" for ch in token):
+            terms.extend(token[index : index + 2] for index in range(len(token) - 1))
     haystack = " ".join(
         [item.id, item.title, item.description, item.reason, item.usage, str(item.constraints)]
     ).casefold()

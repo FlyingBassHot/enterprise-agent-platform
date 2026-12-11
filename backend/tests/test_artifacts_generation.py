@@ -839,7 +839,7 @@ def test_xlsx_rejects_external_data_formulas() -> None:
         '=IMAGE("https://example.com/x.png")',
         '=INDIRECT("A1")',
     ):
-        with pytest.raises(ValueError, match="disabled"):
+        with pytest.raises(ValueError, match="禁用"):
             generate_artifact(
                 "xlsx",
                 {

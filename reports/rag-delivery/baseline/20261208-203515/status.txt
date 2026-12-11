@@ -1,0 +1,16 @@
+ M README.md
+ M backend/app/core/contracts.py
+ M backend/app/core/enums.py
+ M backend/app/infrastructure/model_gateway/openai_compatible.py
+ M backend/app/modules/capability/service.py
+ M backend/app/modules/execution/service.py
+ M backend/app/modules/model/router.py
+ M backend/app/modules/model/schemas.py
+ M backend/app/modules/model/service.py
+ M backend/tests/test_capabilities.py
+ M backend/tests/test_models.py
+ M frontend/src/api/platform.ts
+ M frontend/src/types/api.ts
+ M frontend/src/views/model/ModelView.vue
+?? reports/
+?? "\347\237\245\350\257\206\345\272\223\346\224\271\350\277\233\347\255\226\345\210\222\344\271\246.md"

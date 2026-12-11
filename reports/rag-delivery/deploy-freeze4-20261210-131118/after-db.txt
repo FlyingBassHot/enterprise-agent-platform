@@ -1,0 +1,6 @@
+user perms: ['approvals:read', 'approvals:write']
+admin perms: ['approvals:override', 'approvals:read', 'approvals:read_all', 'approvals:write']
+pending: []
+approval actions in audit: 0
+c5eb1fdf: [('rejected', '78c6c8f8-47e2-4a92-a9ec-acca7a1866da', '2026-12-10 05:12:39.279143')]
+exec 1a2bc2f8: [('cancelled',)]

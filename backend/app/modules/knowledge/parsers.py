@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 import shutil
 import subprocess
@@ -9,6 +10,7 @@ import tempfile
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from glob import glob
+from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -27,6 +29,27 @@ _MIME_TO_KIND = {
     "application/vnd.oasis.opendocument.text": "odt",
     "application/vnd.oasis.opendocument.spreadsheet": "ods",
     "application/vnd.oasis.opendocument.presentation": "odp",
+    "application/json": "json",
+    "text/html": "html",
+    "application/xhtml+xml": "html",
+    "application/xml": "xml",
+    "text/xml": "xml",
+    "application/yaml": "yaml",
+    "text/yaml": "yaml",
+    "application/x-yaml": "yaml",
+    "text/x-python": "py",
+    "application/javascript": "js",
+    "text/javascript": "js",
+    "application/typescript": "ts",
+    "text/x-java": "java",
+    "text/x-go": "go",
+    "text/x-rust": "rs",
+    "text/x-c": "c",
+    "text/x-c++": "cpp",
+    "application/sql": "sql",
+    "text/x-sh": "sh",
+    "text/css": "css",
+    "application/toml": "toml",
     "application/rtf": "rtf",
     "application/x-rtf": "rtf",
     "text/rtf": "rtf",
@@ -60,6 +83,37 @@ _EXT_TO_KIND = {
     ".md": "md",
     ".markdown": "md",
     ".csv": "csv",
+    ".json": "json",
+    ".html": "html",
+    ".htm": "html",
+    ".xhtml": "html",
+    ".xml": "xml",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".py": "py",
+    ".js": "js",
+    ".mjs": "js",
+    ".cjs": "js",
+    ".ts": "ts",
+    ".tsx": "ts",
+    ".jsx": "js",
+    ".java": "java",
+    ".go": "go",
+    ".rs": "rs",
+    ".cs": "cs",
+    ".cpp": "cpp",
+    ".cc": "cpp",
+    ".c": "c",
+    ".h": "h",
+    ".hpp": "cpp",
+    ".sql": "sql",
+    ".sh": "sh",
+    ".bash": "sh",
+    ".css": "css",
+    ".toml": "toml",
+    ".ini": "ini",
+    ".cfg": "ini",
+    ".log": "log",
     ".png": "png",
     ".jpg": "jpg",
     ".jpeg": "jpg",
@@ -69,6 +123,10 @@ _EXT_TO_KIND = {
     ".tiff": "tiff",
 }
 
+PARSER_VERSION = "2"
+_CODE_KINDS = frozenset(
+    {"py", "js", "ts", "java", "go", "rs", "cs", "cpp", "c", "h", "sql", "sh", "css", "toml", "ini"}
+)
 _MAX_SHEET_ROWS = 5000
 _MAX_CELL_CHARS = 2000
 
@@ -126,7 +184,7 @@ def detect_kind(filename: str, content_type: str | None = None) -> str:
     if kind:
         return kind
     raise UnsupportedDocumentTypeError(
-        f"Unsupported document type: {suffix or content_type or 'unknown'}"
+        f"不支持的文档类型：{suffix or content_type or '未知'}"
     )
 
 
@@ -136,7 +194,7 @@ def _decode_text(data: bytes) -> str:
             return data.decode(encoding)
         except UnicodeDecodeError:
             continue
-    raise DocumentParseError("Document text is not valid UTF-8 or Latin-1")
+    raise DocumentParseError("文档文本不是合法的 UTF-8 或 Latin-1 编码")
 
 
 def _section_text(sections: list[ParsedSection]) -> str:
@@ -147,8 +205,8 @@ def _soffice_binary() -> str:
     binary = shutil.which("soffice") or shutil.which("libreoffice")
     if not binary:
         raise DocumentParseError(
-            "LibreOffice (soffice) is required to read this format; install it "
-            "or convert the file to PDF, DOCX or XLSX first"
+            "读取该格式需要 LibreOffice（soffice）；请先安装，"
+            "或先将文件转换为 PDF、DOCX 或 XLSX"
         )
     return binary
 
@@ -170,8 +228,8 @@ def _validate_source_signature(kind: str, data: bytes) -> None:
     accepted = _VALID_SIGNATURES.get(kind)
     if accepted and not any(_looks_like_signature(data, item) for item in accepted):
         raise DocumentParseError(
-            f"File does not look like a valid {kind.upper()} document; "
-            "export it to PDF, DOCX, XLSX or PPTX and retry"
+            f"文件看起来不是有效的 {kind.upper()} 文档；"
+            "请导出为 PDF、DOCX、XLSX 或 PPTX 后重试"
         )
 
 
@@ -208,18 +266,18 @@ def _convert_with_soffice(data: bytes, source_suffix: str, target: str) -> bytes
             )
         except subprocess.TimeoutExpired as exc:
             raise DocumentParseError(
-                f"LibreOffice timed out after {_SOFFICE_TIMEOUT_SECONDS}s converting "
-                f"{source_suffix} to {target}; reduce the file size or convert it manually"
+                f"LibreOffice 转换超时：{_SOFFICE_TIMEOUT_SECONDS} 秒内未能将 "
+                f"{source_suffix} 转换为 {target}；请减小文件体积或手动转换"
             ) from exc
         except OSError as exc:
-            raise DocumentParseError(f"Failed to run LibreOffice: {exc}") from exc
+            raise DocumentParseError(f"运行 LibreOffice 失败：{exc}") from exc
         converted = output_dir / f"source.{target}"
         if completed.returncode != 0 or not converted.is_file():
             raw_detail = completed.stderr or completed.stdout or b""
             detail = raw_detail.decode("utf-8", "replace").strip()[-300:]
             raise DocumentParseError(
-                f"LibreOffice could not convert {source_suffix} to {target}; "
-                "the file may be corrupt or password-protected"
+                f"LibreOffice 无法将 {source_suffix} 转换为 {target}；"
+                "文件可能已损坏或受密码保护"
                 + (f" ({detail})" if detail else "")
             )
         return converted.read_bytes()
@@ -236,8 +294,8 @@ def _parse_converted(kind: str, data: bytes) -> ParsedDocument:
         parsed = _parse_pdf(converted)
     if not parsed.text.strip():
         raise DocumentParseError(
-            f"No extractable text from {kind.upper()}; the file may be corrupt, "
-            "encrypted or contain only images"
+            f"无法从 {kind.upper()} 中提取文本；文件可能已损坏、"
+            "已加密或只包含图片"
         )
     if kind in _PRESENTATION_KINDS:
         sections = [
@@ -331,25 +389,25 @@ def _parse_image(data: bytes, kind: str) -> ParsedDocument:
 
     settings = get_settings()
     if not settings.ocr_enabled:
-        raise DocumentParseError("Image OCR is disabled (APP_OCR_ENABLED=false)")
+        raise DocumentParseError("图像 OCR 已禁用（APP_OCR_ENABLED=false）")
     tesseract = shutil.which("tesseract")
     if not tesseract:
         raise DocumentParseError(
-            "Image OCR requires the tesseract binary; install it or convert the "
-            "image to text first"
+            "图像 OCR 需要 tesseract 可执行文件；请安装它，"
+            "或先将图片转换为文本"
         )
     try:
         image = Image.open(io.BytesIO(data))
         image = ImageOps.exif_transpose(image).convert("RGB")
     except Exception as exc:  # noqa: BLE001 - Pillow raises multiple decoder errors
-        raise DocumentParseError(f"Failed to read {kind.upper()} image: {exc}") from exc
+        raise DocumentParseError(f"读取 {kind.upper()} 图片失败：{exc}") from exc
     width, height = image.size
     if width < 8 or height < 8:
-        raise DocumentParseError("Image is too small for OCR")
+        raise DocumentParseError("图片太小，无法进行 OCR")
     # Bound OCR work; very large uploads are accepted by storage but not OCR.
     if width * height > 40_000_000:
         raise DocumentParseError(
-            f"Image is too large for OCR ({width}x{height}); resize it below 40MP"
+            f"图片太大，无法进行 OCR（{width}x{height}）；请将其缩小到 40MP 以下"
         )
     with tempfile.TemporaryDirectory(prefix="agent-image-ocr-") as tmp:
         source = Path(tmp) / "source.png"
@@ -370,17 +428,17 @@ def _parse_image(data: bytes, kind: str) -> ParsedDocument:
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            raise DocumentParseError("Image OCR timed out") from exc
+            raise DocumentParseError("图像 OCR 超时") from exc
         except OSError as exc:
-            raise DocumentParseError(f"Failed to run image OCR: {exc}") from exc
+            raise DocumentParseError(f"运行图像 OCR 失败：{exc}") from exc
     if completed.returncode != 0:
         detail = completed.stderr.decode("utf-8", "replace").strip()[-300:]
         raise DocumentParseError(
-            "Image OCR failed" + (f": {detail}" if detail else "")
+            "图像 OCR 失败" + (f"：{detail}" if detail else "")
         )
     text = completed.stdout.decode("utf-8", errors="replace").strip()
     if not text:
-        raise DocumentParseError("No text was recognized in the image")
+        raise DocumentParseError("图片中未识别出文本")
     section = ParsedSection(
         text=text,
         metadata={"image": True, "ocr": True, "width": width, "height": height},
@@ -404,12 +462,12 @@ def _parse_pdf(data: bytes) -> ParsedDocument:
     try:
         reader = PdfReader(io.BytesIO(data))
         if reader.is_encrypted:
-            raise DocumentParseError("Encrypted PDF documents are not supported")
+            raise DocumentParseError("不支持加密的 PDF 文档")
         page_count = len(reader.pages)
         max_pages = get_settings().knowledge_max_pages
         if page_count > max_pages:
             raise DocumentParseError(
-                f"PDF has {page_count} pages which exceeds the {max_pages} page limit"
+                f"PDF 共 {page_count} 页，超出 {max_pages} 页的上限"
             )
         sections = []
         for number, page in enumerate(reader.pages, start=1):
@@ -418,7 +476,7 @@ def _parse_pdf(data: bytes) -> ParsedDocument:
     except DocumentParseError:
         raise
     except Exception as exc:  # noqa: BLE001 - third-party parsers raise many types
-        raise DocumentParseError(f"Failed to parse PDF: {exc}") from exc
+        raise DocumentParseError(f"解析 PDF 失败：{exc}") from exc
     metadata: dict[str, Any] = {"parser": "pdf", "pages": page_count}
     if not any(section.text.strip() for section in sections):
         ocr_sections = _ocr_pdf(data, page_count)
@@ -443,37 +501,70 @@ def _flush_docx_section(
     text_parts.clear()
 
 
+def _docx_table_markdown(table: Any) -> str:
+    rows: list[list[str]] = []
+    for row in table.rows:
+        cells = [(cell.text or "").strip().replace("\n", " ") for cell in row.cells]
+        if any(cells):
+            rows.append(cells)
+    if not rows:
+        return ""
+    width = max(len(row) for row in rows)
+    lines: list[str] = []
+    for index, row in enumerate(rows):
+        padded = row + [""] * (width - len(row))
+        lines.append("| " + " | ".join(padded) + " |")
+        if index == 0 and len(rows) > 1:
+            lines.append("| " + " | ".join("---" for _cell in padded) + " |")
+    return "\n".join(lines)
+
+
 def _parse_docx(data: bytes) -> ParsedDocument:
     import docx
 
     try:
         document = docx.Document(io.BytesIO(data))
     except Exception as exc:  # noqa: BLE001
-        raise DocumentParseError(f"Failed to parse DOCX: {exc}") from exc
+        raise DocumentParseError(f"解析 DOCX 失败：{exc}") from exc
     sections: list[ParsedSection] = []
     parts: list[str] = []
     current: str | None = None
-    for paragraph in document.paragraphs:
-        text = (paragraph.text or "").strip()
+    table_index = 0
+
+    def _table(table: Any) -> None:
+        nonlocal table_index
+        rendered = _docx_table_markdown(table)
+        if not rendered:
+            return
+        _flush_docx_section(parts, current, sections)
+        table_index += 1
+        metadata: dict[str, Any] = {"table": table_index}
+        if current:
+            metadata["section"] = current
+        sections.append(ParsedSection(text=rendered, metadata=metadata))
+
+    try:
+        body = list(document.iter_inner_content())
+    except AttributeError:  # pragma: no cover - older python-docx
+        body = [*document.paragraphs, *document.tables]
+    for item in body:
+        if hasattr(item, "rows"):
+            _table(item)
+            continue
+        text = (item.text or "").strip()
         if not text:
             continue
-        style_name = (getattr(paragraph.style, "name", "") or "").lower()
+        style_name = (getattr(item.style, "name", "") or "").lower()
         is_heading = style_name.startswith(("heading", "title")) or text.startswith("#")
         if is_heading:
             _flush_docx_section(parts, current, sections)
             current = text.lstrip("#").strip() or None
         parts.append(text)
-    for table in document.tables:
-        for row in table.rows:
-            cells = [(cell.text or "").strip() for cell in row.cells]
-            text = " | ".join(cell for cell in cells if cell)
-            if text:
-                parts.append(text)
     _flush_docx_section(parts, current, sections)
     return ParsedDocument(
         text=_section_text(sections),
         sections=sections,
-        metadata={"parser": "docx", "sections": len(sections)},
+        metadata={"parser": "docx", "sections": len(sections), "tables": table_index},
     )
 
 
@@ -486,6 +577,20 @@ def _cell_text(value: Any) -> str:
     return text[:_MAX_CELL_CHARS]
 
 
+def _markdown_cell(value: Any) -> str:
+    """Single table-cell text: no row breaks, literal pipes escaped."""
+
+    text = _cell_text(value)
+    if not text:
+        return ""
+    text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _markdown_row(cells: list[str]) -> str:
+    return "| " + " | ".join(cells) + " |"
+
+
 def _parse_xlsx(data: bytes) -> ParsedDocument:
     from openpyxl import load_workbook
 
@@ -494,20 +599,31 @@ def _parse_xlsx(data: bytes) -> ParsedDocument:
             io.BytesIO(data), read_only=True, data_only=True, keep_vba=False
         )
     except Exception as exc:  # noqa: BLE001
-        raise DocumentParseError(f"Failed to parse spreadsheet: {exc}") from exc
+        raise DocumentParseError(f"解析表格失败：{exc}") from exc
     sections: list[ParsedSection] = []
     sheet_names: list[str] = []
     try:
         for worksheet in workbook.worksheets:
             sheet_names.append(worksheet.title)
-            lines: list[str] = []
+            rows: list[list[str]] = []
             for row_number, row in enumerate(worksheet.iter_rows(values_only=True), start=1):
                 if row_number > _MAX_SHEET_ROWS:
                     break
-                cells = [_cell_text(value) for value in row]
-                line = " | ".join(cell for cell in cells if cell)
-                if line:
-                    lines.append(line)
+                cells = [_markdown_cell(value) for value in row]
+                while cells and not cells[-1]:
+                    cells.pop()
+                if any(cells):
+                    rows.append(cells)
+            if not rows:
+                continue
+            # A Markdown table needs one width for header, separator and data
+            # rows; pad every row to the widest one.
+            width = max(len(cells) for cells in rows)
+            for cells in rows:
+                cells.extend([""] * (width - len(cells)))
+            header, *body = rows
+            lines = [_markdown_row(header), _markdown_row(["---"] * width)]
+            lines.extend(_markdown_row(cells) for cells in body)
             text = "\n".join(lines).strip()
             if text:
                 sections.append(
@@ -523,6 +639,190 @@ def _parse_xlsx(data: bytes) -> ParsedDocument:
 
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$", re.MULTILINE)
+
+
+class _HtmlStructureParser(HTMLParser):
+    """Small, dependency-free HTML to structured text converter."""
+
+    _BLOCK_TAGS = {
+        "p",
+        "div",
+        "section",
+        "article",
+        "li",
+        "ul",
+        "ol",
+        "br",
+        "blockquote",
+        "header",
+        "footer",
+        "tr",
+    }
+    _SKIP_TAGS = {"script", "style", "noscript", "template", "head"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.sections: list[ParsedSection] = []
+        self._parts: list[str] = []
+        self._heading: str | None = None
+        self._heading_tag: str | None = None
+        self._skip_depth = 0
+        self._pre_depth = 0
+        self._table_depth = 0
+        self._row: list[str] | None = None
+        self._cell: list[str] | None = None
+        self._rows: list[list[str]] = []
+
+    def _break(self) -> None:
+        if self._parts and not self._parts[-1].endswith("\n"):
+            self._parts.append("\n")
+
+    def _append(self, text: str) -> None:
+        if not text:
+            return
+        if self._parts:
+            self._parts[-1] += text
+        else:
+            self._parts.append(text)
+
+    def _flush(self) -> None:
+        text = "".join(self._parts).strip()
+        if text:
+            metadata = {"section": self._heading} if self._heading else {}
+            self.sections.append(ParsedSection(text=text, metadata=metadata))
+        self._parts.clear()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if tag in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if self._heading_tag and tag == self._heading_tag:
+            return
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            self._flush()
+            self._heading_tag = tag
+            self._heading = ""
+            return
+        if tag == "pre":
+            self._pre_depth += 1
+            self._break()
+            self._append("```\n")
+            return
+        if tag == "table":
+            self._table_depth += 1
+            self._rows = []
+            self._break()
+            return
+        if self._table_depth and tag == "tr":
+            self._row = []
+            return
+        if self._table_depth and tag in {"td", "th"}:
+            self._cell = []
+            return
+        if tag in self._BLOCK_TAGS:
+            self._break()
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in self._SKIP_TAGS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth:
+            return
+        if self._heading_tag and tag == self._heading_tag:
+            self._heading = " ".join("".join(self._parts).split()).strip() or None
+            self._parts = [f"## {self._heading}\n" if self._heading else ""]
+            self._heading_tag = None
+            return
+        if tag == "pre":
+            self._break()
+            self._append("```\n")
+            self._pre_depth = max(0, self._pre_depth - 1)
+            return
+        if self._table_depth and tag in {"td", "th"} and self._cell is not None:
+            if self._row is not None:
+                self._row.append(" ".join("".join(self._cell).split()))
+            self._cell = None
+            return
+        if self._table_depth and tag == "tr" and self._row is not None:
+            if any(cell for cell in self._row):
+                self._rows.append(self._row)
+            self._row = None
+            return
+        if tag == "table" and self._table_depth:
+            self._table_depth = max(0, self._table_depth - 1)
+            if self._rows:
+                width = max(len(row) for row in self._rows)
+                lines = []
+                for index, row in enumerate(self._rows):
+                    padded = row + [""] * (width - len(row))
+                    lines.append("| " + " | ".join(padded) + " |")
+                    if index == 0:
+                        lines.append("| " + " | ".join("---" for _ in padded) + " |")
+                self._append("\n".join(lines) + "\n")
+            self._rows = []
+            return
+        if tag in self._BLOCK_TAGS:
+            self._break()
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth:
+            return
+        if self._heading_tag:
+            self._append(data)
+            return
+        if self._table_depth and self._cell is not None:
+            self._cell.append(data)
+            return
+        if data.strip() or self._pre_depth:
+            self._append(data)
+
+    def close(self) -> None:
+        super().close()
+        self._flush()
+
+
+def _parse_html(text: str) -> ParsedDocument:
+    parser = _HtmlStructureParser()
+    try:
+        parser.feed(text)
+        parser.close()
+    except Exception as exc:  # noqa: BLE001 - html.parser raises parser errors
+        raise DocumentParseError(f"解析 HTML 失败：{exc}") from exc
+    sections = [section for section in parser.sections if section.text.strip()]
+    return ParsedDocument(
+        text=_section_text(sections),
+        sections=sections,
+        metadata={"parser": "html", "sections": len(sections)},
+    )
+
+
+def _parse_json(text: str) -> ParsedDocument:
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise DocumentParseError(f"解析 JSON 失败：{exc}") from exc
+    rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+    sections = [ParsedSection(text=rendered, metadata={"format": "json"})]
+    return ParsedDocument(
+        text=rendered,
+        sections=sections,
+        metadata={"parser": "json", "json_type": type(payload).__name__},
+    )
+
+
+def _parse_code(text: str, kind: str) -> ParsedDocument:
+    body = text.strip()
+    sections = [ParsedSection(text=body, metadata={"language": kind})] if body else []
+    return ParsedDocument(
+        text=body,
+        sections=sections,
+        metadata={"parser": kind, "language": kind},
+    )
+
 
 
 def _parse_markdown(text: str) -> ParsedDocument:
@@ -554,7 +854,7 @@ def _parse_csv(text: str) -> ParsedDocument:
     try:
         rows = list(csv.reader(io.StringIO(text)))
     except csv.Error as exc:
-        raise DocumentParseError(f"Failed to parse CSV: {exc}") from exc
+        raise DocumentParseError(f"解析 CSV 失败：{exc}") from exc
     lines = []
     for row in rows[: _MAX_SHEET_ROWS + 1]:
         line = " | ".join(cell.strip() for cell in row if cell and cell.strip())
@@ -580,11 +880,34 @@ def _parse_plain(text: str, kind: str) -> ParsedDocument:
 
 
 def parse_document(
-    filename: str, data: bytes, content_type: str | None = None
+    filename: str,
+    data: bytes,
+    content_type: str | None = None,
+    *,
+    source: str | None = None,
 ) -> ParsedDocument:
-    """Parse a supported document into text sections with page/sheet/section metadata."""
+    """Parse a supported document into text sections with page/sheet/section metadata.
+
+    ``source`` records provenance (upload/artifact/manual) without changing the
+    parser-specific section metadata shape. ``parser_version`` is always added
+    so a parser upgrade can trigger a controlled reprocess.
+    """
+
+    parsed = _parse_dispatch(filename, data, content_type)
+    metadata: dict[str, Any] = {
+        **parsed.metadata,
+        "parser_version": PARSER_VERSION,
+    }
+    if source:
+        metadata["source"] = source
+    return ParsedDocument(text=parsed.text, sections=parsed.sections, metadata=metadata)
+
+
+def _parse_dispatch(
+    filename: str, data: bytes, content_type: str | None
+) -> ParsedDocument:
     if not data:
-        raise DocumentParseError("Document is empty")
+        raise DocumentParseError("文档为空")
     kind = detect_kind(filename, content_type)
     if kind in {"png", "jpg", "webp", "bmp", "tiff"}:
         return _parse_image(data, kind)
@@ -602,6 +925,12 @@ def parse_document(
         return _parse_markdown(text)
     if kind == "csv":
         return _parse_csv(text)
+    if kind == "json":
+        return _parse_json(text)
+    if kind == "html":
+        return _parse_html(text)
+    if kind in _CODE_KINDS:
+        return _parse_code(text, kind)
     return _parse_plain(text, kind)
 
 

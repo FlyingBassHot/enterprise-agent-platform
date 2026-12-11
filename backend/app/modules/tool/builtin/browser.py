@@ -33,22 +33,21 @@ _TEXT_SCRIPT = "return document.body ? document.body.innerText : ''"
 def _validate_url(value: str) -> str:
     url = value.strip()
     if not url:
-        raise ToolError("url is required")
+        raise ToolError("url 不能为空")
     if len(url) > MAX_URL_CHARS:
-        raise ToolError(f"url exceeds {MAX_URL_CHARS} characters")
+        raise ToolError(f"url 长度不能超过 {MAX_URL_CHARS} 个字符")
     try:
         parts = urlsplit(url)
     except ValueError as exc:
-        raise ToolError(f"Invalid URL: {exc}") from exc
+        raise ToolError(f"无效 URL：{exc}") from exc
     if parts.scheme.lower() not in {"http", "https"}:
         raise ToolError(
-            "Only http and https URLs are allowed; file://, chrome:// and "
-            "other schemes are blocked"
+            "只允许 http 和 https URL；file://、chrome:// 及其他协议已被阻止"
         )
     if not parts.hostname:
-        raise ToolError("URL must include a host")
+        raise ToolError("URL 必须包含主机名")
     if parts.username or parts.password:
-        raise ToolError("URL credentials are not allowed")
+        raise ToolError("不允许在 URL 中嵌入凭据")
     return url
 
 
@@ -56,40 +55,40 @@ def _normalize_actions(raw: Any) -> list[dict[str, Any]]:
     if raw is None:
         return []
     if not isinstance(raw, list):
-        raise ToolError("actions must be a list")
+        raise ToolError("actions 必须是列表")
     if len(raw) > MAX_ACTIONS:
-        raise ToolError(f"actions may contain at most {MAX_ACTIONS} entries")
+        raise ToolError(f"actions 最多包含 {MAX_ACTIONS} 项")
     actions: list[dict[str, Any]] = []
     for index, item in enumerate(raw):
         if not isinstance(item, dict):
-            raise ToolError(f"action {index} must be an object")
+            raise ToolError(f"action {index} 必须是对象")
         kind = str(item.get("type") or "").strip().lower()
         if kind not in _ACTION_TYPES:
             raise ToolError(
-                f"action {index} has unsupported type {kind!r}; "
-                f"allowed: {', '.join(sorted(_ACTION_TYPES))}"
+                f"action {index} 的类型 {kind!r} 不受支持；"
+                f"允许的类型：{', '.join(sorted(_ACTION_TYPES))}"
             )
         selector = str(item.get("selector") or "").strip()
         if kind in {"click", "type", "wait"} and not selector:
-            raise ToolError(f"action {index} ({kind}) requires a CSS selector")
+            raise ToolError(f"action {index}（{kind}）需要 CSS 选择器")
         if len(selector) > MAX_SELECTOR_CHARS:
-            raise ToolError(f"action {index} selector is too long")
+            raise ToolError(f"action {index} 的选择器过长")
         action: dict[str, Any] = {"type": kind}
         if selector:
             action["selector"] = selector
         if kind == "type":
             text = item.get("text")
             if not isinstance(text, str):
-                raise ToolError(f"action {index} (type) requires a text string")
+                raise ToolError(f"action {index}（type）需要文本字符串")
             if len(text) > MAX_TYPE_CHARS:
-                raise ToolError(f"action {index} text is too long")
+                raise ToolError(f"action {index} 的文本过长")
             action["text"] = text
         if kind == "press":
             key = str(item.get("key") or "").strip()
             if not key:
-                raise ToolError(f"action {index} (press) requires a key")
+                raise ToolError(f"action {index}（press）需要按键")
             if len(key) > MAX_KEY_CHARS:
-                raise ToolError(f"action {index} key is too long")
+                raise ToolError(f"action {index} 的按键过长")
             action["key"] = key
         actions.append(action)
     return actions
@@ -103,7 +102,7 @@ def _text_limit(arguments: dict[str, Any], ceiling: int) -> int:
         try:
             limit = int(requested)
         except (TypeError, ValueError) as exc:
-            raise ToolError("max_chars must be an integer") from exc
+            raise ToolError("max_chars 必须是整数") from exc
     return max(MIN_TEXT_CHARS, min(limit, ceiling, HARD_MAX_TEXT_CHARS))
 
 
@@ -111,7 +110,7 @@ async def browser_tool(arguments: dict[str, Any], ctx: ToolContext) -> dict[str,
     settings = get_settings()
     if not settings.browser_enabled:
         raise ToolError(
-            "Browser automation is disabled; set APP_BROWSER_ENABLED=true"
+            "浏览器自动化已禁用；请设置 APP_BROWSER_ENABLED=true"
         )
     url = _validate_url(str(arguments.get("url") or ""))
     actions = _normalize_actions(arguments.get("actions"))
@@ -168,15 +167,15 @@ def _create_driver(profile_dir: str, timeout: int) -> Any:
         from selenium.webdriver.chrome.service import Service
     except ImportError as exc:  # pragma: no cover - dependency is declared
         raise ToolError(
-            "Selenium is not installed; install project dependencies or set "
+            "未安装 Selenium；请安装项目依赖或设置 "
             "APP_BROWSER_ENABLED=false"
         ) from exc
 
     driver_path = shutil.which("chromedriver")
     if not driver_path:
         raise ToolError(
-            "chromedriver was not found on PATH; install a ChromeDriver matching "
-            "the installed Chromium or set APP_BROWSER_ENABLED=false"
+            "PATH 中未找到 chromedriver；请安装与已安装 Chromium 匹配的 "
+            "ChromeDriver，或设置 APP_BROWSER_ENABLED=false"
         )
     options = Options()
     options.add_argument("--headless=new")
@@ -212,7 +211,7 @@ def _create_driver(profile_dir: str, timeout: int) -> Any:
         )
     except WebDriverException as exc:
         detail = getattr(exc, "msg", None) or str(exc)
-        raise ToolError(f"Failed to start headless Chromium: {detail}") from exc
+        raise ToolError(f"启动无头 Chromium 失败：{detail}") from exc
     try:
         driver.set_page_load_timeout(timeout)
         driver.set_script_timeout(timeout)
@@ -234,11 +233,11 @@ def _navigate(driver: Any, url: str, timeout: int) -> None:
         driver.get(url)
     except TimeoutException as exc:
         raise ToolError(
-            f"Page did not finish loading within {timeout}s: {url}"
+            f"页面未在 {timeout} 秒内加载完成：{url}"
         ) from exc
     except WebDriverException as exc:
         detail = getattr(exc, "msg", None) or str(exc)
-        raise ToolError(f"Browser navigation failed for {url}: {detail}") from exc
+        raise ToolError(f"访问 {url} 时浏览器导航失败：{detail}") from exc
 
 
 def _run_actions(

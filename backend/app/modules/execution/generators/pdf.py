@@ -75,11 +75,11 @@ def _decode_image(raw: str) -> bytes:
     try:
         data = base64.b64decode(value, validate=True)
     except (binascii.Error, ValueError) as exc:
-        raise ValueError("image.data is not valid base64") from exc
+        raise ValueError("image.data 不是有效的 base64") from exc
     if len(data) > MAX_IMAGE_BYTES:
-        raise ValueError("image exceeds the 4 MB limit")
+        raise ValueError("图片超过 4 MB 限制")
     if not (data.startswith(b"\x89PNG\r\n\x1a\n") or data.startswith(b"\xff\xd8\xff")):
-        raise ValueError("only PNG and JPEG images are supported")
+        raise ValueError("仅支持 PNG 和 JPEG 图片")
     return data
 
 

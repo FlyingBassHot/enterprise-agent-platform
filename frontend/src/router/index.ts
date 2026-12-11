@@ -64,6 +64,12 @@ const router = createRouter({
           meta: { title: '上下文检查器' },
         },
         {
+          path: 'settings/rag',
+          name: 'settings-rag',
+          component: () => import('@/views/settings/RagOpsView.vue'),
+          meta: { title: 'RAG 运维' },
+        },
+        {
           path: 'knowledge',
           name: 'knowledge',
           component: () => import('@/views/knowledge/KnowledgeView.vue'),
@@ -138,12 +144,6 @@ const router = createRouter({
           name: 'users',
           component: () => import('@/views/users/AdminView.vue'),
           meta: { title: '用户与角色', permission: 'users:manage' },
-        },
-        {
-          path: 'audit',
-          name: 'audit',
-          component: () => import('@/views/audit/AuditDemoView.vue'),
-          meta: { title: '审计演示', permission: 'audit:read' },
         },
       ],
     },

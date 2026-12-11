@@ -6,11 +6,24 @@ export interface KnowledgeCitation {
   knowledge_base_id: string
   score: number | null
   content: string
+  /** Source location carried by chunk metadata (page/section/sheet/slide). */
+  page?: number | null
+  section?: string | null
+  sheet?: string | null
+  slide?: number | null
+  chunk_index?: number | null
+  source_start?: number | null
+  source_end?: number | null
 }
 
 function asText(value: unknown): string {
   if (value === null || value === undefined) return ''
   return String(value)
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+  return value as Record<string, unknown>
 }
 
 function asScore(value: unknown): number | null {
@@ -44,6 +57,7 @@ export function parseKnowledgeCitations(value: unknown): KnowledgeCitation[] {
     const documentId = asText(item.document_id)
     const label = asText(item.label) || chunkId || `引用 ${citations.length + 1}`
     const content = asText(item.content)
+    const metadata = asRecord(item.metadata) ?? {}
     citations.push({
       label,
       chunk_id: chunkId,
@@ -52,6 +66,13 @@ export function parseKnowledgeCitations(value: unknown): KnowledgeCitation[] {
       knowledge_base_id: asText(item.knowledge_base_id),
       score: asScore(item.score),
       content,
+      page: asScore(item.page) ?? asScore(metadata.page),
+      section: asText(item.section) || asText(metadata.section) || null,
+      sheet: asText(item.sheet) || asText(metadata.sheet) || null,
+      slide: asScore(item.slide) ?? asScore(metadata.slide),
+      chunk_index: asScore(item.chunk_index) ?? asScore(metadata.chunk_index),
+      source_start: asScore(item.source_start) ?? asScore(metadata.source_start),
+      source_end: asScore(item.source_end) ?? asScore(metadata.source_end),
     })
   }
   return citations

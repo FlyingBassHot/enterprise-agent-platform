@@ -3,6 +3,11 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useExecutionStream, type ExecutionEventDto } from '@shared/composables/useExecutionStream'
+import {
+  mergeKnowledgeCitations,
+  parseKnowledgeCitations,
+  type KnowledgeCitation,
+} from '@shared/components/knowledgeCitations'
 import { formatBytes } from '@shared/utils/format'
 import {
   appendReasoning,
@@ -14,7 +19,6 @@ import {
 } from '@shared/components/thinking'
 import AgentHeader from '@own/components/layout/AgentHeader.vue'
 import AgentSelector from '@own/components/layout/AgentSelector.vue'
-import ApprovalPrompt from '@own/components/chat/ApprovalPrompt.vue'
 import AppSidebar from '@own/components/layout/AppSidebar.vue'
 import Composer from '@own/components/chat/Composer.vue'
 import EmptyState from '@own/components/chat/EmptyState.vue'
@@ -23,19 +27,21 @@ import ArtifactPanel from '@own/components/ArtifactPanel.vue'
 import FileExplorer from '@own/components/files/FileExplorer.vue'
 import FilePreviewDialog from '@own/components/FilePreviewDialog.vue'
 import QuotaBar from '@own/components/QuotaBar.vue'
-import { describeError } from '@own/api/client'
-import { approvalsApi, artifactsApi, executionsApi, filesApi, modelsApi, storageApi, userAgentsApi } from '@own/api/user'
+import { describeError, httpStatus } from '@own/api/client'
+import { approvalsApi, toApprovalRequest, type ApprovalRequest } from '@own/api/approvals'
+import { knowledgeApi } from '@own/api/knowledge'
+import { artifactsApi, executionsApi, filesApi, modelsApi, storageApi, userAgentsApi } from '@own/api/user'
 import { useAgentsStore } from '@own/stores/agents'
 import { useAuthStore } from '@own/stores/auth'
 import type {
   AgentSuggestion,
   AgentView,
-  ApprovalInfo,
   ArtifactInfo,
   AvailableModel,
   ChatMessage,
   ConversationInfo,
   ExecutionInfo,
+  KnowledgeChunk,
   MessageInfo,
   SessionItem,
   SessionWorkspace,
@@ -57,6 +63,13 @@ const STATUS_LABELS: Record<string, string> = {
   failed: '失败',
   cancelled: '已停止',
   timed_out: '已超时',
+}
+
+const RISK_LABELS: Record<string, string> = {
+  low: '低',
+  medium: '中',
+  high: '高',
+  critical: '严重',
 }
 
 const AGENT_STORAGE_KEY = 'user_agent_id'
@@ -195,6 +208,7 @@ const messagesLoading = ref(false)
 const messagesError = ref('')
 
 const draft = ref('')
+const attachmentIngest = ref<'default' | 'save' | 'skip'>('default')
 const attachments = ref<ArtifactInfo[]>([])
 const uploading = ref(false)
 const sending = ref(false)
@@ -212,6 +226,41 @@ const assistantDraftId = ref('')
 const cancelLoading = ref(false)
 const chatError = ref('')
 
+const pendingApprovals = ref<ApprovalRequest[]>([])
+const approvalVisible = ref(false)
+const approvalComment = ref('')
+const approvalSubmitting = ref(false)
+let approvalsToken = 0
+
+const currentApproval = computed<ApprovalRequest | null>(
+  () => pendingApprovals.value[0] || null,
+)
+const approvalArgumentsText = computed(() => {
+  const args = currentApproval.value?.arguments
+  if (!args || !Object.keys(args).length) return ''
+  try {
+    return JSON.stringify(args, null, 2)
+  } catch {
+    return ''
+  }
+})
+const approvalRiskLabel = computed(() => {
+  const risk = currentApproval.value?.risk_level || ''
+  return RISK_LABELS[risk] || risk || '未标注'
+})
+const approvalRiskType = computed<'success' | 'warning' | 'danger' | 'info'>(() => {
+  const risk = currentApproval.value?.risk_level || ''
+  if (risk === 'low') return 'success'
+  if (risk === 'medium') return 'warning'
+  if (risk === 'high' || risk === 'critical') return 'danger'
+  return 'info'
+})
+const approvalPolicyLabel = computed(() => {
+  const policy = currentApproval.value?.policy
+  if (!policy) return ''
+  return policy.reason || policy.code || policy.effect
+})
+
 const artifacts = ref<ArtifactInfo[]>([])
 const activeArtifact = ref<ArtifactInfo | null>(null)
 const rightVisible = ref(false)
@@ -219,12 +268,6 @@ const queuePosition = ref<number | null>(null)
 
 const sidebarCollapsed = ref(localStorage.getItem(SIDEBAR_STORAGE_KEY) === '1')
 const mobileOpen = ref(false)
-
-const pendingApproval = ref<ApprovalInfo | null>(null)
-const approvalLoading = ref(false)
-const canDecideApproval = computed(
-  () => auth.has('approvals:write') || auth.has('executions:write'),
-)
 
 const accountOpen = ref(false)
 const agentsOpen = ref(false)
@@ -497,8 +540,97 @@ function resetLiveState() {
   queuePosition.value = null
 }
 
+function resetApprovalState() {
+  approvalsToken += 1
+  pendingApprovals.value = []
+  approvalVisible.value = false
+  approvalComment.value = ''
+  approvalSubmitting.value = false
+}
+
+function enqueueApproval(payload: Record<string, unknown>, executionId: string) {
+  const approval = toApprovalRequest({ ...payload, execution_id: executionId })
+  if (!approval) return
+  // A newer event wins over any in-flight list response for this execution.
+  approvalsToken += 1
+  const index = pendingApprovals.value.findIndex((item) => item.id === approval.id)
+  if (index >= 0) pendingApprovals.value.splice(index, 1, approval)
+  else {
+    if (!pendingApprovals.value.length) approvalComment.value = ''
+    pendingApprovals.value.push(approval)
+  }
+  approvalVisible.value = true
+}
+
+function removeApproval(approvalId: string) {
+  if (!approvalId) return
+  pendingApprovals.value = pendingApprovals.value.filter((item) => item.id !== approvalId)
+  if (!pendingApprovals.value.length) {
+    approvalVisible.value = false
+    approvalComment.value = ''
+  }
+}
+
+/**
+ * Server rows are the source of truth when restoring a dialog after a reload
+ * or when an approve/reject raced another client. SSE stays the live path.
+ */
+async function loadPendingApprovals(executionId: string, conversationId = '') {
+  if (!executionId) return
+  const token = ++approvalsToken
+  try {
+    const items = await approvalsApi.list(executionId)
+    if (token !== approvalsToken) return
+    if (conversationId && conversationId !== selectedConversationId.value) return
+    if (execution.value?.id && execution.value.id !== executionId) return
+    const fetched = items.filter((item) => item.status === 'pending')
+    const others = pendingApprovals.value.filter((item) => item.execution_id !== executionId)
+    pendingApprovals.value = [...others, ...fetched]
+    approvalVisible.value = pendingApprovals.value.length > 0
+    if (!approvalVisible.value) approvalComment.value = ''
+  } catch {
+    // Best-effort: the SSE stream still delivers approval_required events.
+  }
+}
+
+async function restorePendingApprovals(conversationId: string) {
+  const latestExecutionId = messages.value.reduce<string>(
+    (latest, message) => message.execution_id || latest,
+    '',
+  )
+  if (latestExecutionId) await loadPendingApprovals(latestExecutionId, conversationId)
+}
+
+async function decideApproval(approved: boolean) {
+  const approval = currentApproval.value
+  if (!approval || approvalSubmitting.value) return
+  const executionId = approval.execution_id || execution.value?.id || ''
+  const comment = approvalComment.value.trim()
+  approvalSubmitting.value = true
+  try {
+    if (approved) await approvalsApi.approve(approval.id, comment)
+    else await approvalsApi.reject(approval.id, comment)
+    removeApproval(approval.id)
+    if (!pendingApprovals.value.length) {
+      if (liveStatus.value === 'waiting_approval') liveStatus.value = 'running'
+      thinkingHint.value = ''
+    }
+    ElMessage.success(approved ? '已批准，执行将继续' : '已拒绝，执行将继续')
+    if (executionId) void loadPendingApprovals(executionId)
+  } catch (err) {
+    const status = httpStatus(err)
+    ElMessage.error(`审批失败：${describeError(err)}`)
+    if (status === 403 || status === 409) {
+      // The approval may have been resolved by another client or the role may
+      // lack approvals:write; resync so the dialog reflects the server.
+      if (executionId) await loadPendingApprovals(executionId)
+    }
+  } finally {
+    approvalSubmitting.value = false
+  }
+}
+
 function clearChat() {
-  pendingApproval.value = null
   viewEpoch += 1
   stopStream()
   selectedConversationId.value = ''
@@ -513,6 +645,7 @@ function clearChat() {
   activeArtifact.value = null
   rightVisible.value = false
   resetLiveState()
+  resetApprovalState()
 }
 
 async function loadAvailableModels() {
@@ -570,7 +703,109 @@ function mapMessages(list: MessageInfo[]): ChatMessage[] {
     created_at: item.created_at,
     execution_id: item.execution_id,
     artifacts: [],
+    citations: [],
   }))
+}
+
+const citationChunkCache = new Map<string, Map<string, KnowledgeChunk>>()
+
+function metaNumber(metadata: Record<string, unknown>, key: string): number | null {
+  if (!(key in metadata)) return null
+  const value = Number(metadata[key])
+  return Number.isFinite(value) ? value : null
+}
+
+function metaText(metadata: Record<string, unknown>, key: string): string | null {
+  if (!(key in metadata)) return null
+  const value = metadata[key]
+  if (value === null || value === undefined) return null
+  const text = String(value)
+  return text || null
+}
+
+async function loadCitationChunks(documentId: string): Promise<Map<string, KnowledgeChunk>> {
+  const cached = citationChunkCache.get(documentId)
+  if (cached) return cached
+  const map = new Map<string, KnowledgeChunk>()
+  citationChunkCache.set(documentId, map)
+  try {
+    const chunks = await knowledgeApi.chunks(documentId)
+    for (const chunk of chunks) map.set(chunk.id, chunk)
+  } catch {
+    // Citation still renders title/label; overlay just lacks page metadata.
+  }
+  return map
+}
+
+/**
+ * Runtime citations carry chunk_id + document_id but not the chunk's source
+ * location. Fetch the authorized chunk list once per document and overlay
+ * page/section/sheet/slide so the chat shows where the snippet came from.
+ */
+async function enrichCitationLocations(
+  citations: KnowledgeCitation[],
+): Promise<KnowledgeCitation[]> {
+  const needsLocation = citations.filter(
+    (citation) =>
+      citation.document_id &&
+      !citation.page &&
+      !citation.section &&
+      !citation.sheet &&
+      !citation.slide &&
+      (citation.chunk_index === null || citation.chunk_index === undefined),
+  )
+  const documentIds = Array.from(
+    new Set(needsLocation.map((citation) => citation.document_id)),
+  ).slice(0, 8)
+  await Promise.all(documentIds.map((documentId) => loadCitationChunks(documentId)))
+  return citations.map((citation) => {
+    const chunks = citationChunkCache.get(citation.document_id)
+    const chunk = chunks?.get(citation.chunk_id)
+    if (!chunk) return citation
+    return {
+      ...citation,
+      page: citation.page ?? metaNumber(chunk.metadata, 'page'),
+      section: citation.section ?? metaText(chunk.metadata, 'section'),
+      sheet: citation.sheet ?? metaText(chunk.metadata, 'sheet'),
+      slide: citation.slide ?? metaNumber(chunk.metadata, 'slide'),
+      chunk_index: citation.chunk_index ?? chunk.chunk_index,
+      source_start: citation.source_start ?? metaNumber(chunk.metadata, 'source_start'),
+      source_end: citation.source_end ?? metaNumber(chunk.metadata, 'source_end'),
+    }
+  })
+}
+
+async function hydrateCitations(loaded: ChatMessage[], token: number) {
+  // History only stores execution ids; citations live in the execution's
+  // output_payload, so fetch the latest assistant runs and merge them in.
+  const targets = loaded
+    .filter((message) => message.role === 'assistant' && message.execution_id)
+    .slice(-30)
+  const unique = Array.from(new Set(targets.map((message) => message.execution_id as string)))
+  const citationsByExecution = new Map<string, ReturnType<typeof parseKnowledgeCitations>>()
+  for (let start = 0; start < unique.length; start += 4) {
+    const batch = unique.slice(start, start + 4)
+    const results = await Promise.allSettled(
+      batch.map((executionId) => executionsApi.detail(executionId)),
+    )
+    for (let index = 0; index < results.length; index += 1) {
+      const result = results[index]
+      if (result.status !== 'fulfilled') continue
+      const payload = result.value.output_payload
+      const citations = parseKnowledgeCitations(
+        payload && typeof payload === 'object' ? payload.knowledge_citations : null,
+      )
+      if (citations.length) {
+        citationsByExecution.set(batch[index], await enrichCitationLocations(citations))
+      }
+    }
+  }
+  if (token !== messagesToken || !citationsByExecution.size) return
+  for (const message of messages.value) {
+    if (message.role !== 'assistant' || !message.execution_id) continue
+    const citations = citationsByExecution.get(message.execution_id)
+    if (citations) message.citations = mergeKnowledgeCitations(citations)
+  }
 }
 
 async function loadMessages(conversationId: string) {
@@ -587,7 +822,7 @@ async function loadMessages(conversationId: string) {
     messages.value = mapMessages(list)
     if (artifactList) artifacts.value = artifactList
     reattachArtifacts()
-    void loadPendingApproval()
+    void hydrateCitations(messages.value, token)
   } catch (err) {
     if (token === messagesToken) messagesError.value = describeError(err)
   } finally {
@@ -616,10 +851,12 @@ async function adoptExecution(conversationId: string, entry: ExecutionInfo) {
   runtime.liveToolCalls = []
   execution.value = { ...entry }
   resetLiveState()
+  resetApprovalState()
   liveStatus.value = entry.status
   chatError.value = ''
   await loadMessages(conversationId)
   if (conversationId !== selectedConversationId.value || execution.value?.id !== entry.id) return
+  void loadPendingApprovals(entry.id, conversationId)
   startStream(entry.id, 0)
   if (entry.status === 'queued' || entry.status === 'pending') startQueuePolling(entry.id)
   scheduleStatusPolling()
@@ -640,12 +877,14 @@ async function selectConversation(conversation: ConversationInfo) {
   draft.value = ''
   attachments.value = []
   resetLiveState()
+  resetApprovalState()
   const activeExecution = activeExecutionFor(conversation.id)
   if (activeExecution) {
     await adoptExecution(conversation.id, activeExecution)
     return
   }
   await loadMessages(conversation.id)
+  void restorePendingApprovals(conversation.id)
 }
 
 function newChat(path = '') {
@@ -808,48 +1047,6 @@ async function openAccount() {
     ElMessage.error(`账户信息加载失败：${describeError(err)}`)
   } finally {
     accountQuotaLoading.value = false
-  }
-}
-
-async function loadPendingApproval() {
-  const executionId = execution.value?.id
-  if (!executionId) {
-    pendingApproval.value = null
-    return
-  }
-  try {
-    const rows = await approvalsApi.list(executionId)
-    pendingApproval.value = rows.find((item) => item.status === 'pending') || null
-  } catch {
-    pendingApproval.value = null
-  }
-}
-
-async function decideApproval(approved: boolean) {
-  const approval = pendingApproval.value
-  if (!approval || approvalLoading.value) return
-  if (approved) {
-    try {
-      await ElMessageBox.confirm(
-        `批准后平台会执行工具 ${approval.tool_name}。请确认参数无误。`,
-        '确认批准工具调用',
-        { type: 'warning', confirmButtonText: '批准并继续', cancelButtonText: '取消' },
-      )
-    } catch {
-      return
-    }
-  }
-  approvalLoading.value = true
-  try {
-    if (approved) await approvalsApi.approve(approval.id)
-    else await approvalsApi.reject(approval.id)
-    pendingApproval.value = null
-    ElMessage.success(approved ? '已批准，执行继续' : '已拒绝该工具调用')
-    void loadPendingApproval()
-  } catch (err) {
-    ElMessage.error(`审批失败：${describeError(err)}`)
-  } finally {
-    approvalLoading.value = false
   }
 }
 
@@ -1164,6 +1361,7 @@ function upsertTool(payload: Record<string, unknown>, completed: boolean) {
 
 async function finalizeRun(nextStatus: string) {
   liveStatus.value = nextStatus
+  resetApprovalState()
   clearQueuePolling()
   queuePosition.value = null
   const conversationId = selectedConversationId.value
@@ -1253,6 +1451,20 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'artifact_failed':
       applyArtifactEvent(payload)
       break
+    case 'knowledge_retrieved': {
+      const citations = parseKnowledgeCitations(payload.citations ?? payload)
+      if (citations.length) {
+        const draft = ensureDraft()
+        const draftId = draft.id
+        void enrichCitationLocations(citations).then((enriched) => {
+          const target = messages.value.find((item) => item.id === draftId)
+          if (target) {
+            target.citations = mergeKnowledgeCitations(target.citations || [], enriched)
+          }
+        })
+      }
+      break
+    }
     case 'tool_call_started':
       liveStatus.value = 'running'
       thinkingHint.value = `正在调用工具 ${String(payload.tool_name || '')}…`
@@ -1284,14 +1496,14 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'approval_required':
       liveStatus.value = 'waiting_approval'
       thinkingHint.value = '等待人工审批…'
-      answering.value = false
-      stopDraftStreaming()
-      void loadPendingApproval()
+      enqueueApproval(payload, activeId)
       break
-    case 'approval_resolved':
-      liveStatus.value = 'running'
-      pendingApproval.value = null
+    case 'approval_resolved': {
+      removeApproval(String(payload.approval_id || ''))
+      if (liveStatus.value === 'waiting_approval') liveStatus.value = 'running'
+      if (!pendingApprovals.value.length) thinkingHint.value = ''
       break
+    }
     case 'execution_completed': {
       stopDraftStreaming()
       thinkingHint.value = ''
@@ -1386,6 +1598,11 @@ function handleStreamEvent(event: ExecutionEventDto) {
   }
 }
 
+function openCitation(documentId: string) {
+  if (!documentId) return
+  void router.push({ name: 'knowledge', query: { doc: documentId } })
+}
+
 async function send() {
   if (!canSend.value || !selectedAgent.value) return
   const requestAgentId = agentId.value
@@ -1403,10 +1620,22 @@ async function send() {
   sending.value = true
   try {
     if (!conversationId) {
-      const createdConversation = await userAgentsApi.createConversation(requestAgentId, {
-        title: text.slice(0, 40),
-        workspace_path: sourceWorkspacePath,
-      })
+      // Without an explicitly selected shared workspace/root the server binds
+      // the caller's personal workspace automatically.
+      const createPayload: {
+        title: string
+        root_id?: string | null
+        workspace_path?: string
+      } = { title: text.slice(0, 40) }
+      if (sourceWorkspacePath) {
+        createPayload.workspace_path = sourceWorkspacePath
+        const sourceRootId = selectedConversation.value?.root_id
+        if (sourceRootId) createPayload.root_id = sourceRootId
+      }
+      const createdConversation = await userAgentsApi.createConversation(
+        requestAgentId,
+        createPayload,
+      )
       if (requestAgentId !== agentId.value) return
       conversationId = createdConversation.id
       conversations.value = [
@@ -1430,6 +1659,7 @@ async function send() {
       })
       draft.value = ''
       attachments.value = []
+      attachmentIngest.value = 'default'
       messagesToken += 1
       execution.value = null
       resetLiveState()
@@ -1486,7 +1716,14 @@ async function onAttach(files: File[]) {
   uploading.value = true
   try {
     for (const file of files) {
-      const artifact = await artifactsApi.upload(file, selectedConversationId.value || null)
+      const artifact = await artifactsApi.upload(file, selectedConversationId.value || null, {
+        ingest:
+          attachmentIngest.value === 'save'
+            ? true
+            : attachmentIngest.value === 'skip'
+              ? false
+              : null,
+      })
       attachments.value.push(artifact)
     }
   } catch (err) {
@@ -1743,13 +1980,6 @@ onBeforeUnmount(() => {
               :suggestions="suggestions"
               @pick="applySuggestion"
             />
-            <ApprovalPrompt
-              v-if="pendingApproval"
-              :approval="pendingApproval"
-              :can-decide="canDecideApproval"
-              :loading="approvalLoading"
-              @decide="decideApproval"
-            />
             <div class="empty-composer">
               <Composer
                 v-model="draft"
@@ -1766,14 +1996,17 @@ onBeforeUnmount(() => {
                 @send="send"
                 @stop="cancelGeneration"
                 @attach="onAttach"
+                :attachment-ingest="attachmentIngest"
                 @remove-attachment="removeAttachment"
                 @update:model-id="selectedModelId = $event"
+                @update:attachment-ingest="attachmentIngest = $event"
               />
             </div>
           </div>
 
           <template v-else>
             <MessageList
+        @open-citation="openCitation"
               class="messages"
               :messages="messages"
               :loading="messagesLoading"
@@ -1787,13 +2020,6 @@ onBeforeUnmount(() => {
               :error="chatAlert"
               @open-artifact="openArtifact"
               @copy="notifyCopied"
-            />
-            <ApprovalPrompt
-              v-if="pendingApproval"
-              :approval="pendingApproval"
-              :can-decide="canDecideApproval"
-              :loading="approvalLoading"
-              @decide="decideApproval"
             />
             <div class="composer-dock">
               <Composer
@@ -1811,8 +2037,10 @@ onBeforeUnmount(() => {
                 @send="send"
                 @stop="cancelGeneration"
                 @attach="onAttach"
+                :attachment-ingest="attachmentIngest"
                 @remove-attachment="removeAttachment"
                 @update:model-id="selectedModelId = $event"
+                @update:attachment-ingest="attachmentIngest = $event"
               />
             </div>
           </template>
@@ -1938,7 +2166,60 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div v-if="currentApproval && !approvalVisible" class="approval-reminder" role="alert">
+      <span>工具「{{ currentApproval.tool_name }}」等待审批</span>
+      <el-button size="small" type="primary" @click="approvalVisible = true">查看</el-button>
+    </div>
+
     <div v-if="rightVisible" class="preview-backdrop" aria-hidden="true" @click="closePreview" />
+
+    <el-dialog
+      v-model="approvalVisible"
+      title="工具调用审批"
+      width="min(560px, calc(100vw - 32px))"
+      append-to-body
+      :close-on-click-modal="false"
+      :close-on-press-escape="false"
+    >
+      <div v-if="currentApproval" class="approval-body">
+        <div class="approval-head">
+          <div class="approval-tool">
+            <span class="approval-tool-name">{{ currentApproval.tool_name }}</span>
+            <el-tag size="small" :type="approvalRiskType" effect="light">
+              风险：{{ approvalRiskLabel }}
+            </el-tag>
+          </div>
+          <p v-if="approvalPolicyLabel" class="approval-reason">{{ approvalPolicyLabel }}</p>
+        </div>
+        <div class="approval-section">
+          <span class="approval-label">调用参数</span>
+          <pre v-if="approvalArgumentsText" class="approval-arguments">{{ approvalArgumentsText }}</pre>
+          <p v-else class="approval-empty">该工具没有参数。</p>
+        </div>
+        <div class="approval-section">
+          <span class="approval-label">备注（可选）</span>
+          <el-input
+            v-model="approvalComment"
+            type="textarea"
+            :rows="2"
+            maxlength="500"
+            show-word-limit
+            placeholder="说明批准或拒绝的原因，会记录在审批记录中"
+          />
+        </div>
+        <p v-if="pendingApprovals.length > 1" class="approval-queue">
+          还有 {{ pendingApprovals.length - 1 }} 个待审批项
+        </p>
+      </div>
+      <template #footer>
+        <div class="approval-actions">
+          <el-button :disabled="approvalSubmitting" @click="decideApproval(false)">拒绝</el-button>
+          <el-button type="primary" :loading="approvalSubmitting" @click="decideApproval(true)">
+            批准
+          </el-button>
+        </div>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="accountOpen" title="账户" width="min(420px, calc(100vw - 32px))">
       <div v-loading="accountQuotaLoading" class="account-dialog">
@@ -2399,6 +2680,112 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
 }
 
+.approval-reminder {
+  position: fixed;
+  bottom: 96px;
+  left: 50%;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: calc(100vw - 32px);
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18);
+  color: var(--text);
+  font-size: 13px;
+  transform: translateX(-50%);
+}
+
+.approval-reminder span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.approval-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.approval-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.approval-tool {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.approval-tool-name {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.approval-reason {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.approval-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.approval-label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.approval-arguments {
+  max-height: 240px;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.approval-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.approval-queue {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.approval-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .chat-page button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -2454,6 +2841,15 @@ onBeforeUnmount(() => {
 
   .composer-dock {
     padding: 8px 12px 12px;
+  }
+
+  .approval-reminder {
+    bottom: 84px;
+    width: calc(100vw - 24px);
+  }
+
+  .approval-arguments {
+    max-height: 180px;
   }
 }
 

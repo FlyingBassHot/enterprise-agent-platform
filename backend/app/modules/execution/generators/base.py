@@ -246,9 +246,9 @@ class GeneratedArtifact:
 def validate_content(format: str, content: Any) -> dict[str, Any]:
     schema = CONTENT_SCHEMAS.get(format)
     if schema is None:
-        raise ArtifactValidationError(f"Unsupported artifact format: {format}")
+        raise ArtifactValidationError(f"不支持的产物格式：{format}")
     if not isinstance(content, dict):
-        raise ArtifactValidationError("content must be a JSON object")
+        raise ArtifactValidationError("content 必须是 JSON 对象")
     errors = sorted(
         Draft202012Validator(schema).iter_errors(content),
         key=lambda item: list(item.absolute_path),

@@ -27,9 +27,14 @@ from app.core.exceptions import (
     PermissionDeniedError,
     ValidationError,
 )
+from app.modules.memory.lifecycle import MemoryLifecycleService
 from app.modules.memory.models import (
     MEMORY_KINDS,
     MEMORY_SCOPES,
+    MEMORY_STATUSES,
+    MemoryConsolidationRun,
+    MemorySource,
+    MemoryVersion,
     UserMemory,
     UserMemorySettings,
     fingerprint_for,
@@ -44,6 +49,11 @@ _MAX_LIMIT = 500
 # Breadth order: moving to a wider audience needs explicit confirmation.
 _SCOPE_RANK = {"agent": 0, "workspace": 1, "user": 2}
 
+# Management listing defaults to every live row, tombstones excluded.
+_DEFAULT_LIST_STATUSES = ("active", "conflicted", "archived")
+# Clear removes everything the user can see; tombstones are already hidden.
+_CLEAR_STATUSES = ("active", "conflicted", "archived")
+
 
 def _bounded_limit(limit: int) -> int:
     return min(max(int(limit), 1), _MAX_LIMIT)
@@ -56,14 +66,14 @@ def _bounded_offset(offset: int) -> int:
 def _validate_content(content: str) -> str:
     text_value = " ".join(str(content or "").split())
     if not 3 <= len(text_value) <= 300:
-        raise ValidationError("Memory content must be 3..300 characters")
+        raise ValidationError("记忆内容长度必须在 3 到 300 个字符之间")
     return text_value
 
 
 def _validate_kind(kind: str) -> str:
     resolved = str(kind or "").strip().lower()
     if resolved not in MEMORY_KINDS:
-        raise ValidationError(f"Memory kind must be one of {sorted(MEMORY_KINDS)}")
+        raise ValidationError(f"记忆类型必须是以下之一：{sorted(MEMORY_KINDS)}")
     return resolved
 
 
@@ -71,16 +81,25 @@ def _validate_confidence(confidence: float) -> float:
     try:
         value = float(confidence)
     except (TypeError, ValueError):
-        raise ValidationError("Memory confidence must be a number") from None
+        raise ValidationError("记忆置信度必须是数字") from None
     if not 0.0 <= value <= 1.0:
-        raise ValidationError("Memory confidence must be between 0 and 1")
+        raise ValidationError("记忆置信度必须在 0 和 1 之间")
     return value
 
 
 def _validate_scope(scope: str) -> str:
     resolved = str(scope or "").strip().lower()
     if resolved not in MEMORY_SCOPES:
-        raise ValidationError(f"Memory scope must be one of {sorted(MEMORY_SCOPES)}")
+        raise ValidationError(f"记忆范围必须是以下之一：{sorted(MEMORY_SCOPES)}")
+    return resolved
+
+
+def _validate_status(status: str) -> str:
+    resolved = str(status or "").strip().lower()
+    if resolved not in MEMORY_STATUSES:
+        raise ValidationError(
+            f"记忆状态必须是以下之一：{sorted(MEMORY_STATUSES)}"
+        )
     return resolved
 
 
@@ -110,13 +129,17 @@ class MemoryManagementService:
         kind: str | None = None,
         agent_id: str | None = None,
         scope: str | None = None,
+        status: str | None = None,
         workspace_id: str | None = None,
         offset: int = 0,
         limit: int = 200,
     ) -> Sequence[UserMemory]:
+        statuses = (
+            (_validate_status(status),) if status else _DEFAULT_LIST_STATUSES
+        )
         statement = select(UserMemory).where(
             UserMemory.user_id == actor.user_id,
-            UserMemory.status == "active",
+            UserMemory.status.in_(statuses),
         )
         if query:
             statement = statement.where(_content_filter(query))
@@ -139,7 +162,7 @@ class MemoryManagementService:
                     await self._require_workspace(actor, workspace_id)
                     statement = statement.where(UserMemory.workspace_id == workspace_id)
                 else:
-                    allowed = await self._accessible_workspace_ids(actor)
+                    allowed = await self._accessible_workspace_ids(actor, statuses)
                     if not allowed:
                         return []
                     statement = statement.where(UserMemory.workspace_id.in_(allowed))
@@ -178,26 +201,26 @@ class MemoryManagementService:
         target_workspace_id: str | None = None
         if resolved_scope == "agent":
             if explicit_scope and not agent_id:
-                raise ValidationError("agent_id is required for agent-scoped memories")
+                raise ValidationError("Agent 范围的记忆必须提供 agent_id")
             if workspace_id is not None:
-                raise ValidationError("workspace_id is only valid for workspace scope")
+                raise ValidationError("workspace_id 仅在工作区范围内有效")
             target_agent_id = agent_id
         elif resolved_scope == "user":
             if workspace_id is not None:
-                raise ValidationError("workspace_id is only valid for workspace scope")
+                raise ValidationError("workspace_id 仅在工作区范围内有效")
             settings = await self.get_settings(actor.user_id)
             if not settings.share_user:
-                raise PermissionDeniedError("User memory sharing is disabled")
+                raise PermissionDeniedError("用户记忆共享已关闭")
             if not confirm_scope:
-                raise ValidationError("confirm_scope is required for user scope")
+                raise ValidationError("用户范围需要确认 confirm_scope")
         else:
             if not workspace_id:
-                raise ValidationError("workspace_id is required for workspace scope")
+                raise ValidationError("工作区范围必须提供 workspace_id")
             settings = await self.get_settings(actor.user_id)
             if not settings.share_workspace:
-                raise PermissionDeniedError("Workspace memory sharing is disabled")
+                raise PermissionDeniedError("工作区记忆共享已关闭")
             if not confirm_scope:
-                raise ValidationError("confirm_scope is required for workspace scope")
+                raise ValidationError("工作区范围需要确认 confirm_scope")
             await self._require_workspace(actor, workspace_id)
             target_workspace_id = workspace_id
 
@@ -209,7 +232,7 @@ class MemoryManagementService:
             actor.user_id, dedupe_key, fingerprint, exclude_id=None
         )
         if existing is not None:
-            raise ConflictError("Memory content already exists in this scope")
+            raise ConflictError("该范围内已存在相同的记忆内容")
         memory = UserMemory(
             user_id=actor.user_id,
             agent_id=target_agent_id,
@@ -229,10 +252,36 @@ class MemoryManagementService:
         )
         self.db.add(memory)
         try:
+            await self.db.flush()
+            lifecycle = MemoryLifecycleService(self.db)
+            await lifecycle.record_version(
+                self.db,
+                memory,
+                action="ADD",
+                actor_type="user",
+                actor_id=actor.user_id,
+            )
+            await lifecycle.record_source(
+                self.db,
+                memory,
+                source_type="manual",
+                source_message_ids=(),
+                conversation_id=conversation_id,
+                excerpt=normalized,
+                verified=True,
+            )
+            from app.modules.memory.jobs import enqueue_memory_index
+
+            await enqueue_memory_index(
+                self.db,
+                user_id=memory.user_id,
+                memory_id=memory.id,
+                content_version=int(memory.content_version or 1),
+            )
             await self.db.commit()
         except IntegrityError:
             await self.db.rollback()
-            raise ConflictError("Memory content already exists in this scope") from None
+            raise ConflictError("该范围内已存在相同的记忆内容") from None
         await self.db.refresh(memory)
         return memory
 
@@ -248,8 +297,13 @@ class MemoryManagementService:
         workspace_id: str | None = None,
         agent_id: str | None = None,
         confirm_scope: bool = False,
+        expected_revision: int | None = None,
     ) -> UserMemory:
         memory = await self._own_memory(actor.user_id, memory_id)
+        if expected_revision is not None and int(expected_revision) != int(
+            memory.revision or 1
+        ):
+            raise ConflictError("记忆已被其他操作修改，请重试")
         current_scope = memory.scope or "agent"
 
         if scope is not None:
@@ -265,27 +319,27 @@ class MemoryManagementService:
         target_agent_id: str | None = None
         if target_scope == "workspace":
             if agent_id is not None:
-                raise ValidationError("agent_id is only valid for agent scope")
+                raise ValidationError("agent_id 仅在 Agent 范围内有效")
             target_workspace_id = workspace_id or (
                 memory.workspace_id if current_scope == "workspace" else None
             )
             if not target_workspace_id:
-                raise ValidationError("workspace_id is required for workspace scope")
+                raise ValidationError("工作区范围必须提供 workspace_id")
             await self._require_workspace(actor, target_workspace_id)
         elif target_scope == "user":
             if workspace_id is not None:
-                raise ValidationError("workspace_id is only valid for workspace scope")
+                raise ValidationError("workspace_id 仅在工作区范围内有效")
             if agent_id is not None:
-                raise ValidationError("agent_id is only valid for agent scope")
+                raise ValidationError("agent_id 仅在 Agent 范围内有效")
         else:
             if workspace_id is not None:
-                raise ValidationError("workspace_id is only valid for workspace scope")
+                raise ValidationError("workspace_id 仅在工作区范围内有效")
             target_agent_id = agent_id or (
                 memory.agent_id if current_scope == "agent" else None
             )
             requires_agent = target_scope != current_scope or scope == "agent"
             if not target_agent_id and requires_agent:
-                raise ValidationError("agent_id is required for agent scope")
+                raise ValidationError("Agent 范围必须提供 agent_id")
 
         widening = (
             target_scope != current_scope
@@ -294,13 +348,13 @@ class MemoryManagementService:
         if widening:
             if not confirm_scope:
                 raise ValidationError(
-                    "confirm_scope is required to widen the memory scope"
+                    "扩大记忆范围需要确认 confirm_scope"
                 )
             settings = await self.get_settings(actor.user_id)
             if target_scope == "user" and not settings.share_user:
-                raise PermissionDeniedError("User memory sharing is disabled")
+                raise PermissionDeniedError("用户记忆共享已关闭")
             if target_scope == "workspace" and not settings.share_workspace:
-                raise PermissionDeniedError("Workspace memory sharing is disabled")
+                raise PermissionDeniedError("工作区记忆共享已关闭")
 
         new_fingerprint = memory.fingerprint
         if content is not None:
@@ -317,28 +371,81 @@ class MemoryManagementService:
                 exclude_id=memory.id,
             )
             if clash is not None:
-                raise ConflictError("Memory content already exists in this scope")
+                raise ConflictError("该范围内已存在相同的记忆内容")
 
-        if content is not None:
-            memory.content = _validate_content(content)
-            memory.fingerprint = new_fingerprint
-        if kind is not None:
-            memory.kind = _validate_kind(kind)
-        if confidence is not None:
-            memory.confidence = _validate_confidence(confidence)
-        memory.scope = target_scope
-        memory.workspace_id = target_workspace_id
-        memory.agent_id = target_agent_id
-        memory.scope_key = new_scope_key
-        memory.revision = int(memory.revision or 1) + 1
+        resolved_content = (
+            _validate_content(content) if content is not None else memory.content
+        )
+        resolved_fingerprint = (
+            fingerprint_for(resolved_content)
+            if content is not None
+            else memory.fingerprint
+        )
+        resolved_kind = _validate_kind(kind) if kind is not None else memory.kind
+        resolved_confidence = (
+            _validate_confidence(confidence)
+            if confidence is not None
+            else memory.confidence
+        )
+        previous_revision = int(memory.revision or 1)
+        new_revision = previous_revision + 1
+        content_changed = content is not None
+        new_content_version = (
+            int(memory.content_version or 1) + 1
+            if content_changed
+            else int(memory.content_version or 1)
+        )
+        index_status = "pending" if content_changed else memory.index_status
+        from sqlalchemy import update as sa_update
+
+        # CAS: do not mutate the ORM row before the guarded UPDATE, otherwise
+        # autoflush would already bump the revision and the guard never matches.
+        result = await self.db.execute(
+            sa_update(UserMemory)
+            .where(
+                UserMemory.id == memory.id,
+                UserMemory.user_id == actor.user_id,
+                UserMemory.revision == previous_revision,
+                UserMemory.status == "active",
+            )
+            .values(
+                content=resolved_content,
+                fingerprint=resolved_fingerprint,
+                kind=resolved_kind,
+                confidence=resolved_confidence,
+                scope=target_scope,
+                workspace_id=target_workspace_id,
+                agent_id=target_agent_id,
+                scope_key=new_scope_key,
+                revision=new_revision,
+                content_version=new_content_version,
+                index_status=index_status,
+            )
+        )
+        if not result.rowcount:
+            await self.db.rollback()
+            raise ConflictError("记忆已被其他操作修改，请重试")
+        await self.db.refresh(memory)
+        lifecycle = MemoryLifecycleService(self.db)
+        await lifecycle.record_version(
+            self.db, memory, action="UPDATE", actor_type="user", actor_id=actor.user_id
+        )
+        if content_changed:
+            from app.modules.memory.jobs import enqueue_memory_index
+
+            await enqueue_memory_index(
+                self.db,
+                user_id=memory.user_id,
+                memory_id=memory.id,
+                content_version=int(memory.content_version or 1),
+            )
         await self.db.commit()
         await self.db.refresh(memory)
         return memory
 
     async def delete_memory(self, actor: UserContext, memory_id: str) -> None:
-        memory = await self._own_memory(actor.user_id, memory_id)
-        memory.status = "deleted"
-        memory.revision = int(memory.revision or 1) + 1
+        memory = await self._own_memory_any(actor.user_id, memory_id)
+        await MemoryLifecycleService(self.db).delete_with_fence(self.db, memory)
         await self.db.commit()
 
     async def clear_memories(
@@ -351,9 +458,9 @@ class MemoryManagementService:
         workspace_id: str | None = None,
         agent_id: str | None = None,
     ) -> None:
-        statement = update(UserMemory).where(
+        statement = select(UserMemory).where(
             UserMemory.user_id == actor.user_id,
-            UserMemory.status == "active",
+            UserMemory.status.in_(_CLEAR_STATUSES),
         )
         if query:
             statement = statement.where(_content_filter(query))
@@ -366,11 +473,326 @@ class MemoryManagementService:
             statement = statement.where(UserMemory.workspace_id == workspace_id)
         if agent_id is not None:
             statement = statement.where(UserMemory.agent_id == agent_id)
-        statement = statement.values(
-            status="deleted", revision=UserMemory.revision + 1
-        )
-        await self.db.execute(statement)
+        rows = list((await self.db.scalars(statement)).all())
+        lifecycle = MemoryLifecycleService(self.db)
+        for row in rows:
+            await lifecycle.delete_with_fence(self.db, row)
         await self.db.commit()
+
+    # ------------------------------------------------------------------
+    # History, provenance, conflicts, consolidation (§11)
+    # ------------------------------------------------------------------
+
+    async def get_memory_detail(
+        self, actor: UserContext, memory_id: str
+    ) -> UserMemory:
+        return await self._own_memory_any(actor.user_id, memory_id)
+
+    async def list_versions(
+        self, actor: UserContext, memory_id: str, *, limit: int = 100
+    ) -> Sequence[MemoryVersion]:
+        await self._own_memory_any(actor.user_id, memory_id)
+        rows = await self.db.scalars(
+            select(MemoryVersion)
+            .where(MemoryVersion.memory_id == memory_id)
+            .order_by(MemoryVersion.revision.desc())
+            .limit(min(max(1, limit), 200))
+        )
+        return rows.all()
+
+    async def list_sources(
+        self, actor: UserContext, memory_id: str, *, limit: int = 100
+    ) -> Sequence[MemorySource]:
+        await self._own_memory_any(actor.user_id, memory_id)
+        rows = await self.db.scalars(
+            select(MemorySource)
+            .where(MemorySource.memory_id == memory_id)
+            .order_by(MemorySource.created_at.desc())
+            .limit(min(max(1, limit), 200))
+        )
+        return rows.all()
+
+    async def list_conflicts(
+        self, actor: UserContext, *, limit: int = 100
+    ) -> Sequence[UserMemory]:
+        rows = await self.db.scalars(
+            select(UserMemory)
+            .where(
+                UserMemory.user_id == actor.user_id,
+                UserMemory.status == "conflicted",
+            )
+            .order_by(UserMemory.updated_at.desc())
+            .limit(_bounded_limit(limit))
+        )
+        return rows.all()
+
+    async def archive_memory(
+        self, actor: UserContext, memory_id: str
+    ) -> UserMemory:
+        memory = await self._own_memory_any(actor.user_id, memory_id)
+        if memory.status not in {"active", "conflicted"}:
+            raise ValidationError("只有活跃或冲突状态的记忆才能归档")
+        lifecycle = MemoryLifecycleService(self.db)
+        archived = await lifecycle._archive_row(
+            self.db, memory, user_id=actor.user_id, reason="user_archive"
+        )
+        if archived is None:
+            raise ConflictError("记忆已被其他操作修改，请重试")
+        from app.modules.memory.jobs import enqueue_memory_index
+
+        await enqueue_memory_index(
+            self.db,
+            user_id=archived.user_id,
+            memory_id=archived.id,
+            content_version=int(archived.content_version or 1),
+        )
+        await self.db.commit()
+        await self.db.refresh(archived)
+        return archived
+
+    async def resolve_conflict(
+        self,
+        actor: UserContext,
+        memory_id: str,
+        *,
+        resolution: str,
+        supersedes: str | None = None,
+        merged_content: str | None = None,
+    ) -> UserMemory:
+        memory = await self._own_memory_any(actor.user_id, memory_id)
+        if memory.status != "conflicted":
+            raise ValidationError("该记忆不处于冲突状态")
+        action = str(resolution or "").strip().lower()
+        accept = action in {"accept", "keep", "merge"}
+        reject = action in {"reject", "discard"}
+        if not accept and not reject:
+            raise ValidationError("resolution 必须是 accept|reject|merge 之一")
+        lifecycle = MemoryLifecycleService(self.db)
+        before = int(memory.revision or 1)
+        index_jobs: list[tuple[str, int]] = []
+        if reject:
+            archived = await lifecycle._archive_row(
+                self.db, memory, user_id=actor.user_id, reason="user_reject"
+            )
+            if archived is None:
+                raise ConflictError("记忆已被其他操作修改，请重试")
+            index_jobs.append((archived.id, int(archived.content_version or 1)))
+        else:
+            values: dict[str, Any] = {
+                "status": "active",
+                "revision": before + 1,
+                "index_status": "pending",
+            }
+            if merged_content is not None:
+                normalized = _validate_content(merged_content)
+                fingerprint = fingerprint_for(normalized)
+                clash = await self._fingerprint_owner(
+                    actor.user_id,
+                    memory.scope_key,
+                    fingerprint,
+                    exclude_id=memory.id,
+                )
+                if clash is not None:
+                    raise ConflictError("该范围内已存在相同的记忆内容")
+                values.update(
+                    content=normalized,
+                    fingerprint=fingerprint,
+                    content_version=int(memory.content_version or 1) + 1,
+                )
+            result = await self.db.execute(
+                update(UserMemory)
+                .where(
+                    UserMemory.id == memory.id,
+                    UserMemory.user_id == actor.user_id,
+                    UserMemory.revision == before,
+                    UserMemory.status == "conflicted",
+                )
+                .values(**values)
+            )
+            if not result.rowcount:
+                raise ConflictError("记忆已被其他操作修改，请重试")
+            await self.db.refresh(memory)
+            index_jobs.append((memory.id, int(memory.content_version or 1)))
+            if supersedes:
+                target = await self._own_memory_any(actor.user_id, supersedes)
+                if target.id != memory.id and target.status in {"active", "conflicted"}:
+                    archived = await lifecycle._archive_row(
+                        self.db,
+                        target,
+                        user_id=actor.user_id,
+                        reason="superseded_by_user",
+                        superseded_by=memory.id,
+                    )
+                    if archived is not None:
+                        index_jobs.append(
+                            (archived.id, int(archived.content_version or 1))
+                        )
+        await lifecycle.record_version(
+            self.db,
+            memory,
+            action="ARCHIVE" if reject else "UPDATE",
+            actor_type="user",
+            actor_id=actor.user_id,
+        )
+        from app.modules.memory.jobs import enqueue_memory_index
+
+        for job_memory_id, version in index_jobs:
+            await enqueue_memory_index(
+                self.db,
+                user_id=actor.user_id,
+                memory_id=job_memory_id,
+                content_version=version,
+            )
+        await self.db.commit()
+        await self.db.refresh(memory)
+        return memory
+
+    async def request_consolidation(
+        self,
+        actor: UserContext,
+        *,
+        scope: str | None = None,
+        agent_id: str | None = None,
+        workspace_id: str | None = None,
+    ) -> MemoryConsolidationRun:
+        if scope is not None:
+            _validate_scope(scope)
+        if scope == "workspace":
+            if not workspace_id:
+                raise ValidationError("工作区范围必须提供 workspace_id")
+            await self._require_workspace(actor, workspace_id)
+            settings = await self.get_settings(actor.user_id)
+            if not settings.share_workspace:
+                raise PermissionDeniedError("工作区记忆共享已关闭")
+        if scope == "agent" and not agent_id:
+            raise ValidationError("Agent 范围必须提供 agent_id")
+        from app.modules.memory.consolidation import MemoryConsolidationService
+
+        service = MemoryConsolidationService()
+        return await service.request_run(
+            actor.user_id,
+            scope=scope,
+            agent_id=agent_id,
+            workspace_id=workspace_id,
+            trigger="manual",
+            db=self.db,
+        )
+
+    async def list_consolidation_runs(
+        self, actor: UserContext, *, offset: int = 0, limit: int = 50
+    ) -> Sequence[MemoryConsolidationRun]:
+        rows = await self.db.scalars(
+            select(MemoryConsolidationRun)
+            .where(MemoryConsolidationRun.user_id == actor.user_id)
+            .order_by(MemoryConsolidationRun.created_at.desc())
+            .offset(_bounded_offset(offset))
+            .limit(_bounded_limit(limit))
+        )
+        return rows.all()
+
+    async def get_consolidation_run(
+        self, actor: UserContext, run_id: str
+    ) -> MemoryConsolidationRun:
+        row = await self.db.scalar(
+            select(MemoryConsolidationRun).where(
+                MemoryConsolidationRun.id == run_id,
+                MemoryConsolidationRun.user_id == actor.user_id,
+            )
+        )
+        if row is None:
+            raise NotFoundError("记忆整合运行记录不存在")
+        return row
+
+    async def admin_list_consolidation_runs(
+        self, user_id: str, *, limit: int = 100
+    ) -> Sequence[MemoryConsolidationRun]:
+        rows = await self.db.scalars(
+            select(MemoryConsolidationRun)
+            .where(MemoryConsolidationRun.user_id == user_id)
+            .order_by(MemoryConsolidationRun.created_at.desc())
+            .limit(_bounded_limit(limit))
+        )
+        return rows.all()
+
+    async def admin_update_memory(
+        self,
+        user_id: str,
+        memory_id: str,
+        *,
+        content: str | None = None,
+        kind: str | None = None,
+        confidence: float | None = None,
+        expected_revision: int | None = None,
+    ) -> UserMemory:
+        """Cross-user content revision; caller must hold ``memory:write_all``."""
+
+        memory = await self._own_memory_any(user_id, memory_id)
+        if memory.status not in {"active", "conflicted"}:
+            raise ValidationError("只有活跃或冲突状态的记忆才能编辑")
+        if expected_revision is not None and int(expected_revision) != int(
+            memory.revision or 1
+        ):
+            raise ConflictError("记忆已被其他操作修改，请重试")
+        resolved_content = (
+            _validate_content(content) if content is not None else memory.content
+        )
+        resolved_fingerprint = (
+            fingerprint_for(resolved_content)
+            if content is not None
+            else memory.fingerprint
+        )
+        resolved_kind = _validate_kind(kind) if kind is not None else memory.kind
+        resolved_confidence = (
+            _validate_confidence(confidence)
+            if confidence is not None
+            else memory.confidence
+        )
+        if resolved_content != memory.content:
+            clash = await self._fingerprint_owner(
+                user_id, memory.scope_key, resolved_fingerprint, exclude_id=memory.id
+            )
+            if clash is not None:
+                raise ConflictError("该范围内已存在相同的记忆内容")
+        before = int(memory.revision or 1)
+        result = await self.db.execute(
+            update(UserMemory)
+            .where(
+                UserMemory.id == memory.id,
+                UserMemory.user_id == user_id,
+                UserMemory.revision == before,
+                UserMemory.status.in_(("active", "conflicted")),
+            )
+            .values(
+                content=resolved_content,
+                fingerprint=resolved_fingerprint,
+                kind=resolved_kind,
+                confidence=resolved_confidence,
+                revision=before + 1,
+                content_version=int(memory.content_version or 1)
+                + (1 if content is not None else 0),
+                index_status="pending" if content is not None else memory.index_status,
+            )
+        )
+        if not result.rowcount:
+            await self.db.rollback()
+            raise ConflictError("记忆已被其他操作修改，请重试")
+        await self.db.refresh(memory)
+        lifecycle = MemoryLifecycleService(self.db)
+        await lifecycle.record_version(
+            self.db, memory, action="UPDATE", actor_type="admin"
+        )
+        if content is not None:
+            from app.modules.memory.jobs import enqueue_memory_index
+
+            await enqueue_memory_index(
+                self.db,
+                user_id=user_id,
+                memory_id=memory.id,
+                content_version=int(memory.content_version or 1),
+            )
+        await self.db.commit()
+        await self.db.refresh(memory)
+        return memory
 
     # ------------------------------------------------------------------
     # Stats and switches
@@ -579,14 +1001,27 @@ class MemoryManagementService:
             )
         )
         if memory is None:
-            raise NotFoundError("Memory not found")
-        memory.status = "deleted"
-        memory.revision = int(memory.revision or 1) + 1
+            raise NotFoundError("记忆不存在")
+        await MemoryLifecycleService(self.db).delete_with_fence(self.db, memory)
         await self.db.commit()
 
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
+
+    async def _own_memory_any(
+        self, user_id: str, memory_id: str
+    ) -> UserMemory:
+        memory = await self.db.scalar(
+            select(UserMemory).where(
+                UserMemory.id == memory_id,
+                UserMemory.user_id == user_id,
+                UserMemory.status != "deleted",
+            )
+        )
+        if memory is None:
+            raise NotFoundError("记忆不存在")
+        return memory
 
     async def _own_memory(self, user_id: str, memory_id: str) -> UserMemory:
         memory = await self.db.scalar(
@@ -597,7 +1032,7 @@ class MemoryManagementService:
             )
         )
         if memory is None:
-            raise NotFoundError("Memory not found")
+            raise NotFoundError("记忆不存在")
         return memory
 
     async def _fingerprint_owner(
@@ -641,17 +1076,19 @@ class MemoryManagementService:
     ) -> FileRoot:
         root = await self.db.get(FileRoot, workspace_id)
         if root is None:
-            raise NotFoundError("Workspace not found")
+            raise NotFoundError("工作区不存在")
         if not await self._workspace_allowed(actor, workspace_id):
-            raise PermissionDeniedError("No read access to this workspace")
+            raise PermissionDeniedError("无权读取该工作区")
         return root
 
-    async def _accessible_workspace_ids(self, actor: UserContext) -> list[str]:
+    async def _accessible_workspace_ids(
+        self, actor: UserContext, statuses: Sequence[str]
+    ) -> list[str]:
         rows = await self.db.scalars(
             select(UserMemory.workspace_id)
             .where(
                 UserMemory.user_id == actor.user_id,
-                UserMemory.status == "active",
+                UserMemory.status.in_(statuses),
                 UserMemory.scope == "workspace",
                 UserMemory.workspace_id.is_not(None),
             )

@@ -36,7 +36,7 @@ async def create_user(
     client: AsyncClient,
     admin: dict[str, str],
     *,
-    role: str = "developer",
+    role: str = "user",
     password: str = "user-pass-123",
 ) -> tuple[str, dict[str, str], str]:
     username = unique_name(f"user-{role}")
@@ -121,6 +121,8 @@ def agent_config(
     strategy: str = "direct",
     plan_max_steps: int = 3,
     approval_risk_levels: list[str] | None = None,
+    required_permissions: list[str] | None = None,
+    allowed_roles: list[str] | None = None,
 ) -> dict:
     return {
         "model": {
@@ -149,8 +151,11 @@ def agent_config(
             "streaming": True,
         },
         "permissions": {
-            "required_permissions": ["agents:read"],
-            "allowed_roles": ["developer"],
+            "required_permissions": ["agents:read"]
+            if required_permissions is None
+            else required_permissions,
+            # Only the two supported platform roles are valid audiences.
+            "allowed_roles": [] if allowed_roles is None else allowed_roles,
         },
         "metadata": {"team": "audit"},
     }
@@ -333,7 +338,7 @@ async def test_agent_validation_rejects_invalid_configuration(
     )
     assert validation.status_code == 200
     assert validation.json()["valid"] is False
-    assert any("Missing required prompt variables" in e for e in validation.json()["errors"])
+    assert any("缺少必填的提示词变量" in e for e in validation.json()["errors"])
     publish = await client.post(f"{AGENTS}/{missing_variable['id']}/publish", headers=admin)
     assert publish.status_code == 422, publish.text
 
@@ -392,7 +397,25 @@ async def test_agent_validation_rejects_invalid_configuration(
     )
     validation = await client.post(f"{AGENTS}/{unknown_model['id']}/validate", headers=admin)
     assert validation.json()["valid"] is False
-    assert any("Model configuration" in e for e in validation.json()["errors"])
+    assert any("模型配置" in e for e in validation.json()["errors"])
+
+    legacy_roles = await create_agent(
+        client, admin, config_id=config_id, prompt_id=prompt_id,
+        allowed_roles=["developer"],
+    )
+    validation = await client.post(
+        f"{AGENTS}/{legacy_roles['id']}/validate", headers=admin
+    )
+    assert validation.status_code == 200, validation.text
+    assert validation.json()["valid"] is False
+    assert any(
+        "allowed_roles 仅支持 admin/user" in error
+        for error in validation.json()["errors"]
+    )
+    publish = await client.post(
+        f"{AGENTS}/{legacy_roles['id']}/publish", headers=admin
+    )
+    assert publish.status_code == 422, publish.text
 
 
 async def test_agent_permissions_and_ownership(
@@ -402,70 +425,77 @@ async def test_agent_permissions_and_ownership(
     prompt_bundle = await create_prompt(client, admin)
     prompt_id = prompt_bundle["prompt"]["id"]
 
-    _, viewer, _ = await create_user(client, admin, role="viewer")
-    viewer_create = await client.post(
+    # Plain users have no agents:write, so they cannot create or manage agents.
+    _, member, _ = await create_user(client, admin)
+    member_create = await client.post(
         AGENTS,
-        headers=viewer,
+        headers=member,
         json={
-            "name": unique_name("viewer-agent"),
+            "name": unique_name("member-agent"),
             "config": agent_config(config_id=config_id, prompt_id=prompt_id),
         },
     )
-    assert viewer_create.status_code == 403, viewer_create.text
+    assert member_create.status_code == 403, member_create.text
 
-    _, developer_one, _ = await create_user(client, admin)
-    _, developer_two, _ = await create_user(client, admin)
+    # Agent management is an administrator capability; ownership still scopes
+    # which administrator may change or publish the agent.
+    _, owner, _ = await create_user(client, admin, role="admin")
+    _, collaborator, _ = await create_user(client, admin, role="admin")
     agent = await create_agent(
-        client, developer_one, config_id=config_id, prompt_id=prompt_id
+        client, owner, config_id=config_id, prompt_id=prompt_id
     )
 
-    other_publish = await client.post(f"{AGENTS}/{agent['id']}/publish", headers=developer_two)
+    other_publish = await client.post(f"{AGENTS}/{agent['id']}/publish", headers=collaborator)
     assert other_publish.status_code == 403, other_publish.text
     other_update = await client.put(
         f"{AGENTS}/{agent['id']}",
-        headers=developer_two,
+        headers=collaborator,
         json={"description": "hijacked"},
     )
     assert other_update.status_code == 403, other_update.text
 
-    owner_publish = await client.post(f"{AGENTS}/{agent['id']}/publish", headers=developer_one)
+    owner_publish = await client.post(f"{AGENTS}/{agent['id']}/publish", headers=owner)
     assert owner_publish.status_code == 200, owner_publish.text
 
+    # A different administrator is not the owner and holds no resource ACL.
     admin_publish = await client.post(f"{AGENTS}/{agent['id']}/publish", headers=admin)
-    assert admin_publish.status_code == 200, admin_publish.text
-    assert admin_publish.json()["current_version"] == 2
+    assert admin_publish.status_code == 403, admin_publish.text
+    admin_read = await client.get(f"{AGENTS}/{agent['id']}", headers=admin)
+    assert admin_read.status_code == 200, admin_read.text
 
-    developer_two_id = (
-        await client.get("/api/v1/auth/me", headers=developer_two)
+    collaborator_id = (
+        await client.get("/api/v1/auth/me", headers=collaborator)
     ).json()["id"]
     grant = await client.post(
         "/api/v1/permissions/grant",
-        headers=admin,
+        headers=owner,
         json={
             "resource_type": "agent",
             "resource_id": agent["id"],
             "subject_type": "user",
-            "subject_id": developer_two_id,
+            "subject_id": collaborator_id,
             "actions": ["write", "publish"],
         },
     )
     assert grant.status_code == 201, grant.text
     granted_update = await client.put(
         f"{AGENTS}/{agent['id']}",
-        headers=developer_two,
+        headers=collaborator,
         json={"description": "granted collaborator"},
     )
     assert granted_update.status_code == 200, granted_update.text
-    granted_publish = await client.post(f"{AGENTS}/{agent['id']}/publish", headers=developer_two)
+    granted_publish = await client.post(f"{AGENTS}/{agent['id']}/publish", headers=collaborator)
     assert granted_publish.status_code == 200, granted_publish.text
-    assert granted_publish.json()["current_version"] == 3
+    assert granted_publish.json()["current_version"] == 2
 
-    viewer_read = await client.get(f"{AGENTS}/{agent['id']}", headers=viewer)
-    assert viewer_read.status_code == 200
-    viewer_publish = await client.post(f"{AGENTS}/{agent['id']}/publish", headers=viewer)
-    assert viewer_publish.status_code == 403
+    # Plain users do not hold agents:read either, so both detail and publish
+    # are denied before resource ACLs are even considered.
+    member_read = await client.get(f"{AGENTS}/{agent['id']}", headers=member)
+    assert member_read.status_code == 403, member_read.text
+    member_publish = await client.post(f"{AGENTS}/{agent['id']}/publish", headers=member)
+    assert member_publish.status_code == 403
 
-    listing = await client.get(AGENTS, headers=developer_one)
+    listing = await client.get(AGENTS, headers=owner)
     assert listing.status_code == 200
     assert any(item["id"] == agent["id"] for item in listing.json())
 
@@ -492,7 +522,7 @@ async def test_system_preview_composes_kernel_and_developer_layers(
         task_prompt="Summarize the evidence.",
         tool_instructions="Prefer read-only tools.",
     )
-    _, owner, _ = await create_user(client, admin)
+    _, owner, _ = await create_user(client, admin, role="admin")
     agent = await create_agent(
         client,
         owner,
@@ -539,19 +569,20 @@ async def test_system_preview_enforces_agent_resource_access(
 ) -> None:
     config_id = await create_model_config(client, admin)
     prompt_bundle = await create_prompt(client, admin)
-    _, developer_one, _ = await create_user(client, admin)
-    _, developer_two, _ = await create_user(client, admin)
+    _, owner_headers, _ = await create_user(client, admin, role="admin")
+    _, other_admin, _ = await create_user(client, admin, role="admin")
     agent = await create_agent(
-        client, developer_one, config_id=config_id, prompt_id=prompt_bundle["prompt"]["id"]
+        client, owner_headers, config_id=config_id, prompt_id=prompt_bundle["prompt"]["id"]
     )
 
-    forbidden = await client.get(f"{AGENTS}/{agent['id']}/system-preview", headers=developer_two)
+    # A different administrator has agents:read but no implicit ownership.
+    forbidden = await client.get(f"{AGENTS}/{agent['id']}/system-preview", headers=other_admin)
     assert forbidden.status_code == 403, forbidden.text
 
-    owner = await client.get(f"{AGENTS}/{agent['id']}/system-preview", headers=developer_one)
+    owner = await client.get(f"{AGENTS}/{agent['id']}/system-preview", headers=owner_headers)
     assert owner.status_code == 200, owner.text
-    superuser = await client.get(f"{AGENTS}/{agent['id']}/system-preview", headers=admin)
-    assert superuser.status_code == 200, superuser.text
+    unrelated = await client.get(f"{AGENTS}/{agent['id']}/system-preview", headers=admin)
+    assert unrelated.status_code == 403, unrelated.text
 
 
 async def test_system_preview_handles_missing_or_unpublished_prompt(
@@ -567,7 +598,7 @@ async def test_system_preview_handles_missing_or_unpublished_prompt(
     assert missing.status_code == 200, missing.text
     missing_body = missing.json()
     assert missing_body["prompt_available"] is False
-    assert "Prompt not found" in (missing_body["prompt_error"] or "")
+    assert "提示词不存在" in (missing_body["prompt_error"] or "")
     assert missing_body["system_prompt"] == ""
     assert missing_body["compiled_preview"] == PLATFORM_KERNEL_PROMPT
 
@@ -584,7 +615,7 @@ async def test_system_preview_handles_missing_or_unpublished_prompt(
     assert unpublished.status_code == 200, unpublished.text
     unpublished_body = unpublished.json()
     assert unpublished_body["prompt_available"] is False
-    assert "no published version" in (unpublished_body["prompt_error"] or "")
+    assert "没有已发布的版本" in (unpublished_body["prompt_error"] or "")
     assert unpublished_body["compiled_preview"] == PLATFORM_KERNEL_PROMPT
 
 
@@ -611,7 +642,7 @@ async def test_agent_can_publish_without_model_binding(
     validation = await client.post(f"{AGENTS}/{agent_id}/validate", headers=admin)
     assert validation.status_code == 200, validation.text
     assert validation.json()["valid"] is True, validation.json()
-    assert any("no model binding" in warning for warning in validation.json()["warnings"])
+    assert any("未绑定模型" in warning for warning in validation.json()["warnings"])
 
     published = await client.post(f"{AGENTS}/{agent_id}/publish", headers=admin)
     assert published.status_code == 200, published.text

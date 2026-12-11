@@ -63,7 +63,7 @@ class DirectoryPermissionIn(BaseModel):
         for value in values:
             code = str(value).strip().upper()
             if code not in DIRECTORY_PERMISSIONS:
-                raise ValueError(f"Unknown permission: {value}")
+                raise ValueError(f"未知的权限：{value}")
             if code not in normalized:
                 normalized.append(code)
         return normalized
@@ -75,7 +75,7 @@ class DirectoryPermissionIn(BaseModel):
         overlap = set(allow).intersection(deny)
         if overlap:
             raise ValueError(
-                "Permissions cannot be both allowed and denied: "
+                "权限不能同时被允许和拒绝："
                 + ", ".join(sorted(overlap))
             )
         return deny

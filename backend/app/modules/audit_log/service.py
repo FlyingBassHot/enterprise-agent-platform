@@ -99,9 +99,9 @@ class AuditService:
         the business change).
         """
         if not action or not action.strip():
-            raise ValidationError("Audit action is required")
+            raise ValidationError("审计操作不能为空")
         if result not in RESULT_VALUES:
-            raise ValidationError(f"Invalid audit result: {result}")
+            raise ValidationError(f"无效的审计结果：{result}")
 
         row = AuditLog(
             occurred_at=datetime.now(UTC),
@@ -137,7 +137,7 @@ class AuditService:
         offset: int = 0,
     ) -> list[AuditLogOut]:
         if not actor.has(READ_PERMISSION):
-            raise PermissionDeniedError(f"Missing permission: {READ_PERMISSION}")
+            raise PermissionDeniedError(f"缺少权限：{READ_PERMISSION}")
         limit = min(max(int(limit), 1), MAX_LIMIT)
         offset = max(int(offset), 0)
         rows = await self.repo.list_logs(
@@ -154,8 +154,8 @@ class AuditService:
 
     async def get_log(self, actor: UserContext, log_id: str) -> AuditLogOut:
         if not actor.has(READ_PERMISSION):
-            raise PermissionDeniedError(f"Missing permission: {READ_PERMISSION}")
+            raise PermissionDeniedError(f"缺少权限：{READ_PERMISSION}")
         row = await self.repo.get(log_id)
         if row is None:
-            raise NotFoundError("Audit log not found")
+            raise NotFoundError("审计日志不存在")
         return AuditLogOut.model_validate(row)

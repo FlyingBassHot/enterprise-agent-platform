@@ -16,6 +16,8 @@ from typing import Any
 
 from app.core.contracts import ToolContext
 from app.core.exceptions import ToolError
+from app.infrastructure.database.session import get_session_factory
+from app.modules.files.service import FilesService
 
 MAX_READ_BYTES = 2 * 1024 * 1024
 MAX_WRITE_BYTES = 1024 * 1024
@@ -29,6 +31,27 @@ def _workspace(ctx: ToolContext) -> Path:
     if not ctx.workspace_path:
         raise ToolError(f"当前会话未绑定工作区，无法操作文件；{_WORKSPACE_ONLY}")
     return Path(ctx.workspace_path).resolve()
+
+
+def _personal_owner(ctx: ToolContext) -> str | None:
+    """Owner id when the bound root is that owner's personal workspace."""
+
+    if not ctx.workspace_personal:
+        return None
+    if ctx.workspace_owner_id and ctx.workspace_owner_id == ctx.user.user_id:
+        return ctx.workspace_owner_id
+    return None
+
+
+async def _check_personal_quota(
+    ctx: ToolContext, relative: PurePosixPath, *, new_size: int, old_size: int
+) -> None:
+    if _personal_owner(ctx) is None:
+        return
+    async with get_session_factory()() as db:
+        await FilesService(db).assert_workspace_quota(
+            ctx.user, relative.as_posix(), new_size, old_size
+        )
 
 
 def _adopt_ownership(target: Path, root: Path) -> None:
@@ -174,10 +197,16 @@ async def write_file_tool(arguments: dict[str, Any], ctx: ToolContext) -> dict[s
         raise ToolError(f"内容超过写入上限 {MAX_WRITE_BYTES} 字节")
     append = bool(arguments.get("append", False))
     existed = target.exists()
+    existing_size = target.stat().st_size if existed else 0
     if append and existed:
-        existing_size = target.stat().st_size
         if existing_size + len(data) > MAX_WRITE_BYTES:
             raise ToolError(f"追加后文件超过写入上限 {MAX_WRITE_BYTES} 字节")
+    personal = _personal_owner(ctx) is not None
+    if personal:
+        new_size = (existing_size if append else 0) + len(data)
+        await _check_personal_quota(
+            ctx, relative, new_size=new_size, old_size=existing_size
+        )
     target.parent.mkdir(parents=True, exist_ok=True)
     if append:
         def _append_bytes() -> None:
@@ -188,6 +217,8 @@ async def write_file_tool(arguments: dict[str, Any], ctx: ToolContext) -> dict[s
     else:
         await asyncio.to_thread(target.write_bytes, data)
     await asyncio.to_thread(_adopt_ownership, target, root)
+    if personal:
+        await FilesService.note_workspace_write(ctx.user)
     return {
         "path": relative.as_posix(),
         "size": target.stat().st_size,
@@ -211,6 +242,8 @@ async def delete_file_tool(arguments: dict[str, Any], ctx: ToolContext) -> dict[
     if resolved.is_file():
         size = resolved.stat().st_size
         await asyncio.to_thread(resolved.unlink)
+        if _personal_owner(ctx) is not None:
+            await FilesService.note_workspace_delete(ctx.user)
         return {
             "path": relative.as_posix(),
             "type": "file",
@@ -220,6 +253,8 @@ async def delete_file_tool(arguments: dict[str, Any], ctx: ToolContext) -> dict[
     if resolved.is_dir():
         await asyncio.to_thread(_reject_nested_mounts, resolved)
         await asyncio.to_thread(shutil.rmtree, resolved)
+        if _personal_owner(ctx) is not None:
+            await FilesService.note_workspace_delete(ctx.user)
         return {
             "path": relative.as_posix(),
             "type": "directory",
@@ -244,6 +279,7 @@ async def replace_in_file_tool(
     new = str(arguments.get("new") or "")
     if not old:
         raise ToolError("old 不能为空")
+    old_size = target.stat().st_size
     text = await asyncio.to_thread(target.read_text, encoding="utf-8")
     count = text.count(old)
     if count == 0:
@@ -253,8 +289,18 @@ async def replace_in_file_tool(
     data = replaced.encode("utf-8")
     if len(data) > MAX_WRITE_BYTES:
         raise ToolError(f"内容超过写入上限 {MAX_WRITE_BYTES} 字节")
+    personal = _personal_owner(ctx) is not None
+    if personal:
+        await _check_personal_quota(
+            ctx,
+            PurePosixPath(target.relative_to(root).as_posix()),
+            new_size=len(data),
+            old_size=old_size,
+        )
     await asyncio.to_thread(target.write_bytes, data)
     await asyncio.to_thread(_adopt_ownership, target, root)
+    if personal:
+        await FilesService.note_workspace_write(ctx.user)
     return {
         "path": target.relative_to(root).as_posix(),
         "replacements": min(count, limit) if limit > 0 else count,

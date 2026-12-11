@@ -106,13 +106,13 @@ class SkillInstaller:
                 if existing is not None:
                     latest = await self.repo.active_version(existing)
                     conflict = (
-                        "unchanged"
+                        "无变化"
                         if latest is not None and latest.content_hash == content_hash
-                        else f"update (active v{existing.current_version})"
+                        else f"更新（当前 v{existing.current_version}）"
                     )
                 if definition.name in {item.name for item in previews}:
                     raise SkillDefinitionError(
-                        f"Duplicate skill name in source: {definition.name!r}"
+                        f"来源中存在重复的技能名称：{definition.name!r}"
                     )
                 seen.add((scope_id, definition.name))
                 previews.append(
@@ -155,7 +155,7 @@ class SkillInstaller:
                 definition, files, content_hash = self._load_package(package)
                 if definition.name in names:
                     raise SkillDefinitionError(
-                        f"Duplicate skill name in source: {definition.name!r}"
+                        f"来源中存在重复的技能名称：{definition.name!r}"
                     )
                 names.add(definition.name)
                 loaded.append(
@@ -235,6 +235,8 @@ class SkillInstaller:
         root = default_builtin_dir()
         if not root.is_dir():
             return []
+        if not any(root.rglob(SKILL_FILENAME)):
+            return []
         packages = self.discover(root)
         if not packages:
             return []
@@ -302,7 +304,7 @@ class SkillInstaller:
     async def fetch(self, source: str) -> FetchedSource:
         raw = (source or "").strip()
         if not raw:
-            raise SkillDefinitionError("Skill source is required")
+            raise SkillDefinitionError("技能来源不能为空")
         if raw.startswith("http://") or raw.startswith("https://"):
             return await self._fetch_url(raw)
         return self._fetch_local(Path(raw))
@@ -310,10 +312,10 @@ class SkillInstaller:
     def _fetch_local(self, source: Path) -> FetchedSource:
         settings = get_settings()
         if not settings.skill_allow_local_install:
-            raise SkillDefinitionError("Local skill installation is disabled")
+            raise SkillDefinitionError("本地技能安装已被禁用")
         source = source.expanduser().resolve()
         if not source.exists():
-            raise SkillDefinitionError(f"Skill source does not exist: {source}")
+            raise SkillDefinitionError(f"技能来源不存在：{source}")
         staging = self.store.staging_path()
         target = staging / "source"
         try:
@@ -324,7 +326,7 @@ class SkillInstaller:
                 extract_archive(source.read_bytes(), source.name, target)
             else:
                 raise SkillDefinitionError(
-                    "Skill source must be a directory or a .zip/.tar.gz archive"
+                    "技能来源必须是目录或 .zip/.tar.gz 归档文件"
                 )
         except Exception:
             shutil.rmtree(staging, ignore_errors=True)
@@ -335,13 +337,13 @@ class SkillInstaller:
         settings = get_settings()
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in {"https"}:
-            raise SkillDefinitionError("Only https skill sources are accepted")
+            raise SkillDefinitionError("仅接受 https 技能来源")
         host = (parsed.hostname or "").lower()
         allowed = {item.lower() for item in settings.skill_allowed_source_hosts}
         if host not in allowed:
             raise SkillDefinitionError(
-                f"Skill source host {host!r} is not allowlisted "
-                f"({', '.join(sorted(allowed))})"
+                f"技能来源主机 {host!r} 不在允许列表中 "
+                f"（{'、'.join(sorted(allowed))}）"
             )
         from app.modules.skill.sources import assert_public_host
 
@@ -358,7 +360,7 @@ class SkillInstaller:
                 if response.status_code != 200:
                     shutil.rmtree(staging, ignore_errors=True)
                     raise SkillDefinitionError(
-                        f"Skill download failed ({response.status_code}) for {download_url}"
+                        f"技能下载失败（{response.status_code}）：{download_url}"
                     )
                 chunks: list[bytes] = []
                 size = 0
@@ -367,7 +369,7 @@ class SkillInstaller:
                     if size > max_bytes:
                         shutil.rmtree(staging, ignore_errors=True)
                         raise SkillDefinitionError(
-                            f"Skill download exceeds the {settings.skill_package_max_mb} MB limit"
+                            f"技能下载超过 {settings.skill_package_max_mb} MB 限制"
                         )
                     chunks.append(chunk)
                 archive = b"".join(chunks)
@@ -378,9 +380,9 @@ class SkillInstaller:
             if subpath:
                 candidate = (target / validate_relative_path(subpath)).resolve()
                 if target not in candidate.parents and candidate != target:
-                    raise SkillDefinitionError("GitHub subpath escapes the downloaded archive")
+                    raise SkillDefinitionError("GitHub 子路径超出了下载的归档范围")
                 if not candidate.is_dir():
-                    raise SkillDefinitionError(f"GitHub subpath not found: {subpath}")
+                    raise SkillDefinitionError(f"GitHub 子路径不存在：{subpath}")
                 root = candidate
         except Exception:
             shutil.rmtree(staging, ignore_errors=True)
@@ -394,7 +396,7 @@ class SkillInstaller:
         parts = [part for part in parsed.path.split("/") if part]
         if host == "github.com":
             if len(parts) < 2:
-                raise SkillDefinitionError("GitHub source must look like /<owner>/<repo>")
+                raise SkillDefinitionError("GitHub 来源必须形如 /<owner>/<repo>")
             owner, repo = parts[0], parts[1].removesuffix(".git")
             ref = "HEAD"
             subpath = ""
@@ -417,7 +419,7 @@ class SkillInstaller:
         if strip_root:
             root = self._strip_archive_root(root)
         if not root.exists() or not root.is_dir():
-            raise SkillDefinitionError(f"Skill source is not a directory: {root}")
+            raise SkillDefinitionError(f"技能来源不是目录：{root}")
         candidates: list[Path] = []
         if (root / SKILL_FILENAME).is_file():
             candidates = [root]
@@ -433,7 +435,7 @@ class SkillInstaller:
                     candidates.append(current)
                     dirnames[:] = []
         if not candidates:
-            raise SkillDefinitionError(f"No {SKILL_FILENAME} found under {root}")
+            raise SkillDefinitionError(f"在 {root} 下未找到 {SKILL_FILENAME}")
         if select:
             wanted = {item.strip() for item in select if item.strip()}
             filtered = []
@@ -446,7 +448,7 @@ class SkillInstaller:
                     filtered.append(candidate)
             candidates = filtered
             if not candidates:
-                raise SkillDefinitionError("No skill matched the requested selection")
+                raise SkillDefinitionError("没有技能匹配请求的选择")
         return sorted(candidates, key=lambda path: path.as_posix())
 
     def _load_package(
@@ -455,7 +457,7 @@ class SkillInstaller:
         definition = load_skill(package / SKILL_FILENAME, base=package)
         files = read_package_files(package)
         if not package_has_skill(files):
-            raise SkillDefinitionError(f"Skill package is missing {SKILL_FILENAME}: {package}")
+            raise SkillDefinitionError(f"技能包缺少 {SKILL_FILENAME}：{package}")
         content_hash = hash_files(files)
         return definition, files, content_hash
 
@@ -530,7 +532,7 @@ class SkillInstaller:
                 actor.user_id,
             }:
                 raise SkillDefinitionError(
-                    f"Skill {definition.name!r} is owned by another scope"
+                    f"技能 {definition.name!r} 属于其他范围"
                 )
             created = False
             existing_version = await self.repo.version_by_hash(skill.id, content_hash)
@@ -577,7 +579,7 @@ class SkillInstaller:
         stored = self.store.write_package(files, relative)
         if stored.content_hash != content_hash:
             raise SkillDefinitionError(
-                f"Published package hash mismatch for {definition.name!r}: "
+                f"技能 {definition.name!r} 的已发布包哈希不匹配："
                 f"{stored.content_hash} != {content_hash}"
             )
         version = SkillVersion(
@@ -657,7 +659,7 @@ def system_actor() -> UserContext:
     return UserContext(
         user_id="system",
         username="system",
-        display_name="System",
+        display_name="系统",
         is_superuser=True,
         roles=["admin"],
         permissions={"*"},

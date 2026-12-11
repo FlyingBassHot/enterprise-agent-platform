@@ -143,7 +143,7 @@ async def test_update_plan_tool_validates_and_returns_plan() -> None:
     assert output["count"] == 2
     assert output["plan"] == plan
 
-    with pytest.raises(ToolError, match="Invalid plan"):
+    with pytest.raises(ToolError, match="计划无效"):
         await update_plan_tool(
             {"plan": [{"id": "1", "title": "坏状态", "status": "doneish"}]},
             _ctx(tool_name=PLAN_TOOL_NAME),
@@ -356,11 +356,11 @@ async def test_read_artifact_denies_other_user(
     )
     assert upload.status_code == 201, upload.text
 
-    username = f"viewer_{uuid.uuid4().hex[:8]}"
+    username = f"user_{uuid.uuid4().hex[:8]}"
     created = await client.post(
         f"{API}/users",
         headers=admin,
-        json={"username": username, "password": "viewer-pass-123", "role_names": ["viewer"]},
+        json={"username": username, "password": "user-pass-123", "role_names": ["user"]},
     )
     assert created.status_code == 201, created.text
 
@@ -379,7 +379,7 @@ async def test_read_artifact_denies_other_user(
 async def test_http_request_denied_without_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = get_settings()
     monkeypatch.setattr(settings, "http_tool_allowed_hosts", [])
-    with pytest.raises(ToolError, match="disabled"):
+    with pytest.raises(ToolError, match="禁用"):
         await builtin_http.http_request_tool(
             {"url": "https://api.example.com/health"},
             _ctx(tool_name="platform_http_request"),
@@ -394,7 +394,7 @@ async def test_http_request_blocks_private_address(monkeypatch: pytest.MonkeyPat
         return [ipaddress.ip_address("127.0.0.1")]
 
     monkeypatch.setattr(builtin_http, "_resolve_addresses", _resolve)
-    with pytest.raises(ToolError, match="non-public"):
+    with pytest.raises(ToolError, match="非公网"):
         await builtin_http.http_request_tool(
             {"url": "http://localhost:8080/admin"},
             _ctx(tool_name="platform_http_request"),
@@ -411,7 +411,7 @@ async def test_http_request_rejects_unlisted_host_in_allowlist(
         return [ipaddress.ip_address("93.184.216.34")]
 
     monkeypatch.setattr(builtin_http, "_resolve_addresses", _resolve)
-    with pytest.raises(ToolError, match="not in APP_HTTP_TOOL_ALLOWED_HOSTS"):
+    with pytest.raises(ToolError, match="不在 APP_HTTP_TOOL_ALLOWED_HOSTS"):
         await builtin_http.http_request_tool(
             {"url": "https://api.example.org/data"},
             _ctx(tool_name="platform_http_request"),
@@ -480,7 +480,7 @@ async def test_http_request_caps_response_and_does_not_follow_redirects(
 async def test_http_request_forbids_host_header(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = get_settings()
     monkeypatch.setattr(settings, "http_tool_allowed_hosts", ["api.example.com"])
-    with pytest.raises(ToolError, match="must not be set"):
+    with pytest.raises(ToolError, match="不允许由工具设置"):
         await builtin_http.http_request_tool(
             {"url": "https://api.example.com/", "headers": {"Host": "internal"}},
             _ctx(tool_name="platform_http_request"),
@@ -510,7 +510,7 @@ async def test_sync_native_skips_conflicting_source_type(
         Tool(
             name=name,
             display_name=name,
-            description="operator-owned http tool",
+            description="user-owned http tool",
             version="1.0.0",
             source_type="http",
             input_schema={"type": "object", "properties": {}},
@@ -701,7 +701,7 @@ async def test_web_search_requires_configuration(
 ) -> None:
     monkeypatch.setattr(get_settings(), "search_url", "", raising=False)
 
-    with pytest.raises(ToolError, match="not configured"):
+    with pytest.raises(ToolError, match="未配置"):
         await web_search_tool({"query": "hello"}, _ctx())
 
 
@@ -801,7 +801,7 @@ async def test_web_fetch_blocks_private_addresses(
 
     monkeypatch.setattr(builtin_web_fetch, "_resolve_addresses", private_addresses)
 
-    with pytest.raises(ToolError, match="non-public"):
+    with pytest.raises(ToolError, match="非公网"):
         await web_fetch_tool({"url": "https://example.test"}, _ctx())
 
 
@@ -914,7 +914,7 @@ async def test_run_code_fails_when_docker_is_missing(
 
     monkeypatch.setattr(builtin_sandbox, "_docker", missing)
 
-    with pytest.raises(ToolError, match="Docker is not installed"):
+    with pytest.raises(ToolError, match="未安装 Docker"):
         await run_code_tool({"code": "print(1)"}, _sandbox_ctx())
 
 
@@ -928,7 +928,7 @@ async def test_run_code_fails_when_image_is_missing(
 
     monkeypatch.setattr(builtin_sandbox, "_docker", missing)
 
-    with pytest.raises(ToolError, match="not available"):
+    with pytest.raises(ToolError, match="不可用"):
         await run_code_tool({"code": "print(1)"}, _sandbox_ctx())
 
 
@@ -937,7 +937,7 @@ async def test_run_code_javascript_requires_node_image(
 ) -> None:
     monkeypatch.setattr(get_settings(), "sandbox_node_image", "")
 
-    with pytest.raises(ToolError, match="JavaScript sandbox is not configured"):
+    with pytest.raises(ToolError, match="JavaScript 沙箱未配置"):
         await run_code_tool(
             {"code": "console.log(1)", "language": "javascript"}, _sandbox_ctx()
         )
@@ -970,7 +970,7 @@ async def test_run_code_disabled_fails_closed(
 ) -> None:
     monkeypatch.setattr(get_settings(), "sandbox_enabled", False)
 
-    with pytest.raises(ToolError, match="disabled"):
+    with pytest.raises(ToolError, match="禁用"):
         await run_code_tool({"code": "print(1)"}, _sandbox_ctx())
 
 
@@ -1195,7 +1195,7 @@ async def test_browser_navigation_timeout_cleans_up(
     state = _install_fake_browser(monkeypatch, driver)
     monkeypatch.setattr(get_settings(), "browser_timeout_seconds", 2)
 
-    with pytest.raises(ToolError, match="did not finish loading"):
+    with pytest.raises(ToolError, match="加载完成"):
         await browser_tool({"url": "https://example.test/slow"}, _browser_ctx())
 
     assert driver.quit_called is True
@@ -1236,7 +1236,7 @@ async def test_browser_disabled_by_config(monkeypatch: pytest.MonkeyPatch) -> No
         lambda *args: created.append(args) or FakeBrowserDriver(),
     )
 
-    with pytest.raises(ToolError, match="disabled"):
+    with pytest.raises(ToolError, match="禁用"):
         await browser_tool({"url": "https://example.test"}, _browser_ctx())
 
     assert created == []

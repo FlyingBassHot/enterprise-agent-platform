@@ -1,0 +1,90 @@
+ Image enterprise-agent-platform-backend Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 690B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile.backend
+#2 transferring dockerfile: 1.16kB done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for ghcr.io/astral-sh/uv:latest
+#3 DONE 0.0s
+
+#4 [internal] load metadata for docker.io/library/python:3.12-slim
+#4 DONE 0.0s
+
+#5 [internal] load .dockerignore
+#5 transferring context: 217B done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 DONE 0.0s
+
+#7 [base  1/15] FROM docker.io/library/python:3.12-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
+#7 resolve docker.io/library/python:3.12-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 0.0s done
+#7 DONE 0.0s
+
+#8 FROM ghcr.io/astral-sh/uv:latest@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d
+#8 resolve ghcr.io/astral-sh/uv:latest@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d 0.0s done
+#8 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 276.08MB 0.8s done
+#6 DONE 0.8s
+
+#9 [base  2/15] COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+#9 CACHED
+
+#10 [base  3/15] WORKDIR /app
+#10 CACHED
+
+#11 [base  4/15] COPY backend/pyproject.toml backend/uv.lock ./
+#11 CACHED
+
+#12 [base  5/15] RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked     uv sync --frozen --no-dev --no-install-project
+#12 CACHED
+
+#13 [base  6/15] COPY .build/debs /tmp/debs
+#13 CACHED
+
+#14 [base  7/15] RUN apt-get install -y --no-install-recommends /tmp/debs/*.deb     && rm -rf /tmp/debs /var/lib/apt/lists/*
+#14 CACHED
+
+#15 [base  8/15] COPY backend/app ./app
+#15 DONE 0.3s
+
+#16 [base  9/15] COPY backend/migrations ./migrations
+#16 DONE 0.1s
+
+#17 [base 10/15] COPY backend/alembic.ini ./
+#17 DONE 0.0s
+
+#18 [base 11/15] COPY backend/scripts ./scripts
+#18 DONE 1.4s
+
+#19 [base 12/15] COPY backend/seed ./seed
+#19 DONE 0.0s
+
+#20 [base 13/15] COPY backend/entrypoint.sh ./
+#20 DONE 0.0s
+
+#21 [base 14/15] COPY builtin_skills ./builtin_skills
+#21 DONE 0.0s
+
+#22 [base 15/15] RUN mkdir -p /data/files /data/skills
+#22 DONE 0.1s
+
+#23 exporting to image
+#23 exporting layers
+#23 exporting layers 0.2s done
+#23 exporting manifest sha256:145e7b7f2328d76694c5c8311a38b4301f9fd0a1858724a6fb059bce55a176da done
+#23 exporting config sha256:8de3f84c690c7357ff66cf7918c07b68b781e76c97306d0d8e83bf1bbf86ee19 done
+#23 exporting attestation manifest sha256:70b164d2739a4b1e4cc1797b1a7a6911cea4ef79a9ab3644a7a0a35cf7382805 done
+#23 exporting manifest list sha256:bbc4f666af813e0fe4ae6ab7a33f878a668f3ca32aebd6daf4167a60077a964d done
+#23 naming to docker.io/library/enterprise-agent-platform-backend:latest done
+#23 unpacking to docker.io/library/enterprise-agent-platform-backend:latest 0.1s done
+#23 DONE 0.4s
+
+#24 resolving provenance for metadata file
+#24 DONE 0.0s
+ Image enterprise-agent-platform-backend Built 

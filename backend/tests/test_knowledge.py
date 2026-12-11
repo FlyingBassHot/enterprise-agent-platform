@@ -88,24 +88,30 @@ def convert_office(source: Path, target: str, outdir: Path) -> Path:
 async def create_base(
     client: AsyncClient, headers: dict[str, str], **overrides: object
 ) -> dict:
-    payload = {
-        "name": unique("kb"),
-        "description": "test base",
-        "access_scope": "public",
-        "chunk_size": 200,
-        "chunk_overlap": 20,
+    """Return the caller's personal base, applying allowed overrides via PATCH."""
+
+    response = await client.get("/api/v1/user/knowledge", headers=headers)
+    assert response.status_code == 200, response.text
+    base = response.json()
+    patch = {
+        key: overrides[key]
+        for key in ("name", "description", "chunk_size", "chunk_overlap")
+        if overrides.get(key) is not None
     }
-    payload.update(overrides)
-    response = await client.post(KNOWLEDGE, headers=headers, json=payload)
-    assert response.status_code == 201, response.text
-    return response.json()
+    if patch:
+        updated = await client.patch(
+            f"{KNOWLEDGE}/{base['id']}", headers=headers, json=patch
+        )
+        assert updated.status_code == 200, updated.text
+        base = updated.json()
+    return base
 
 
 async def create_user(
     client: AsyncClient,
     admin: dict[str, str],
     *,
-    role_names: Iterable[str] = ("viewer",),
+    role_names: Iterable[str] = ("user",),
     department_id: str | None = None,
 ) -> tuple[dict, dict[str, str]]:
     username = unique("user")
@@ -494,31 +500,31 @@ async def test_local_vector_store_hybrid_keyword_and_metadata() -> None:
 # ------------------------------------------------------------------- API: base CRUD
 
 
-async def test_knowledge_base_crud_and_ownership(
+async def test_personal_base_provisioning_and_isolation(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
     owner, owner_headers = await create_user(
-        client, admin, role_names=("developer",)
+        client, admin, role_names=("user",)
     )
-    other, other_headers = await create_user(client, admin, role_names=("developer",))
-    _viewer, viewer_headers = await create_user(client, admin, role_names=("viewer",))
+    _other, other_headers = await create_user(client, admin, role_names=("user",))
+    _stranger, stranger_headers = await create_user(client, admin, role_names=("user",))
 
-    base = await create_base(client, owner_headers, access_scope="private")
+    base = await create_base(client, owner_headers)
     assert base["owner_id"] == owner["id"]
+    assert base["is_personal"] is True
+    assert base["access_scope"] == "private"
     assert base["status"] == "active"
     assert base["document_count"] == 0
 
     listed = await client.get(KNOWLEDGE, headers=owner_headers)
     assert listed.status_code == 200
-    assert base["id"] in {item["id"] for item in listed.json()}
+    assert {item["id"] for item in listed.json()} == {base["id"]}
 
-    viewer_listed = await client.get(KNOWLEDGE, headers=viewer_headers)
-    assert viewer_listed.status_code == 200
-    assert base["id"] not in {item["id"] for item in viewer_listed.json()}
+    stranger_listed = await client.get(KNOWLEDGE, headers=stranger_headers)
+    assert stranger_listed.status_code == 200
+    assert base["id"] not in {item["id"] for item in stranger_listed.json()}
 
-    denied = await client.get(f"{KNOWLEDGE}/{base['id']}", headers=viewer_headers)
-    assert denied.status_code == 403
-
+    assert (await client.get(f"{KNOWLEDGE}/{base['id']}", headers=stranger_headers)).status_code == 403
     other_update = await client.patch(
         f"{KNOWLEDGE}/{base['id']}", headers=other_headers, json={"description": "hijack"}
     )
@@ -531,27 +537,38 @@ async def test_knowledge_base_crud_and_ownership(
     )
     assert updated.status_code == 200, updated.text
     assert updated.json()["description"] == "updated"
-    assert updated.json()["access_scope"] == "public"
+    # Public/department scopes are not available; the personal base stays private.
+    assert updated.json()["access_scope"] == "private"
 
-    viewer_get = await client.get(f"{KNOWLEDGE}/{base['id']}", headers=viewer_headers)
-    assert viewer_get.status_code == 200
+    assert (await client.get(f"{KNOWLEDGE}/{base['id']}", headers=stranger_headers)).status_code == 403
 
+    # The personal base cannot be deleted, only its documents.
     deleted = await client.delete(f"{KNOWLEDGE}/{base['id']}", headers=owner_headers)
-    assert deleted.status_code == 204
-    missing = await client.get(f"{KNOWLEDGE}/{base['id']}", headers=owner_headers)
-    assert missing.status_code == 404
+    assert deleted.status_code == 409
+    assert (await client.get(f"{KNOWLEDGE}/{base['id']}", headers=owner_headers)).status_code == 200
+    assert (await client.get(f"{KNOWLEDGE}/missing-base", headers=owner_headers)).status_code == 404
 
 
-async def test_duplicate_base_name_conflicts(
+async def test_post_knowledge_base_is_idempotent_per_user(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    base = await create_base(client, admin)
-    response = await client.post(
+    _owner, owner_headers = await create_user(client, admin, role_names=("user",))
+    _other, other_headers = await create_user(client, admin, role_names=("user",))
+
+    first = await create_base(client, owner_headers)
+    second = await client.post(
         KNOWLEDGE,
-        headers=admin,
-        json={"name": base["name"], "description": "", "access_scope": "public"},
+        headers=owner_headers,
+        json={"name": "ignored-name", "description": "", "access_scope": "public"},
     )
-    assert response.status_code == 409
+    assert second.status_code == 201, second.text
+    assert second.json()["id"] == first["id"]
+    assert second.json()["is_personal"] is True
+
+    other = await create_base(client, other_headers)
+    assert other["id"] != first["id"]
+    # Names are unique per owner only; both personal names may coexist.
+    assert other["owner_id"] != first["owner_id"]
 
 
 # ------------------------------------------------------- API: ingestion and search
@@ -560,6 +577,7 @@ async def test_duplicate_base_name_conflicts(
 async def test_upload_chunks_embeddings_and_search(
     client: AsyncClient, admin: dict[str, str], db
 ) -> None:
+    _user, admin = await create_user(client, admin, role_names=("user",))
     base = await create_base(client, admin, chunk_size=120, chunk_overlap=20)
     content = (
         b"Quarterly revenue audit\n\n"
@@ -613,6 +631,7 @@ async def test_upload_chunks_embeddings_and_search(
 async def test_markdown_section_metadata_and_filters(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
+    _user, admin = await create_user(client, admin, role_names=("user",))
     base = await create_base(client, admin)
     finance = await upload(
         client,
@@ -659,6 +678,7 @@ async def test_markdown_section_metadata_and_filters(
 async def test_upload_rejects_unsupported_and_empty(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
+    _user, admin = await create_user(client, admin, role_names=("user",))
     base = await create_base(client, admin)
     unsupported = await client.post(
         f"{KNOWLEDGE}/{base['id']}/documents",
@@ -678,6 +698,7 @@ async def test_upload_rejects_unsupported_and_empty(
 async def test_upload_legacy_doc_with_invalid_bytes_fails_processing(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
+    _user, admin = await create_user(client, admin, role_names=("user",))
     base = await create_base(client, admin)
     document = await upload(
         client,
@@ -696,85 +717,84 @@ async def test_upload_legacy_doc_with_invalid_bytes_fails_processing(
 # ------------------------------------------------------------- API: access control
 
 
-async def test_private_department_and_explicit_grants(
-    client: AsyncClient, admin: dict[str, str]
+async def test_cross_user_access_and_legacy_grants_are_denied(
+    client: AsyncClient, admin: dict[str, str], db
 ) -> None:
-    finance_base = await create_base(
-        client,
-        admin,
-        access_scope="department",
-        department_id="finance",
+    owner, owner_headers = await create_user(client, admin, role_names=("user",))
+    stranger, stranger_headers = await create_user(
+        client, admin, role_names=("user",)
     )
-    finance_doc = await upload(
+    base = await create_base(client, owner_headers)
+    document = await upload(
         client,
-        admin,
-        finance_base["id"],
-        "finance.txt",
-        b"Budget approval policy for finance department expenses.",
-    )
-    await wait_for_status(client, admin, finance_doc["id"])
-
-    _, finance_headers = await create_user(client, admin, department_id="finance")
-    hr_user, hr_headers = await create_user(client, admin, department_id="hr")
-
-    assert (await client.get(f"{KNOWLEDGE}/{finance_base['id']}", headers=finance_headers)).status_code == 200
-    assert (await client.get(f"{KNOWLEDGE}/{finance_base['id']}", headers=hr_headers)).status_code == 403
-    assert (await client.get(f"{DOCUMENTS}/{finance_doc['id']}", headers=hr_headers)).status_code == 403
-    department_denied = await client.post(
-        f"{KNOWLEDGE}/{finance_base['id']}/search",
-        headers=hr_headers,
-        json={"query": "budget"},
-    )
-    assert department_denied.status_code == 403
-    assert await search(client, finance_headers, finance_base["id"], "budget")
-
-    private_base = await create_base(client, admin, access_scope="private")
-    private_doc = await upload(
-        client,
-        admin,
-        private_base["id"],
-        "secret.txt",
+        owner_headers,
+        base["id"],
+        "private.txt",
         b"Secret merger memo and acquisition details.",
     )
-    await wait_for_status(client, admin, private_doc["id"])
+    await wait_for_status(client, owner_headers, document["id"])
 
-    assert (await client.get(f"{KNOWLEDGE}/{private_base['id']}", headers=hr_headers)).status_code == 403
-    search_denied = await client.post(
-        f"{KNOWLEDGE}/{private_base['id']}/search",
-        headers=hr_headers,
-        json={"query": "merger"},
-    )
-    assert search_denied.status_code == 403
-    assert (await client.get(f"{DOCUMENTS}/{private_doc['id']}", headers=hr_headers)).status_code == 403
+    for suffix in ("", "/preview", "/original", "/chunks", "/versions"):
+        denied = await client.get(f"{DOCUMENTS}/{document['id']}{suffix}", headers=stranger_headers)
+        assert denied.status_code == 403, (suffix, denied.text)
+    assert (
+        await client.get(f"{KNOWLEDGE}/{base['id']}", headers=stranger_headers)
+    ).status_code == 403
+    assert (
+        await client.get(
+            f"{KNOWLEDGE}/{base['id']}/documents", headers=stranger_headers
+        )
+    ).status_code == 403
+    assert (
+        await client.post(
+            f"{KNOWLEDGE}/{base['id']}/documents",
+            headers=stranger_headers,
+            files={"file": ("x.txt", b"x", "text/plain")},
+        )
+    ).status_code == 403
+    assert (
+        await client.post(
+            f"{KNOWLEDGE}/{base['id']}/search",
+            headers=stranger_headers,
+            json={"query": "merger"},
+        )
+    ).status_code == 403
+    assert (
+        await client.delete(f"{DOCUMENTS}/{document['id']}", headers=stranger_headers)
+    ).status_code == 403
 
+    # Legacy explicit grants never widen the personal knowledge base.
     await grant(
         client,
         admin,
         resource_type="knowledge_base",
-        resource_id=private_base["id"],
-        subject_id=hr_user["id"],
+        resource_id=base["id"],
+        subject_id=stranger["id"],
     )
-    assert (await client.get(f"{KNOWLEDGE}/{private_base['id']}", headers=hr_headers)).status_code == 200
-    documents_after_grant = await client.get(
-        f"{KNOWLEDGE}/{private_base['id']}/documents", headers=hr_headers
-    )
-    assert documents_after_grant.json() == []
-    assert await search(client, hr_headers, private_base["id"], "merger") == []
-
     await grant(
         client,
         admin,
         resource_type="document",
-        resource_id=private_doc["id"],
-        subject_id=hr_user["id"],
+        resource_id=document["id"],
+        subject_id=stranger["id"],
     )
-    assert (await client.get(f"{DOCUMENTS}/{private_doc['id']}", headers=hr_headers)).status_code == 200
-    grants_hits = await search(client, hr_headers, private_base["id"], "merger memo")
-    assert grants_hits
-    assert grants_hits[0]["document_id"] == private_doc["id"]
+    assert (
+        await client.get(f"{KNOWLEDGE}/{base['id']}", headers=stranger_headers)
+    ).status_code == 403
+    assert (
+        await client.get(f"{DOCUMENTS}/{document['id']}", headers=stranger_headers)
+    ).status_code == 403
 
-    public_base = await create_base(client, admin, access_scope="public")
-    assert (await client.get(f"{KNOWLEDGE}/{public_base['id']}", headers=finance_headers)).status_code == 200
+    stranger_context = await PermissionService(db).load_context(stranger["id"])
+    service = KnowledgeService(db)
+    assert (
+        await service.search(
+            knowledge_base_ids=[base["id"]],
+            query="merger",
+            user=stranger_context,
+        )
+        == []
+    )
 
 
 # --------------------------------------------------------- service: binding checks
@@ -783,36 +803,44 @@ async def test_private_department_and_explicit_grants(
 async def test_validate_bindings(
     client: AsyncClient, admin: dict[str, str], db
 ) -> None:
-    owner, owner_headers = await create_user(client, admin, role_names=("developer",))
-    _, other_headers = await create_user(client, admin, role_names=("developer",))
+    owner, owner_headers = await create_user(client, admin, role_names=("user",))
+    other, other_headers = await create_user(client, admin, role_names=("user",))
 
-    public_base = await create_base(client, owner_headers, access_scope="public")
-    private_base = await create_base(client, owner_headers, access_scope="private")
-    disabled_base = await create_base(
-        client, owner_headers, access_scope="public", status="disabled"
+    personal = await create_base(client, owner_headers)
+    other_personal = await create_base(client, other_headers)
+    legacy = KnowledgeBase(
+        id="legacy-disabled-base",
+        name="legacy-disabled-base",
+        description="",
+        owner_id=owner["id"],
+        tenant_id="default",
+        access_scope="private",
+        status="disabled",
+        is_personal=False,
+        embedding_model=get_settings().embedding_model,
+        index_version=get_settings().embedding_index_version,
+        chunk_size=900,
+        chunk_overlap=120,
     )
+    db.add(legacy)
+    await db.commit()
 
     owner_context = await PermissionService(db).load_context(owner["id"])
     assert isinstance(owner_context, UserContext)
     service = KnowledgeService(db)
-    validated = await service.validate_bindings([public_base["id"]], owner_context)
-    assert [item.id for item in validated] == [public_base["id"]]
+    validated = await service.validate_bindings([personal["id"]], owner_context)
+    assert [item.id for item in validated] == [personal["id"]]
 
-    with pytest.raises(AppValidationError) as missing:
+    with pytest.raises(AppValidationError):
         await service.validate_bindings(["does-not-exist"], owner_context)
-    assert "unknown" in missing.value.message
+    with pytest.raises(AppValidationError):
+        await service.validate_bindings([legacy.id], owner_context)
 
-    with pytest.raises(AppValidationError) as disabled:
-        await service.validate_bindings([disabled_base["id"]], owner_context)
-    assert "disabled" in disabled.value.message
-
-    # Admin owns nothing here; private bases are not readable by a different developer.
-    other_user = await client.get("/api/v1/auth/me", headers=other_headers)
-    other_context = await PermissionService(db).load_context(other_user.json()["id"])
+    other_context = await PermissionService(db).load_context(other["id"])
     with pytest.raises(AppValidationError) as denied:
-        await service.validate_bindings([private_base["id"]], other_context)
-    assert "access denied" in denied.value.message
-    assert private_base["id"] in denied.value.details["denied"]
+        await service.validate_bindings([personal["id"]], other_context)
+    assert personal["id"] in denied.value.details["invalid"]
+    assert other_personal["id"] != personal["id"]
 
 
 # -------------------------------------------------------------- reprocess and delete
@@ -821,6 +849,7 @@ async def test_validate_bindings(
 async def test_reprocess_increments_version_and_replaces_chunks(
     client: AsyncClient, admin: dict[str, str], db
 ) -> None:
+    _user, admin = await create_user(client, admin, role_names=("user",))
     base = await create_base(client, admin)
     document = await upload(
         client, admin, base["id"], "policy.txt", b"First version of the travel policy."
@@ -833,7 +862,7 @@ async def test_reprocess_increments_version_and_replaces_chunks(
     )
     assert reprocessed.status_code == 200, reprocessed.text
     assert reprocessed.json()["version"] == 2
-    assert reprocessed.json()["status"] in {"pending", "processing", "ready"}
+    assert reprocessed.json()["status"] in {"pending", "processing", "indexing", "ready"}
 
     second = await wait_for_status(client, admin, document["id"])
     assert second["version"] == 2
@@ -846,11 +875,21 @@ async def test_reprocess_increments_version_and_replaces_chunks(
     )
     assert version_rows == 2
 
-    chunk_versions = (
-        await db.scalars(
-            select(DocumentChunk.version).where(DocumentChunk.document_id == document["id"])
-        )
-    ).all()
+    deadline = time.monotonic() + 5.0
+    while True:
+        chunk_versions = (
+            await db.scalars(
+                select(DocumentChunk.version).where(
+                    DocumentChunk.document_id == document["id"]
+                )
+            )
+        ).all()
+        if chunk_versions and set(chunk_versions) == {2}:
+            break
+        if time.monotonic() >= deadline:
+            break
+        await db.rollback()
+        await asyncio.sleep(0.05)
     assert chunk_versions and set(chunk_versions) == {2}
 
     hits = await search(client, admin, base["id"], "travel policy")
@@ -861,6 +900,7 @@ async def test_reprocess_increments_version_and_replaces_chunks(
 async def test_delete_document_removes_search_results(
     client: AsyncClient, admin: dict[str, str], db
 ) -> None:
+    _user, admin = await create_user(client, admin, role_names=("user",))
     base = await create_base(client, admin)
     document = await upload(
         client, admin, base["id"], "delete.txt", b"Unique deletion sentinel content about penguins."
@@ -895,16 +935,22 @@ async def test_delete_document_removes_search_results(
     assert documents == 0
 
 
-async def test_delete_base_cascades_documents_and_chunks(
+async def test_personal_base_cannot_be_deleted(
     client: AsyncClient, admin: dict[str, str], db
 ) -> None:
-    base = await create_base(client, admin)
+    _user, headers = await create_user(client, admin, role_names=("user",))
+    base = await create_base(client, headers)
     document = await upload(
-        client, admin, base["id"], "cascade.txt", b"Cascade removal content."
+        client, headers, base["id"], "cascade.txt", b"Cascade removal content."
     )
-    await wait_for_status(client, admin, document["id"])
+    await wait_for_status(client, headers, document["id"])
 
-    assert (await client.delete(f"{KNOWLEDGE}/{base['id']}", headers=admin)).status_code == 204
+    assert (await client.delete(f"{KNOWLEDGE}/{base['id']}", headers=headers)).status_code == 409
+    assert await db.scalar(
+        select(func.count(Document.id)).where(Document.knowledge_base_id == base["id"])
+    ) == 1
+
+    assert (await client.delete(f"{DOCUMENTS}/{document['id']}", headers=headers)).status_code == 204
     assert await db.scalar(
         select(func.count(Document.id)).where(Document.knowledge_base_id == base["id"])
     ) == 0
@@ -921,6 +967,7 @@ async def test_wait_for_document_service(db) -> None:
 
 
 async def test_stale_processing_version_is_ignored(client, admin, db) -> None:
+    _user, admin = await create_user(client, admin, role_names=("user",))
     from app.modules.knowledge.service import KnowledgeService
 
     base = await client.post(

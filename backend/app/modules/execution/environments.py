@@ -22,7 +22,7 @@ from app.core.contracts import (
     EnvironmentResource,
     UserContext,
 )
-from app.core.exceptions import NotFoundError, PermissionDeniedError, ValidationError
+from app.core.exceptions import NotFoundError, ValidationError
 from app.infrastructure.database.session import get_session_factory
 from app.modules.execution.artifacts import read_artifact_for_tool
 from app.modules.execution.models import Artifact
@@ -40,14 +40,22 @@ class ArtifactWorkspace:
     async def open(self, *, execution_id: str, user: UserContext) -> EnvironmentDescriptor:
         execution = await self.repo.get_execution(execution_id)
         if execution is None:
-            raise NotFoundError(f"Execution {execution_id} not found")
-        if not user.is_superuser and execution.user_id != user.user_id:
-            raise PermissionDeniedError("No access to this execution's workspace")
+            raise NotFoundError(f"执行 {execution_id} 不存在")
+        if execution.user_id != user.user_id:
+            from app.modules.permission.service import PermissionService
+
+            await PermissionService(self.db).require_resource_access(
+                user,
+                resource_type="execution",
+                resource_id=execution.id,
+                action="read",
+                owner_id=execution.user_id,
+            )
         rows = await self._resources(execution_id, execution.conversation_id, execution.input_payload or {})
         return EnvironmentDescriptor(
             kind=KIND,
             environment_id=execution_id,
-            label=f"conversation {execution.conversation_id or 'detached'}",
+            label=f"会话 {execution.conversation_id or '未绑定'}",
             resources=[_to_resource(row) for row in rows[:MAX_DECLARED_RESOURCES]],
             constraints={
                 "read_only": True,
@@ -69,22 +77,30 @@ class ArtifactWorkspace:
     ) -> tuple[EnvironmentResource, bytes]:
         execution = await self.repo.get_execution(execution_id)
         if execution is None:
-            raise NotFoundError(f"Execution {execution_id} not found")
-        if not user.is_superuser and execution.user_id != user.user_id:
-            raise PermissionDeniedError("No access to this execution's workspace")
+            raise NotFoundError(f"执行 {execution_id} 不存在")
+        if execution.user_id != user.user_id:
+            from app.modules.permission.service import PermissionService
+
+            await PermissionService(self.db).require_resource_access(
+                user,
+                resource_type="execution",
+                resource_id=execution.id,
+                action="read",
+                owner_id=execution.user_id,
+            )
         rows = await self._resources(execution_id, execution.conversation_id, execution.input_payload or {})
         artifact = next((row for row in rows if row.id == resource_id), None)
         if artifact is None:
             raise NotFoundError(
-                f"Artifact {resource_id} is not part of this execution's workspace"
+                f"产物 {resource_id} 不属于该执行的工作区"
             )
         cap = int(get_settings().environment_max_resource_bytes)
         if max_bytes is not None:
             cap = min(cap, max_bytes)
         if artifact.size > cap:
             raise ValidationError(
-                f"Artifact {artifact.filename} exceeds the workspace read limit "
-                f"({artifact.size} > {cap} bytes)"
+                f"产物 {artifact.filename} 超出工作区读取限制"
+                f"（{artifact.size} > {cap} 字节）"
             )
         info, data = await read_artifact_for_tool(resource_id, user)
         resource = EnvironmentResource(

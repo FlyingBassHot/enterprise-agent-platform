@@ -91,7 +91,7 @@ class MCPService:
     ) -> MCPServerOut:
         self._require_admin(actor)
         if await self._get_by_name(payload.name) is not None:
-            raise ConflictError(f"MCP server {payload.name} already exists")
+            raise ConflictError(f"MCP 服务端 {payload.name} 已存在")
         values = payload.model_dump(mode="json")
         name = values.pop("name")
         server = MCPServer(name=name, created_by=actor.user_id, **values)
@@ -167,7 +167,7 @@ class MCPService:
             raise
         except Exception as exc:  # noqa: BLE001 - unknown SDK failure becomes a tool error
             error = ToolExecutionError(
-                f"MCP server {server.name} sync failed: {str(exc)[:1000]}"
+                f"MCP 服务端 {server.name} 同步失败：{str(exc)[:1000]}"
             )
             await self._record_sync_error(server, error.message)
             raise error from exc
@@ -286,31 +286,31 @@ class MCPService:
         for definition in remote:
             if definition.name in remote_names:
                 raise ToolDefinitionError(
-                    f"MCP server advertised duplicate tool {definition.name}"
+                    f"MCP 服务端发布了重复的工具 {definition.name}"
                 )
             remote_names.add(definition.name)
             name = synced_tool_name(server.name, definition.name)
             if name in names:
                 raise ToolDefinitionError(
-                    f"MCP tools {names[name]} and {definition.name} normalize to the "
-                    f"same registry name {name}"
+                    f"MCP 工具 {names[name]} 和 {definition.name} 规范化后得到"
+                    f"相同的注册名称 {name}"
                 )
             names[name] = definition.name
             try:
                 input_schema = _validate_object_schema(
                     definition.input_schema or {"type": "object", "properties": {}},
-                    f"tool {definition.name} input schema",
+                    f"工具 {definition.name} 的输入 schema",
                 )
                 output_schema = (
                     _validate_object_schema(
-                        definition.output_schema, f"tool {definition.name} output schema"
+                        definition.output_schema, f"工具 {definition.name} 的输出 schema"
                     )
                     if definition.output_schema
                     else {}
                 )
             except (ValueError, TypeError) as exc:
                 raise ToolDefinitionError(
-                    f"MCP tool {definition.name} has an invalid schema: {exc}"
+                    f"MCP 工具 {definition.name} 的 schema 无效：{exc}"
                 ) from exc
             prepared.append(
                 (
@@ -342,18 +342,18 @@ class MCPService:
             target = synced_by_remote.get(definition.name)
             if occupant is not None and occupant is not target:
                 conflicts.append(
-                    f"tool name {name} already exists ({occupant.source_type})"
+                    f"工具名称 {name} 已存在（{occupant.source_type}）"
                 )
         return conflicts
 
     async def _record_sync_error(self, server: MCPServer, message: str) -> None:
-        server.last_error = (message or "MCP sync failed")[:1000]
+        server.last_error = (message or "MCP 同步失败")[:1000]
         await self.db.commit()
 
     async def _load(self, server_id: str) -> MCPServer:
         server = await self.db.get(MCPServer, server_id)
         if server is None:
-            raise NotFoundError(f"MCP server {server_id} not found")
+            raise NotFoundError(f"MCP 服务端 {server_id} 不存在")
         return server
 
     async def _get_by_name(self, name: str) -> MCPServer | None:
@@ -383,7 +383,7 @@ class MCPService:
     @staticmethod
     def _require_admin(actor: UserContext) -> None:
         if not actor.has("tools:admin"):
-            raise PermissionDeniedError("Missing permission: tools:admin")
+            raise PermissionDeniedError("缺少权限：tools:admin")
 
     @staticmethod
     def _tool_out(tool: Tool, current_version: int) -> ToolOut:

@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.modules.permission.models import User
 from app.modules.tool.models import Tool, ToolExecution, ToolPermission, ToolVersion
 
 
@@ -54,6 +55,12 @@ class ToolRepository:
                 )
             ).all()
         )
+
+    async def users_by_ids(self, user_ids: Sequence[str]) -> dict[str, User]:
+        if not user_ids:
+            return {}
+        rows = await self.db.scalars(select(User).where(User.id.in_(list(user_ids))))
+        return {row.id: row for row in rows}
 
     async def grants_for_tools(self, tool_ids: Sequence[str]) -> dict[str, list[ToolPermission]]:
         if not tool_ids:

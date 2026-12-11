@@ -1,0 +1,5 @@
+enterprise-agent-platform-backend-1	Up 2 minutes (healthy)	enterprise-agent-platform-backend
+enterprise-agent-platform-frontend-1	Up 21 minutes	enterprise-agent-platform-frontend
+enterprise-agent-platform-frontend-user-1	Up 21 minutes	enterprise-agent-platform-frontend-user
+enterprise-agent-platform-qdrant-1	Up 22 hours (healthy)	qdrant/qdrant:v1.12.4
+enterprise-agent-platform-opencode-go-adapter-1	Up 39 hours (healthy)	af91cf76d3f8

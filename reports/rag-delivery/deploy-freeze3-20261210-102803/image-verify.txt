@@ -1,0 +1,6 @@
+cleanup script: present
+230:        vector = await KnowledgeIndexer(db).delete_document_points(
+325:    async def delete_document_points(
+Python 3.13.18
+LibreOffice 26.8.3.1 680(Build:1)
+List of available languages in "/usr/share/tesseract-ocr/5/tessdata/" (3): chi_sim eng osd 

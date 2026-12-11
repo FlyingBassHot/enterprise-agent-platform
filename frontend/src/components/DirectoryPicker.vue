@@ -8,6 +8,7 @@ import type { DirectoryEntry, DirectoryListing, FileRootInfo } from '@/types/api
 const props = defineProps<{
   modelValue: boolean
   title?: string
+  ownerId?: string
 }>()
 
 const emit = defineEmits<{
@@ -35,7 +36,7 @@ function describeError(value: unknown): string {
     ).response
     if (response?.data?.message) return response.data.message
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 async function load(path?: string) {
@@ -74,6 +75,7 @@ async function choose() {
     const root = await fileRootsApi.registerPath({
       path: current.path,
       name: name.value.trim(),
+      owner_id: props.ownerId || undefined,
     })
     ElMessage.success(`已添加工作区：${root.name}`)
     emit('created', root)

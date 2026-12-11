@@ -10,10 +10,13 @@ import type {
   AgentVersion,
   AvailableModel,
   ModelConfig,
+  ModelRoleInfo,
+  ModelRoleProbeResult,
   ModelCatalogEntry,
   ModelCatalogLookup,
   ModelHealth,
   ModelProvider,
+  ProviderProbe,
   PermissionInfo,
   PromptInfo,
   PromptVariable,
@@ -21,6 +24,7 @@ import type {
   ResolvedPrompt,
   RoleInfo,
   ToolInfo,
+  ToolDenialUser,
   ToolTestResult,
   ExecutionInfo,
   ExecutionDetail,
@@ -32,11 +36,18 @@ import type {
   ApprovalInfo,
   ArtifactInfo,
   AuditLogInfo,
-  AuditRulesResponse,
-  AuditReportResponse,
   KnowledgeBaseInfo,
   KnowledgeDocumentInfo,
   KnowledgeDocumentChunk,
+  AdminKnowledgePage,
+  AdminKnowledgeStats,
+  AdminKnowledgeUser,
+  AdminDocumentVersionInfo,
+  KnowledgePreviewInfo,
+  JobInfo,
+  JobStats,
+  RetrievalGenerationInfo,
+  RetrievalStatusInfo,
   KnowledgeSearchResponse,
   MCPServerInfo,
   MCPSyncResult,
@@ -52,7 +63,9 @@ import type {
   WorkflowValidation,
   WorkflowVersionInfo,
   ToolCallRecord,
+  UserCreate,
   UserInfo,
+  UserUpdate,
   WorkspaceAgentInfo,
   FileRootAccess,
   FileRootEntry,
@@ -68,6 +81,7 @@ import type {
   MemoryStats,
   AdminMemoryStats,
   AdminMemoryUser,
+  MemoryConsolidationRun,
   ContextInspectorSummary,
   ContextBudgetReport,
   CapabilityCategory,
@@ -87,8 +101,6 @@ export const agentsApi = {
     client.post<AgentValidation>(`/agents/${id}/validate`).then((r) => r.data),
   publish: (id: string, payload?: AgentPublishOptions) =>
     client.post<AgentInfo>(`/agents/${id}/publish`, payload || {}).then((r) => r.data),
-  unpublish: (id: string) =>
-    client.post<AgentInfo>(`/agents/${id}/unpublish`).then((r) => r.data),
   disable: (id: string) => client.post<AgentInfo>(`/agents/${id}/disable`).then((r) => r.data),
   access: (id: string) =>
     client.get<AgentAccessInfo[]>(`/agents/${id}/access`).then((r) => r.data),
@@ -134,6 +146,8 @@ export const modelsApi = {
   updateProvider: (id: string, payload: Record<string, unknown>) =>
     client.patch<ModelProvider>(`/model-providers/${id}`, payload).then((r) => r.data),
   removeProvider: (id: string) => client.delete(`/model-providers/${id}`),
+  probeProvider: (payload: Record<string, unknown>) =>
+    client.post<ProviderProbe>('/model-providers/probe', payload).then((r) => r.data),
   configs: () => client.get<ModelConfig[]>('/model-configs').then((r) => r.data),
   catalog: () =>
     client.get<ModelCatalogEntry[]>('/model-catalog').then((r) => r.data),
@@ -153,17 +167,38 @@ export const modelsApi = {
     client.post<ModelHealth>(`/model-configs/${id}/health`).then((r) => r.data),
 }
 
+export const modelRolesApi = {
+  list: () => client.get<ModelRoleInfo[]>('/model-roles').then((r) => r.data),
+  set: (
+    role: string,
+    payload: {
+      config_id: string | null
+      enabled?: boolean
+      embedding_dimensions?: number | null
+      max_input_tokens?: number | null
+      batch_size?: number | null
+    },
+  ) =>
+    client
+      .put<ModelRoleInfo>(`/model-roles/${encodeURIComponent(role)}`, payload)
+      .then((r) => r.data),
+  reset: (role: string) =>
+    client.delete(`/model-roles/${encodeURIComponent(role)}`).then(() => undefined),
+  probe: (role: string, timeout = 10) =>
+    client
+      .post<ModelRoleProbeResult>(`/model-roles/${encodeURIComponent(role)}/probe`, null, {
+        params: { timeout },
+      })
+      .then((r) => r.data),
+}
+
 export const usersApi = {
   list: () => client.get<UserInfo[]>('/users').then((r) => r.data),
-  create: (payload: Record<string, unknown>) =>
+  create: (payload: UserCreate) =>
     client.post<UserInfo>('/users', payload).then((r) => r.data),
-  update: (id: string, payload: Record<string, unknown>) =>
+  update: (id: string, payload: UserUpdate) =>
     client.patch<UserInfo>(`/users/${id}`, payload).then((r) => r.data),
   roles: () => client.get<RoleInfo[]>('/roles').then((r) => r.data),
-  createRole: (payload: Record<string, unknown>) =>
-    client.post<RoleInfo>('/roles', payload).then((r) => r.data),
-  updateRole: (id: string, payload: Record<string, unknown>) =>
-    client.patch<RoleInfo>(`/roles/${id}`, payload).then((r) => r.data),
   permissions: () => client.get<PermissionInfo[]>('/permissions').then((r) => r.data),
 }
 
@@ -179,6 +214,12 @@ export const toolsApi = {
     client.post<ToolTestResult>(`/tools/${id}/test`, payload).then((r) => r.data),
   enable: (id: string) => client.post<ToolInfo>(`/tools/${id}/enable`).then((r) => r.data),
   disable: (id: string) => client.post<ToolInfo>(`/tools/${id}/disable`).then((r) => r.data),
+  denials: (id: string) =>
+    client.get<ToolDenialUser[]>(`/tools/${id}/denials`).then((r) => r.data),
+  setDenials: (id: string, userIds: string[]) =>
+    client
+      .put<ToolDenialUser[]>(`/tools/${id}/denials`, { user_ids: userIds })
+      .then((r) => r.data),
 }
 
 export const executionsApi = {
@@ -330,15 +371,31 @@ export const workspaceApi = {
 }
 
 export const fileRootsApi = {
-  list: () => client.get<FileRootInfo[]>('/file-roots').then((r) => r.data),
+  list: (ownerId?: string) =>
+    client
+      .get<FileRootInfo[]>('/file-roots', {
+        params: ownerId ? { owner_id: ownerId } : undefined,
+      })
+      .then((r) => r.data),
   browse: (path?: string) =>
     client
       .get<DirectoryListing>('/file-system/directories', { params: { path } })
       .then((r) => r.data),
-  registerPath: (payload: { path: string; name?: string }) =>
+  registerPath: (payload: { path: string; name?: string; owner_id?: string }) =>
     client.post<FileRootInfo>('/file-roots/register', payload).then((r) => r.data),
-  create: (payload: { name: string; description?: string }) =>
+  create: (payload: { name: string; description?: string; owner_id?: string }) =>
     client.post<FileRootInfo>('/file-roots', payload).then((r) => r.data),
+  entries: (rootId: string, path = '') =>
+    client
+      .get<FileRootEntry[]>(`/file-roots/${rootId}/entries`, { params: { path } })
+      .then((r) => r.data),
+  downloadFile: (rootId: string, path: string) =>
+    client
+      .get<Blob>(`/file-roots/${rootId}/content`, {
+        params: { path },
+        responseType: 'blob',
+      })
+      .then((r) => r.data),
   grants: (rootId: string) =>
     client.get<FileRootGrant[]>(`/file-roots/${rootId}/permissions`).then((r) => r.data),
   grant: (rootId: string, payload: { agent_id: string; permission: FileRootPermission }) =>
@@ -383,16 +440,6 @@ export const artifactsApi = {
   downloadUrl: (id: string) => `/api/v1/artifacts/${id}/download`,
 }
 
-export const auditApi = {
-  rules: () => client.get<AuditRulesResponse>('/audit/rules').then((r) => r.data),
-  report: (payload: {
-    artifact_id: string
-    options?: Record<string, unknown>
-    max_anomalies?: number
-  }) => client.post<AuditReportResponse>('/audit/report', payload).then((r) => r.data),
-  sampleUrl: '/api/v1/audit/sample-file',
-}
-
 export const knowledgeApi = {
   listBases: () => client.get<KnowledgeBaseInfo[]>('/knowledge-bases').then((r) => r.data),
   createBase: (payload: Record<string, unknown>) =>
@@ -429,6 +476,240 @@ export const knowledgeApi = {
     client
       .post<KnowledgeSearchResponse>(`/knowledge-bases/${baseId}/search`, payload)
       .then((r) => r.data.results),
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+  return value as Record<string, unknown>
+}
+
+function readString(source: object, ...keys: string[]): string {
+  for (const key of keys) {
+    if (!(key in source)) continue
+    const value = Reflect.get(source, key)
+    if (value === null || value === undefined) continue
+    const text = String(value)
+    if (text) return text
+  }
+  return ''
+}
+
+function readNumber(source: object, ...keys: string[]): number | null {
+  for (const key of keys) {
+    if (!(key in source)) continue
+    const value = Reflect.get(source, key)
+    if (value === null || value === undefined || value === '') continue
+    const parsed = Number(value)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return null
+}
+
+function toAdminPage<T>(
+  data: unknown,
+  limit: number,
+  offset: number,
+  mapItem: (raw: unknown) => T,
+): AdminKnowledgePage<T> {
+  const list = Array.isArray(data) ? data : []
+  const record = Array.isArray(data) ? null : asRecord(data)
+  const rawItems = Array.isArray(data)
+    ? data
+    : record && Array.isArray(record.items)
+      ? record.items
+      : record && Array.isArray(record.documents)
+        ? record.documents
+        : []
+  const items = rawItems.map(mapItem)
+  return {
+    items,
+    total: record ? readNumber(record, 'total', 'count') : list.length,
+    limit: record ? readNumber(record, 'limit') ?? limit : limit,
+    offset: record ? readNumber(record, 'offset') ?? offset : offset,
+  }
+}
+
+export const adminKnowledgeApi = {
+  stats: async (): Promise<AdminKnowledgeStats> => {
+    const { data } = await client.get<unknown>('/admin/knowledge/stats')
+    const record = asRecord(data) || {}
+    return {
+      users: readNumber(record, 'users', 'user_count', 'total_users') ?? 0,
+      knowledge_bases:
+        readNumber(record, 'knowledge_bases', 'bases', 'total_knowledge_bases') ?? 0,
+      personal_bases: readNumber(record, 'personal_bases') ?? 0,
+      documents: readNumber(record, 'documents', 'total_documents') ?? 0,
+      ready_documents: readNumber(record, 'ready_documents') ?? 0,
+      chunks: readNumber(record, 'chunks', 'total_chunks') ?? 0,
+      bytes: readNumber(record, 'bytes', 'storage_bytes', 'total_bytes') ?? 0,
+      failed_documents: readNumber(record, 'failed_documents', 'failed') ?? 0,
+    }
+  },
+  users: (params: { limit?: number; offset?: number } = {}) =>
+    client
+      .get<unknown>('/admin/knowledge/users', { params })
+      .then(({ data }) =>
+        toAdminPage<AdminKnowledgeUser>(data, params.limit ?? 50, params.offset ?? 0, (raw) => {
+          const record = asRecord(raw) || {}
+          return {
+            user_id: readString(record, 'user_id', 'id'),
+            username: readString(record, 'username'),
+            display_name: readString(record, 'display_name', 'displayName') || '',
+            personal_base_id: readString(record, 'personal_base_id') || null,
+            documents: readNumber(record, 'documents', 'document_count') ?? 0,
+            chunks: readNumber(record, 'chunks', 'chunk_count') ?? 0,
+            bytes: readNumber(record, 'bytes', 'storage_bytes', 'size') ?? 0,
+          }
+        }),
+      ),
+  userBases: (userId: string) =>
+    client
+      .get<KnowledgeBaseInfo[]>(`/admin/knowledge/users/${encodeURIComponent(userId)}/knowledge-bases`)
+      .then((r) => r.data),
+  userDocuments: (
+    userId: string,
+    params: { purpose: string; limit?: number; offset?: number },
+  ) =>
+    client
+      .get<unknown>(`/admin/knowledge/users/${encodeURIComponent(userId)}/documents`, {
+        params,
+      })
+      .then(({ data }) =>
+        toAdminPage<KnowledgeDocumentInfo>(data, params.limit ?? 20, params.offset ?? 0, (raw) => {
+          const record = asRecord(raw) || {}
+          return {
+            id: readString(record, 'id'),
+            knowledge_base_id: readString(record, 'knowledge_base_id', 'knowledgeBaseId'),
+            owner_id: readString(record, 'owner_id', 'ownerId'),
+            department_id: null,
+            tenant_id: readString(record, 'tenant_id', 'tenantId'),
+            filename: readString(record, 'filename', 'name'),
+            content_type: readString(record, 'content_type', 'contentType'),
+            size: readNumber(record, 'size') ?? 0,
+            status: readString(record, 'status') || 'pending',
+            version: readNumber(record, 'version') ?? 1,
+            error: readString(record, 'error') || null,
+            metadata: asRecord(record.metadata) || {},
+            access_scope: readString(record, 'access_scope', 'accessScope') || 'private',
+            chunk_count: readNumber(record, 'chunk_count', 'chunkCount') ?? 0,
+            created_at: readString(record, 'created_at', 'createdAt'),
+            updated_at: readString(record, 'updated_at', 'updatedAt'),
+          }
+        }),
+      ),
+  baseDocuments: (
+    baseId: string,
+    params: { purpose: string; limit?: number; offset?: number },
+  ) =>
+    client
+      .get<unknown>(`/admin/knowledge-bases/${encodeURIComponent(baseId)}/documents`, {
+        params,
+      })
+      .then(({ data }) =>
+        toAdminPage<KnowledgeDocumentInfo>(data, params.limit ?? 20, params.offset ?? 0, (raw) => {
+          const record = asRecord(raw) || {}
+          return {
+            id: readString(record, 'id'),
+            knowledge_base_id: readString(record, 'knowledge_base_id', 'knowledgeBaseId'),
+            owner_id: readString(record, 'owner_id', 'ownerId'),
+            department_id: null,
+            tenant_id: readString(record, 'tenant_id', 'tenantId'),
+            filename: readString(record, 'filename', 'name'),
+            content_type: readString(record, 'content_type', 'contentType'),
+            size: readNumber(record, 'size') ?? 0,
+            status: readString(record, 'status') || 'pending',
+            version: readNumber(record, 'version') ?? 1,
+            error: readString(record, 'error') || null,
+            metadata: asRecord(record.metadata) || {},
+            access_scope: readString(record, 'access_scope', 'accessScope') || 'private',
+            chunk_count: readNumber(record, 'chunk_count', 'chunkCount') ?? 0,
+            created_at: readString(record, 'created_at', 'createdAt'),
+            updated_at: readString(record, 'updated_at', 'updatedAt'),
+          }
+        }),
+      ),
+  document: (documentId: string, purpose: string) =>
+    client
+      .get<KnowledgeDocumentInfo>(`/admin/documents/${encodeURIComponent(documentId)}`, {
+        params: { purpose },
+      })
+      .then((r) => r.data),
+  preview: async (documentId: string, purpose: string): Promise<KnowledgePreviewInfo> => {
+    const { data } = await client.get<unknown>(
+      `/admin/documents/${encodeURIComponent(documentId)}/preview`,
+      { params: { purpose } },
+    )
+    const record = asRecord(data) || {}
+    return {
+      document_id: readString(record, 'document_id', 'documentId') || documentId,
+      version: readNumber(record, 'version'),
+      markdown: readString(record, 'markdown', 'content', 'text'),
+      text: readString(record, 'text'),
+      sections: (Array.isArray(record.sections) ? record.sections : []).flatMap((item) => {
+        const section = asRecord(item)
+        if (!section) return []
+        return [
+          {
+            title: readString(section, 'title'),
+            page: readNumber(section, 'page'),
+            content: readString(section, 'content', 'text'),
+          },
+        ]
+      }),
+      parser_version: readString(record, 'parser_version', 'parserVersion') || null,
+      original_available:
+        typeof record.original_available === 'boolean'
+          ? record.original_available
+          : null,
+      warnings: (Array.isArray(record.warnings) ? record.warnings : []).map((warning) =>
+        String(warning),
+      ),
+    }
+  },
+  original: (documentId: string, purpose: string, signal?: AbortSignal) =>
+    client
+      .get<Blob>(`/admin/documents/${encodeURIComponent(documentId)}/original`, {
+        params: { purpose },
+        responseType: 'blob',
+        signal,
+      })
+      .then((r) => r.data),
+  versions: (documentId: string, purpose: string) =>
+    client
+      .get<AdminDocumentVersionInfo[]>(
+        `/admin/documents/${encodeURIComponent(documentId)}/versions`,
+        { params: { purpose } },
+      )
+      .then((r) => r.data),
+  chunks: (documentId: string, params: { purpose: string; limit?: number; offset?: number }) =>
+    client
+      .get<unknown>(`/admin/documents/${encodeURIComponent(documentId)}/chunks`, {
+        params,
+      })
+      .then(({ data }) =>
+        toAdminPage<KnowledgeDocumentChunk>(data, params.limit ?? 20, params.offset ?? 0, (raw) => {
+          const record = asRecord(raw) || {}
+          return {
+            id: readString(record, 'id'),
+            document_id: readString(record, 'document_id', 'documentId') || documentId,
+            version: readNumber(record, 'version') ?? 1,
+            chunk_index: readNumber(record, 'chunk_index', 'chunkIndex') ?? 0,
+            content: readString(record, 'content', 'text'),
+            char_count: readNumber(record, 'char_count', 'charCount') ?? 0,
+            metadata: asRecord(record.metadata) || {},
+          }
+        }),
+      ),
+  reprocess: (documentId: string) =>
+    client
+      .post<KnowledgeDocumentInfo>(`/admin/documents/${encodeURIComponent(documentId)}/reprocess`)
+      .then((r) => r.data),
+  revise: (documentId: string, payload: { content_markdown: string; expected_version?: number }) =>
+    client
+      .patch<KnowledgeDocumentInfo>(`/admin/documents/${encodeURIComponent(documentId)}`, payload)
+      .then((r) => r.data),
+  remove: (documentId: string) =>
+    client.delete(`/admin/documents/${encodeURIComponent(documentId)}`),
 }
 
 export const skillsApi = {
@@ -571,6 +852,92 @@ export const adminMemoriesApi = {
     client.delete(
       `/admin/memories/${encodeURIComponent(userId)}/${encodeURIComponent(memoryId)}`,
     ),
+  consolidationRuns: (userId: string, limit = 100) =>
+    client
+      .get<MemoryConsolidationRun[]>(
+        `/admin/memories/${encodeURIComponent(userId)}/consolidation-runs`,
+        { params: { limit } },
+      )
+      .then((r) => r.data),
+}
+
+export const adminJobsApi = {
+  stats: (params: { purpose: string; user_id?: string }) =>
+    client.get<JobStats>('/admin/jobs/stats', { params }).then((r) => r.data),
+  list: (params: {
+    purpose: string
+    user_id?: string
+    status?: string
+    job_type?: string
+    limit?: number
+    offset?: number
+  }) => client.get<JobInfo[]>('/admin/jobs', { params }).then((r) => r.data),
+  get: (id: string, purpose: string) =>
+    client
+      .get<JobInfo>(`/admin/jobs/${encodeURIComponent(id)}`, { params: { purpose } })
+      .then((r) => r.data),
+  cancel: (id: string, purpose: string) =>
+    client
+      .post<JobInfo>(`/admin/jobs/${encodeURIComponent(id)}/cancel`, null, {
+        params: { purpose },
+      })
+      .then((r) => r.data),
+  retry: (id: string, purpose: string) =>
+    client
+      .post<JobInfo>(`/admin/jobs/${encodeURIComponent(id)}/retry`, null, {
+        params: { purpose },
+      })
+      .then((r) => r.data),
+}
+
+export const retrievalAdminApi = {
+  // Mounted from app/modules/retrieval/router.py (prefix /admin/retrieval).
+  status: (probe = true) =>
+    client
+      .get<RetrievalStatusInfo>('/admin/retrieval/status', { params: { probe } })
+      .then((r) => r.data),
+  generations: (kind?: 'knowledge' | 'memory') =>
+    client
+      .get<RetrievalGenerationInfo[]>('/admin/retrieval/generations', {
+        params: kind ? { kind } : {},
+      })
+      .then((r) => r.data),
+  createGeneration: (payload: {
+    kind: 'knowledge' | 'memory'
+    provider?: string
+    model?: string
+    dimension?: number
+    index_version?: string
+  }) =>
+    client
+      .post<RetrievalGenerationInfo>('/admin/retrieval/generations', payload)
+      .then((r) => r.data),
+  activate: (generationId: string) =>
+    client
+      .post<RetrievalGenerationInfo>(
+        `/admin/retrieval/generations/${encodeURIComponent(generationId)}/activate`,
+      )
+      .then((r) => r.data),
+  rollback: (kind: 'knowledge' | 'memory') =>
+    client
+      .post<RetrievalGenerationInfo>('/admin/retrieval/rollback', { kind })
+      .then((r) => r.data),
+  rebuild: (generationId: string, wait = false) =>
+    client
+      .post<Record<string, unknown>>(
+        `/admin/retrieval/generations/${encodeURIComponent(generationId)}/rebuild`,
+        null,
+        { params: { wait } },
+      )
+      .then((r) => r.data),
+  metrics: (minutes = 60) =>
+    client
+      .get<RetrievalStatusInfo['metrics']>('/admin/retrieval/metrics', {
+        params: { minutes },
+      })
+      .then((r) => r.data),
+  healthCheck: () =>
+    client.post<Record<string, unknown>>('/admin/retrieval/health-check').then((r) => r.data),
 }
 
 export const contextInspectorApi = {

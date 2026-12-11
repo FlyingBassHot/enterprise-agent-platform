@@ -17,9 +17,7 @@ from app.modules.permission.schemas import (
     LoginRequest,
     PermissionOut,
     ResourcePermissionGrant,
-    RoleCreate,
     RoleOut,
-    RoleUpdate,
     TokenResponse,
     UserCreate,
     UserOut,
@@ -46,10 +44,10 @@ async def bootstrap(
     if settings.bootstrap_token:
         supplied = payload.token or ""
         if not hmac.compare_digest(supplied, settings.bootstrap_token):
-            raise PermissionDeniedError("Invalid bootstrap token")
+            raise PermissionDeniedError("引导令牌无效")
     elif settings.env not in {"dev", "test"}:
         raise PermissionDeniedError(
-            "Bootstrap requires APP_BOOTSTRAP_TOKEN outside dev/test"
+            "非 dev/test 环境下引导需要配置 APP_BOOTSTRAP_TOKEN"
         )
     service = PermissionService(db)
     user = await service.bootstrap_admin(
@@ -118,7 +116,7 @@ async def me(user: UserContext = Depends(get_current_user), db: AsyncSession = D
     if row is None:
         from app.core.exceptions import NotFoundError
 
-        raise NotFoundError("User not found")
+        raise NotFoundError("用户不存在")
     return await service.user_out(row)
 
 
@@ -164,25 +162,6 @@ async def list_roles(
     db: AsyncSession = Depends(get_db),
 ):
     return await PermissionService(db).list_roles()
-
-
-@users_router.post("/roles", response_model=RoleOut, status_code=201)
-async def create_role(
-    payload: RoleCreate,
-    _: UserContext = Depends(require_permission("roles:manage")),
-    db: AsyncSession = Depends(get_db),
-):
-    return await PermissionService(db).create_role(payload)
-
-
-@users_router.patch("/roles/{role_id}", response_model=RoleOut)
-async def update_role(
-    role_id: str,
-    payload: RoleUpdate,
-    _: UserContext = Depends(require_permission("roles:manage")),
-    db: AsyncSession = Depends(get_db),
-):
-    return await PermissionService(db).update_role(role_id, payload)
 
 
 @users_router.get("/permissions", response_model=list[PermissionOut])

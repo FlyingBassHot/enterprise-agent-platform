@@ -319,7 +319,7 @@ async function renderMermaid(): Promise<void> {
     } catch (error) {
       if (!block.isConnected) continue
       block.innerHTML = `<div class="mermaid-error">流程图渲染失败：${escapeHtml(
-        error instanceof Error ? error.message : String(error),
+        error instanceof Error && /[\u4e00-\u9fff]/.test(error.message) ? error.message : '内容渲染失败',
       )}</div><pre class="mermaid-error-source">${escapeHtml(source)}</pre>`
     }
   }

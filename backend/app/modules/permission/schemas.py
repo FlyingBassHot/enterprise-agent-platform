@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -32,7 +33,7 @@ class UserOut(BaseModel):
     display_name: str = ""
     is_active: bool
     is_superuser: bool
-    role: str = "user"
+    role: Literal["admin", "user"] = "user"
     status: str = "active"
     avatar: str = ""
     storage_quota_bytes: int | None = None
@@ -47,7 +48,10 @@ class UserCreate(BaseModel):
     password: str = Field(min_length=8, max_length=128)
     display_name: str = ""
     email: str | None = None
-    role_names: list[str] = Field(default_factory=lambda: ["user"])
+    role: Literal["admin", "user"] = "user"
+    # Compatibility alias for clients that still send the old list field.
+    # It must contain exactly one of "admin" or "user".
+    role_names: list[str] | None = None
     department_id: str | None = None
     avatar: str = Field(default="", max_length=255)
     storage_quota_bytes: int | None = Field(default=None, ge=0)
@@ -61,6 +65,7 @@ class UserUpdate(BaseModel):
     is_active: bool | None = None
     is_superuser: bool | None = None
     department_id: str | None = None
+    role: Literal["admin", "user"] | None = None
     role_names: list[str] | None = None
     avatar: str | None = Field(default=None, max_length=255)
     storage_quota_bytes: int | None = Field(default=None, ge=0)
@@ -77,22 +82,11 @@ class RoleOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: str
-    name: str
+    name: Literal["admin", "user"]
     description: str
     is_system: bool
     permissions: list[str] = Field(default_factory=list)
     created_at: datetime
-
-
-class RoleCreate(BaseModel):
-    name: str = Field(min_length=2, max_length=80)
-    description: str = ""
-    permission_codes: list[str] = Field(default_factory=list)
-
-
-class RoleUpdate(BaseModel):
-    description: str | None = None
-    permission_codes: list[str] | None = None
 
 
 class PermissionOut(BaseModel):

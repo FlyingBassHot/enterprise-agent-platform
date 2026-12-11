@@ -1,18 +1,22 @@
 import client from './client'
 import { asRecord, listFrom, readArray, readBoolean, readNumber, readString } from './normalize'
 import type {
-  ApprovalInfo,
   ArtifactInfo,
   AuthorizedDirectory,
   ConversationInfo,
   DirectoryPermission,
   ExecutionInfo,
+  ExecutionDetailInfo,
+  MemoryConsolidationRun,
   MemoryCreatePayload,
+  MemoryDetail,
   MemoryInfo,
   MemoryListParams,
   MemorySettings,
+  MemorySource,
   MemoryStats,
   MemoryUpdatePayload,
+  MemoryVersion,
   AvailableModel,
   MessageInfo,
   StorageQuota,
@@ -32,6 +36,7 @@ function memoryQuery(params: MemoryListParams): Record<string, string | number> 
   if (text) query.query = text
   if (params.kind) query.kind = params.kind
   if (params.scope) query.scope = params.scope
+  if (params.status) query.status = params.status
   const workspaceId = params.workspace_id?.trim()
   if (workspaceId) query.workspace_id = workspaceId
   const agentId = params.agent_id?.trim()
@@ -97,7 +102,7 @@ export const userAgentsApi = {
       .then((r) => unwrapList(r.data, 'conversations')),
   createConversation: (
     agentId: string,
-    payload: { title?: string; workspace_path?: string } = {},
+    payload: { title?: string; root_id?: string | null; workspace_path?: string } = {},
   ) =>
     client
       .post<ConversationInfo>(`/workspaces/agents/${agentId}/conversations`, payload)
@@ -135,6 +140,10 @@ export const executionsApi = {
     model_config_id?: string | null
     artifact_ids?: string[]
   }) => client.post<ExecutionInfo>('/executions', payload).then((r) => r.data),
+  detail: (id: string) =>
+    client
+      .get<ExecutionDetailInfo>(`/executions/${encodeURIComponent(id)}`, { silent: true })
+      .then((r) => r.data),
   queue: (id: string) =>
     client
       .get<{ status?: string; position?: number | null }>(`/executions/${id}/queue`, {
@@ -145,29 +154,26 @@ export const executionsApi = {
     client.post<{ execution_id: string; status: string }>(`/executions/${id}/cancel`).then((r) => r.data),
 }
 
-export const approvalsApi = {
-  list: (executionId: string, status = 'pending') =>
-    client
-      .get<ApprovalInfo[]>('/approvals', {
-        params: { execution_id: executionId, status },
-        silent: true,
-      })
-      .then((r) => r.data),
-  approve: (id: string, comment = '') =>
-    client
-      .post<ApprovalInfo>(`/approvals/${id}/approve`, { comment })
-      .then((r) => r.data),
-  reject: (id: string, comment = '') =>
-    client
-      .post<ApprovalInfo>(`/approvals/${id}/reject`, { comment })
-      .then((r) => r.data),
+export interface ArtifactUploadOptions {
+  /** true = save into the personal library, false = this run only, null = server default. */
+  ingest?: boolean | null
+  knowledgeBaseId?: string | null
 }
 
 export const artifactsApi = {
-  upload: (file: File, conversationId?: string | null) => {
+  upload: (
+    file: File,
+    conversationId?: string | null,
+    options: ArtifactUploadOptions = {},
+  ) => {
     const form = new FormData()
     form.append('file', file)
     if (conversationId) form.append('conversation_id', conversationId)
+    // w42b contract: the per-run override travels with the multipart upload,
+    // so the server can decide before the artifact row is written.
+    if (options.ingest === true) form.append('ingest', 'true')
+    else if (options.ingest === false) form.append('ingest', 'false')
+    if (options.knowledgeBaseId) form.append('knowledge_base_id', options.knowledgeBaseId)
     return client.post<ArtifactInfo>('/artifacts', form).then((r) => r.data)
   },
   listForConversation: (conversationId: string) =>
@@ -343,4 +349,58 @@ export const memoryApi = {
   getSettings: () => client.get<MemorySettings>('/memories/settings').then((r) => r.data),
   updateSettings: (payload: MemorySettings) =>
     client.put<MemorySettings>('/memories/settings', payload, { silent: true }).then((r) => r.data),
+  detail: (id: string) =>
+    client
+      .get<MemoryDetail>(`/memories/${encodeURIComponent(id)}`)
+      .then((r) => r.data),
+  conflicts: (limit = 100) =>
+    client
+      .get<MemoryDetail[] | { items?: MemoryDetail[] }>('/memories/conflicts', {
+        params: { limit },
+      })
+      .then((r) => (Array.isArray(r.data) ? r.data : r.data.items || [])),
+  versions: (id: string) =>
+    client
+      .get<MemoryVersion[] | { items?: MemoryVersion[] }>(
+        `/memories/${encodeURIComponent(id)}/versions`,
+      )
+      .then((r) => (Array.isArray(r.data) ? r.data : r.data.items || [])),
+  sources: (id: string) =>
+    client
+      .get<MemorySource[] | { items?: MemorySource[] }>(
+        `/memories/${encodeURIComponent(id)}/sources`,
+      )
+      .then((r) => (Array.isArray(r.data) ? r.data : r.data.items || [])),
+  archive: (id: string) =>
+    client
+      .post<MemoryInfo>(`/memories/${encodeURIComponent(id)}/archive`, {}, { silent: true })
+      .then((r) => r.data),
+  resolve: (
+    id: string,
+    payload: {
+      resolution: 'accept' | 'reject' | 'merge'
+      supersedes?: string
+      merged_content?: string
+    },
+  ) =>
+    client
+      .post<MemoryInfo>(`/memories/${encodeURIComponent(id)}/resolve`, payload, {
+        silent: true,
+      })
+      .then((r) => r.data),
+  consolidate: (payload: { scope?: string; agent_id?: string; workspace_id?: string } = {}) =>
+    client
+      .post<MemoryConsolidationRun>('/memories/consolidate', payload)
+      .then((r) => r.data),
+  consolidationRuns: (params: { offset?: number; limit?: number } = {}) =>
+    client
+      .get<MemoryConsolidationRun[] | { items?: MemoryConsolidationRun[] }>(
+        '/memories/consolidation-runs',
+        { params },
+      )
+      .then((r) => (Array.isArray(r.data) ? r.data : r.data.items || [])),
+  consolidationRun: (runId: string) =>
+    client
+      .get<MemoryConsolidationRun>(`/memories/consolidation-runs/${encodeURIComponent(runId)}`)
+      .then((r) => r.data),
 }

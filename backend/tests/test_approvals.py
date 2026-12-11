@@ -6,10 +6,12 @@ import uuid
 import pytest
 from fastapi import Depends
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.infrastructure.database.session import get_db
+from app.infrastructure.database.session import get_db, get_session_factory
 from app.main import app
+from app.modules.audit_log.models import AuditLog
 from app.modules.execution.router import get_execution_service
 from app.modules.execution.service import _TASKS, ExecutionService
 from app.modules.runtime.checkpoint import close_checkpointer
@@ -110,6 +112,35 @@ async def _events(client: AsyncClient, headers: dict[str, str], execution_id: st
     response = await client.get(f"{API}/executions/{execution_id}/events", headers=headers)
     assert response.status_code == 200, response.text
     return response.json()
+
+
+async def _login_as(
+    client: AsyncClient, admin: dict[str, str], *, username: str, password: str
+) -> dict[str, str]:
+    created = await client.post(
+        f"{API}/users",
+        headers=admin,
+        json={"username": username, "password": password, "role_names": ["user"]},
+    )
+    assert created.status_code == 201, created.text
+    login = await client.post(
+        f"{API}/auth/login", json={"username": username, "password": password}
+    )
+    assert login.status_code == 200, login.text
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+
+async def _approval_audits(approval_id: str) -> list[AuditLog]:
+    async with get_session_factory()() as db:
+        rows = await db.scalars(
+            select(AuditLog)
+            .where(
+                AuditLog.resource_type == "approval",
+                AuditLog.resource_id == approval_id,
+            )
+            .order_by(AuditLog.occurred_at)
+        )
+        return list(rows)
 
 
 async def test_approve_resumes_execution(
@@ -215,20 +246,6 @@ async def test_non_owner_cannot_list_or_resolve_approval(
     install_runtime(model=model, tools=tools, snapshot=snapshot)
     execution, approval = await _start_waiting_execution(client, admin)
 
-    role_name = f"approver_{uuid.uuid4().hex[:8]}"
-    role = await client.post(
-        f"{API}/roles",
-        headers=admin,
-        json={
-            "name": role_name,
-            "permission_codes": [
-                "executions:read",
-                "approvals:read",
-                "approvals:write",
-            ],
-        },
-    )
-    assert role.status_code == 201, role.text
     username = f"peer_{uuid.uuid4().hex[:8]}"
     user = await client.post(
         f"{API}/users",
@@ -236,7 +253,7 @@ async def test_non_owner_cannot_list_or_resolve_approval(
         json={
             "username": username,
             "password": "peer-pass-123",
-            "role_names": [role_name],
+            "role_names": ["user"],
         },
     )
     assert user.status_code == 201, user.text
@@ -328,157 +345,143 @@ async def test_multiple_tool_calls_are_approved_sequentially(
     assert types.count("approval_resolved") == 2
 
 
-async def test_execution_owner_cannot_self_approve_non_superuser(
-    client: AsyncClient,
-    admin: dict[str, str],
-    install_runtime,
-    monkeypatch: pytest.MonkeyPatch,
+async def test_owner_self_approval_is_allowed_and_audited(
+    client: AsyncClient, admin: dict[str, str], install_runtime
 ) -> None:
-    from app.core.config import get_settings
-
-    monkeypatch.setattr(get_settings(), "approval_allow_self", False)
-    await client.post(
-        f"{API}/users",
-        headers=admin,
-        json={
-            "username": "approval-developer",
-            "password": "developer-pass-123",
-            "role_names": ["developer"],
-        },
+    owner = await _login_as(
+        client, admin, username="approval-owner", password="owner-pass-123"
     )
-    login = await client.post(
-        f"{API}/auth/login",
-        json={"username": "approval-developer", "password": "developer-pass-123"},
-    )
-    developer = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    me = await client.get(f"{API}/auth/me", headers=owner)
+    assert me.status_code == 200, me.text
+    owner_id = me.json()["id"]
+    permissions = set(me.json()["permissions"])
+    assert {"approvals:read", "approvals:write"} <= permissions
+    assert "approvals:read_all" not in permissions
+    assert "approvals:override" not in permissions
 
     model, tools, snapshot = _high_risk_setup()
     install_runtime(model=model, tools=tools, snapshot=snapshot)
-    execution, approval = await _start_waiting_execution(client, developer)
+    execution, approval = await _start_waiting_execution(client, owner)
 
     self_approval = await client.post(
-        f"{API}/approvals/{approval['id']}/approve", headers=developer, json={}
+        f"{API}/approvals/{approval['id']}/approve",
+        headers=owner,
+        json={"comment": "self-approved"},
     )
-    assert self_approval.status_code == 403, self_approval.text
+    assert self_approval.status_code == 200, self_approval.text
+    body = self_approval.json()
+    assert body["status"] == "approved"
+    assert body["resolved_by"] == owner_id
+    assert body["comment"] == "self-approved"
 
-    await client.post(
-        f"{API}/users",
-        headers=admin,
-        json={
-            "username": "approval-approver",
-            "password": "approver-pass-123",
-            "role_names": ["approver"],
-        },
-    )
-    approver_login = await client.post(
-        f"{API}/auth/login",
-        json={"username": "approval-approver", "password": "approver-pass-123"},
-    )
-    approver = {
-        "Authorization": f"Bearer {approver_login.json()['access_token']}"
+    audits = await _approval_audits(approval["id"])
+    assert len(audits) == 1
+    audit = audits[0]
+    assert audit.action == "approval.approve"
+    assert audit.resource_type == "approval"
+    assert audit.resource_id == approval["id"]
+    assert audit.result == "success"
+    assert audit.actor_id == owner_id
+    assert audit.actor_username == "approval-owner"
+    assert audit.details == {
+        "execution_id": execution["id"],
+        "target_user_id": owner_id,
+        "tool_name": "wire_money",
+        "approved": True,
+        "self_approval": True,
     }
-    context = await client.get(
-        f"{API}/executions/{execution['id']}", headers=approver
-    )
-    assert context.status_code == 200, context.text
-    events = await client.get(
-        f"{API}/executions/{execution['id']}/events", headers=approver
-    )
-    assert events.status_code == 200, events.text
+    assert "arguments" not in audit.details
+    assert "amount" not in str(audit.details)
 
-    visible = await client.get(
-        f"{API}/approvals?status=pending&execution_id={execution['id']}",
-        headers=approver,
-    )
-    assert visible.status_code == 200
-    assert visible.json()[0]["id"] == approval["id"]
-
-    approved = await client.post(
-        f"{API}/approvals/{approval['id']}/approve", headers=approver, json={}
-    )
-    assert approved.status_code == 200, approved.text
     duplicate = await client.post(
-        f"{API}/approvals/{approval['id']}/approve", headers=approver, json={}
+        f"{API}/approvals/{approval['id']}/approve", headers=owner, json={}
     )
     assert duplicate.status_code == 409, duplicate.text
-    await _wait_for_status(client, developer, execution["id"], {"completed"})
+    assert len(await _approval_audits(approval["id"])) == 1
+
+    finished = await _wait_for_status(client, owner, execution["id"], {"completed"})
+    assert finished["output_text"] == "all set"
+    assert len(tools.invocations) == 1
+    assert tools.invocations[0].approved is True
 
 
-async def test_operator_can_run_agent_without_agents_write(
+async def test_owner_self_rejection_is_allowed_and_audited(
+    client: AsyncClient, admin: dict[str, str], install_runtime
+) -> None:
+    owner = await _login_as(
+        client, admin, username="reject-owner", password="owner-pass-123"
+    )
+    me = await client.get(f"{API}/auth/me", headers=owner)
+    assert me.status_code == 200, me.text
+    owner_id = me.json()["id"]
+
+    model, tools, snapshot = _high_risk_setup()
+    install_runtime(model=model, tools=tools, snapshot=snapshot)
+    execution, approval = await _start_waiting_execution(client, owner)
+
+    rejected = await client.post(
+        f"{API}/approvals/{approval['id']}/reject",
+        headers=owner,
+        json={"comment": "changed my mind"},
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert rejected.json()["status"] == "rejected"
+    assert rejected.json()["resolved_by"] == owner_id
+
+    audits = await _approval_audits(approval["id"])
+    assert len(audits) == 1
+    audit = audits[0]
+    assert audit.action == "approval.reject"
+    assert audit.resource_type == "approval"
+    assert audit.resource_id == approval["id"]
+    assert audit.result == "success"
+    assert audit.actor_id == owner_id
+    assert audit.details == {
+        "execution_id": execution["id"],
+        "target_user_id": owner_id,
+        "tool_name": "wire_money",
+        "approved": False,
+        "self_approval": True,
+    }
+
+    duplicate = await client.post(
+        f"{API}/approvals/{approval['id']}/reject", headers=owner, json={}
+    )
+    assert duplicate.status_code == 409, duplicate.text
+    assert len(await _approval_audits(approval["id"])) == 1
+
+    finished = await _wait_for_status(client, owner, execution["id"], {"completed"})
+    assert finished["output_text"] == "all set"
+    assert tools.invocations == []
+
+
+async def test_user_can_run_agent_without_agents_write(
     client: AsyncClient, admin: dict[str, str], install_runtime
 ) -> None:
     await client.post(
         f"{API}/users",
         headers=admin,
         json={
-            "username": "agent-operator",
-            "password": "operator-pass-123",
-            "role_names": ["operator"],
+            "username": "agent-user",
+            "password": "user-pass-123",
+            "role_names": ["user"],
         },
     )
     login = await client.post(
         f"{API}/auth/login",
-        json={"username": "agent-operator", "password": "operator-pass-123"},
+        json={"username": "agent-user", "password": "user-pass-123"},
     )
-    operator = {"Authorization": f"Bearer {login.json()['access_token']}"}
-    model = FakeModel([{"content": "operator answer"}])
+    user = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    model = FakeModel([{"content": "user answer"}])
     tools = FakeTools()
     snapshot = make_snapshot(
-        agent_id="agent-operator", tool_names=[], system_prompt="Operator test agent"
+        agent_id="agent-user", tool_names=[], system_prompt="User test agent"
     )
     install_runtime(model=model, tools=tools, snapshot=snapshot)
     response = await client.post(
         f"{API}/executions",
-        headers=operator,
-        json={"agent_id": "agent-operator", "input": "hello"},
+        headers=user,
+        json={"agent_id": "agent-user", "input": "hello"},
     )
     assert response.status_code == 201, response.text
-    await _wait_for_status(client, operator, response.json()["id"], {"completed"})
-
-
-async def test_execution_owner_can_approve_own_tool_in_private_mode(
-    client: AsyncClient, admin: dict[str, str], install_runtime
-) -> None:
-    model, tools, snapshot = _high_risk_setup()
-    install_runtime(model=model, tools=tools, snapshot=snapshot)
-
-    username = f"owner_{uuid.uuid4().hex[:8]}"
-    created = await client.post(
-        f"{API}/users",
-        headers=admin,
-        json={
-            "username": username,
-            "password": "owner-pass-123",
-            "role_names": ["user"],
-        },
-    )
-    assert created.status_code == 201, created.text
-    login = await client.post(
-        f"{API}/auth/login", json={"username": username, "password": "owner-pass-123"}
-    )
-    assert login.status_code == 200, login.text
-    owner = {"Authorization": f"Bearer {login.json()['access_token']}"}
-
-    execution = await client.post(
-        f"{API}/executions",
-        headers=owner,
-        json={"agent_id": "agent-approval", "input": "please wire money"},
-    )
-    assert execution.status_code == 201, execution.text
-    detail = await _wait_for_status(
-        client, owner, execution.json()["id"], {"waiting_approval"}
-    )
-    approval = detail["approvals"][0]
-    assert approval["payload"]["risk_level"] == "high"
-
-    approved = await client.post(
-        f"{API}/approvals/{approval['id']}/approve",
-        headers=owner,
-        json={"comment": "owner confirmed sandbox code"},
-    )
-    assert approved.status_code == 200, approved.text
-    assert approved.json()["status"] == "approved"
-
-    finished = await _wait_for_status(client, owner, execution.json()["id"], {"completed"})
-    assert finished["output_text"] == "all set"
-    assert len(tools.invocations) == 1
+    await _wait_for_status(client, user, response.json()["id"], {"completed"})

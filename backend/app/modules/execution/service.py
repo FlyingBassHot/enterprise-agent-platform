@@ -24,6 +24,7 @@ from app.core.contracts import (
     SkillGateway,
     ToolGateway,
     UserContext,
+    apply_model_override,
 )
 from app.core.enums import TERMINAL_EXECUTION_STATUSES, ExecutionStatus
 from app.core.exceptions import (
@@ -37,6 +38,7 @@ from app.core.exceptions import (
 from app.core.ids import new_id
 from app.core.logging import get_logger, request_id_var
 from app.infrastructure.database.session import get_session_factory
+from app.modules.audit_log.service import AuditService
 from app.modules.execution.artifact_manager import (
     STATUS_FAILED,
     STATUS_GENERATING,
@@ -69,9 +71,18 @@ from app.modules.execution.schemas import (
 from app.modules.execution.tasks import TaskService
 from app.modules.execution.tool_gateway import SessionToolGateway
 from app.modules.execution.verification import TaskVerifier
+from app.modules.jobs.outbox import build_job_key, enqueue_outbox_job
+from app.modules.jobs.wakeup import wake_jobs
 from app.modules.memory.service import MemoryService
 from app.modules.permission.service import PermissionService
 from app.modules.runtime.context import render_user_text
+from app.modules.runtime.memory_jobs import (
+    CONVERSATION_EXTRACT_KIND,
+    MEMORY_EXTRACT_JOB,
+    attachments_are_temporary,
+    metadata_opts_into_attachment_memory,
+    strip_attachment_markers,
+)
 from app.modules.runtime.service import RuntimeResult, RuntimeService
 
 logger = get_logger(__name__)
@@ -82,7 +93,6 @@ _EXECUTION_LOCKS: dict[str, asyncio.Lock] = {}
 _RESUME_LOCKS: dict[str, asyncio.Lock] = {}
 _RESUME_DRAINS: set[asyncio.Task[Any]] = {}
 _TITLE_TASKS: set[asyncio.Task[Any]] = set()
-_MEMORY_TASKS: set[asyncio.Task[Any]] = set()
 # One pending queue-timeout watchdog per queued execution.
 _QUEUE_TIMERS: dict[str, asyncio.Task[Any]] = {}
 
@@ -156,23 +166,6 @@ def _execution_lock(execution_id: str) -> asyncio.Lock:
     return _EXECUTION_LOCKS.setdefault(execution_id, asyncio.Lock())
 
 
-def _apply_model_override(
-    snapshot: AgentSnapshot, model_config_id: object
-) -> AgentSnapshot:
-    """Return a runtime copy with this execution's model binding applied.
-
-    The published AgentVersion snapshot is immutable: only the in-memory copy
-    handed to the runtime changes, so the pinned version stays reproducible.
-    """
-
-    if not isinstance(model_config_id, str) or not model_config_id:
-        return snapshot
-    if snapshot.model.config_id == model_config_id:
-        return snapshot
-    model = snapshot.model.model_copy(update={"config_id": model_config_id})
-    return snapshot.model_copy(update={"model": model})
-
-
 def _resume_lock(execution_id: str) -> asyncio.Lock:
     return _RESUME_LOCKS.setdefault(execution_id, asyncio.Lock())
 
@@ -210,13 +203,38 @@ def _title_task_done(task: asyncio.Task[Any]) -> None:
         logger.error("conversation title task failed", exc_info=error)
 
 
-def _memory_task_done(task: asyncio.Task[Any]) -> None:
-    _MEMORY_TASKS.discard(task)
-    if task.cancelled():
+async def _require_workflow_read(
+    db: AsyncSession, actor: UserContext, workflow_snapshot: Any
+) -> None:
+    """Enforce the Workflow owner/scope on both direct and Agent-mode runs."""
+
+    if workflow_snapshot.owner_id == actor.user_id:
         return
-    error = task.exception()
-    if error is not None:
-        logger.error("conversation memory task failed", exc_info=error)
+    await PermissionService(db).require_resource_access(
+        actor,
+        resource_type="workflow",
+        resource_id=workflow_snapshot.workflow_id,
+        action="read",
+        owner_id=workflow_snapshot.owner_id,
+    )
+
+
+def _personal_knowledge_scope_resolver(db: AsyncSession):
+    """Resolve the authenticated user's personal knowledge base ids.
+
+    ``KnowledgeService.personal_base`` is the committed w41a interface and
+    provisions the base idempotently.  A resolution failure is reported as a
+    degraded retrieval by the runtime; it never falls back to snapshot ids,
+    which could belong to another user.
+    """
+
+    async def resolve(user: UserContext) -> list[str]:
+        from app.modules.knowledge.service import KnowledgeService
+
+        base = await KnowledgeService(db).personal_base(user)
+        return [base.id] if base is not None else []
+
+    return resolve
 
 
 async def _agent_limits(db: AsyncSession, agent_id: str) -> tuple[int, int]:
@@ -297,7 +315,7 @@ async def _queue_timeout(
             return
         await db.commit()
     await ExecutionEventSink(session_factory, execution_id, broker=broker).emit(
-        "execution_timed_out", {"reason": "queue timeout"}
+        "execution_timed_out", {"reason": "队列等待超时"}
     )
 
 
@@ -361,10 +379,25 @@ class ExecutionService:
     def _require(user: UserContext, *codes: str) -> None:
         missing = [code for code in codes if not user.has(code)]
         if missing:
-            raise PermissionDeniedError(f"Missing permission: {', '.join(missing)}")
+            raise PermissionDeniedError(f"缺少权限：{', '.join(missing)}")
+
+    async def _personal_root_id(self, actor: UserContext) -> str:
+        """Provision the caller's personal file root (idempotent).
+
+        Agent conversations and executions always bind a workspace, so file
+        tools and memory scoping never fall back to an implicit directory.
+        Identity is the authenticated user, never a request-supplied id.
+        """
+
+        from app.modules.workspace.service import WorkspaceService
+
+        root = await WorkspaceService(self.db).ensure_personal_root(
+            actor.user_id, actor.username
+        )
+        return root.id
 
     async def _require_execution_read(self, actor: UserContext, execution: AgentExecution) -> None:
-        if actor.is_superuser or execution.user_id == actor.user_id:
+        if execution.user_id == actor.user_id:
             return
         if actor.has("approvals:read_all"):
             return
@@ -377,7 +410,7 @@ class ExecutionService:
         )
 
     async def _require_execution_write(self, actor: UserContext, execution: AgentExecution) -> None:
-        if actor.is_superuser or execution.user_id == actor.user_id:
+        if execution.user_id == actor.user_id:
             return
         await PermissionService(self.db).require_resource_access(
             actor,
@@ -390,11 +423,11 @@ class ExecutionService:
     async def _load_execution(self, execution_id: str) -> AgentExecution:
         execution = await self.repo.get_execution(execution_id)
         if execution is None:
-            raise NotFoundError(f"Execution {execution_id} not found")
+            raise NotFoundError(f"执行 {execution_id} 不存在")
         return execution
 
     async def _load_conversation(self, conversation: Any, actor: UserContext) -> None:
-        if actor.is_superuser or conversation.user_id == actor.user_id:
+        if conversation.user_id == actor.user_id:
             return
         await PermissionService(self.db).require_resource_access(
             actor,
@@ -406,15 +439,9 @@ class ExecutionService:
 
     @staticmethod
     def _check_agent_access(actor: UserContext, snapshot: AgentSnapshot) -> None:
-        if snapshot.required_permissions:
-            missing = [code for code in snapshot.required_permissions if not actor.has(code)]
-            if missing:
-                raise PermissionDeniedError(
-                    f"Missing agent required permission: {', '.join(missing)}"
-                )
-        if snapshot.allowed_roles and not actor.is_superuser:
-            if not set(snapshot.allowed_roles).intersection(actor.roles):
-                raise PermissionDeniedError("Your role is not allowed to run this agent")
+        from app.modules.agent.service import AgentService
+
+        AgentService.require_snapshot_access(actor, snapshot)
 
     async def _require_target_access(
         self, actor: UserContext, execution: AgentExecution
@@ -425,7 +452,7 @@ class ExecutionService:
             from app.modules.workflow.service import WorkflowService
 
             snapshot = await WorkflowService(self.db).load_published(execution.workflow_id)
-            if not actor.is_superuser and snapshot.owner_id != actor.user_id:
+            if snapshot.owner_id != actor.user_id:
                 await PermissionService(self.db).require_resource_access(
                     actor,
                     resource_type="workflow",
@@ -435,7 +462,7 @@ class ExecutionService:
                 )
             return
         if not execution.agent_id:
-            raise ValidationError("Execution has no agent or workflow target")
+            raise ValidationError("执行没有 Agent 或工作流目标")
         loader = self._agent_loader or _agent_service(self.db)
         snapshot = await loader.load_published(execution.agent_id)
         self._check_agent_access(actor, snapshot)
@@ -467,7 +494,7 @@ class ExecutionService:
 
             workflow_id = agent_id.split(":", 1)[1]
             snapshot = await WorkflowService(self.db).load_published(workflow_id)
-            if not actor.is_superuser and snapshot.owner_id != actor.user_id:
+            if snapshot.owner_id != actor.user_id:
                 await PermissionService(self.db).require_resource_access(
                     actor,
                     resource_type="workflow",
@@ -483,16 +510,21 @@ class ExecutionService:
             agent_id = agent.id
         if payload.root_id:
             if agent_id.startswith("workflow:"):
-                raise ValidationError("root_id is only valid for agent conversations")
+                raise ValidationError("root_id 仅适用于 Agent 会话")
             from app.modules.workspace.service import WorkspaceService
 
             await WorkspaceService(self.db).require_agent_root(
                 actor, agent_id, payload.root_id
             )
+            root_id = payload.root_id
+        elif agent_id.startswith("workflow:"):
+            root_id = None
+        else:
+            root_id = await self._personal_root_id(actor)
         conversation = await self.repo.create_conversation(
             agent_id=agent_id,
             user_id=actor.user_id,
-            root_id=payload.root_id or None,
+            root_id=root_id,
             title=payload.title.strip() or "新对话",
             workspace_path=payload.workspace_path,
         )
@@ -504,7 +536,7 @@ class ExecutionService:
     ) -> list[ConversationOut]:
         self._require(actor, "executions:read")
         rows = await self.repo.list_conversations(
-            user_id=None if actor.is_superuser else actor.user_id,
+            user_id=actor.user_id,
             agent_id=agent_id,
             limit=limit,
         )
@@ -514,7 +546,7 @@ class ExecutionService:
         self._require(actor, "executions:read")
         conversation = await self.repo.get_conversation(conversation_id)
         if conversation is None:
-            raise NotFoundError(f"Conversation {conversation_id} not found")
+            raise NotFoundError(f"会话 {conversation_id} 不存在")
         await self._load_conversation(conversation, actor)
         return ConversationOut.model_validate(conversation)
 
@@ -524,7 +556,7 @@ class ExecutionService:
         self._require(actor, "executions:read")
         conversation = await self.repo.get_conversation(conversation_id)
         if conversation is None:
-            raise NotFoundError(f"Conversation {conversation_id} not found")
+            raise NotFoundError(f"会话 {conversation_id} 不存在")
         await self._load_conversation(conversation, actor)
         rows = await self.repo.list_messages(conversation_id, limit=limit)
         return [MessageOut.model_validate(row) for row in rows]
@@ -537,18 +569,35 @@ class ExecutionService:
         payload: ExecutionCreate,
         root_id: str | None = None,
     ):
+        """Reuse or create the conversation, always inside one workspace.
+
+        A conversation belongs to exactly one user and one file root. Existing
+        bindings are inherited; an unbound one (created before personal
+        workspaces existed) is filled here instead of being left unscoped.
+        """
+
+        is_agent = not agent_id.startswith("workflow:")
         if payload.conversation_id:
             conversation = await self.repo.get_conversation(payload.conversation_id)
             if conversation is None:
-                raise NotFoundError(f"Conversation {payload.conversation_id} not found")
-            if not actor.is_superuser and conversation.user_id != actor.user_id:
-                raise PermissionDeniedError("Conversation belongs to another user")
+                raise NotFoundError(f"会话 {payload.conversation_id} 不存在")
+            if conversation.user_id != actor.user_id:
+                raise PermissionDeniedError("会话属于其他用户")
             if conversation.agent_id != agent_id:
-                raise ConflictError("Conversation belongs to a different agent/workflow")
-            if root_id and conversation.root_id != root_id:
-                raise ConflictError("Conversation belongs to a different workspace")
+                raise ConflictError("会话属于其他 Agent/工作流")
+            if conversation.root_id:
+                if root_id and conversation.root_id != root_id:
+                    raise ConflictError("会话属于其他工作区")
+                return conversation
+            target_root = root_id
+            if target_root is None and is_agent:
+                target_root = await self._personal_root_id(actor)
+            if target_root:
+                conversation.root_id = target_root
             return conversation
         title = (payload.input or agent_name or "新对话").strip().splitlines()[0][:120]
+        if root_id is None and is_agent:
+            root_id = await self._personal_root_id(actor)
         return await self.repo.create_conversation(
             agent_id=agent_id,
             user_id=actor.user_id,
@@ -598,8 +647,8 @@ class ExecutionService:
         for artifact_id in artifact_ids:
             artifact = found.get(artifact_id)
             if artifact is None:
-                raise NotFoundError(f"Artifact {artifact_id} not found")
-            if not actor.is_superuser and artifact.owner_id != actor.user_id:
+                raise NotFoundError(f"产物 {artifact_id} 不存在")
+            if artifact.owner_id != actor.user_id:
                 await PermissionService(self.db).require_resource_access(
                     actor,
                     resource_type="artifact",
@@ -629,14 +678,14 @@ class ExecutionService:
             # Disabled config/provider is a bad request, not a gateway outage.
             raise ValidationError(str(exc)) from exc
         if not await model_service.supports_tools(model_config_id):
-            raise ValidationError("Selected model does not support tool calls")
+            raise ValidationError("所选模型不支持工具调用")
 
     async def create_execution(
         self, actor: UserContext, payload: ExecutionCreate
     ) -> ExecutionOut:
         self._require(actor, "executions:write")
         if not payload.agent_id and not payload.workflow_id:
-            raise ValidationError("agent_id or workflow_id is required")
+            raise ValidationError("agent_id 或 workflow_id 不能为空")
         from app.modules.workflow.service import WorkflowService
 
         snapshot: AgentSnapshot | None = None
@@ -663,36 +712,30 @@ class ExecutionService:
                 # override has no well-defined target there.
                 if (snapshot.mode or "agent") != "agent":
                     raise ValidationError(
-                        "model_config_id is only allowed for agent-mode executions"
+                        "model_config_id 仅允许用于 Agent 模式执行"
                     )
                 await self._validate_model_override(payload.model_config_id)
             if snapshot.mode in {"workflow", "hybrid"}:
                 if not snapshot.workflow_id:
-                    raise ValidationError("Agent workflow mode has no workflow binding")
+                    raise ValidationError("Agent 的工作流模式未绑定工作流")
                 if payload.workflow_id and payload.workflow_id != snapshot.workflow_id:
-                    raise ConflictError("workflow_id does not match the Agent snapshot")
+                    raise ConflictError("workflow_id 与 Agent 快照不匹配")
                 workflow_snapshot = await WorkflowService(self.db).load_version(
                     snapshot.workflow_id, snapshot.workflow_version_id
                 )
+                await _require_workflow_read(self.db, actor, workflow_snapshot)
             elif payload.workflow_id:
-                raise ValidationError("workflow_id is not allowed for agent-mode executions")
+                raise ValidationError("Agent 模式执行不允许指定 workflow_id")
         else:
             self._require(actor, "workflows:read")
             if payload.model_config_id:
                 raise ValidationError(
-                    "model_config_id is only allowed for agent executions"
+                    "model_config_id 仅允许用于 Agent 执行"
                 )
             workflow_snapshot = await WorkflowService(self.db).load_published(
                 payload.workflow_id  # type: ignore[arg-type]
             )
-            if not actor.is_superuser and workflow_snapshot.owner_id != actor.user_id:
-                await PermissionService(self.db).require_resource_access(
-                    actor,
-                    resource_type="workflow",
-                    resource_id=workflow_snapshot.workflow_id,
-                    action="read",
-                    owner_id=workflow_snapshot.owner_id,
-                )
+            await _require_workflow_read(self.db, actor, workflow_snapshot)
 
         if snapshot is not None:
             conversation_agent_id = snapshot.agent_id
@@ -711,7 +754,7 @@ class ExecutionService:
 
         if payload.root_id:
             if not agent_id:
-                raise ValidationError("root_id is only valid for agent executions")
+                raise ValidationError("root_id 仅适用于 Agent 执行")
             from app.modules.workspace.service import WorkspaceService
 
             await WorkspaceService(self.db).require_agent_root(
@@ -726,7 +769,7 @@ class ExecutionService:
             )
             expected_task_agent = agent_id or conversation_agent_id
             if task.agent_id != expected_task_agent:
-                raise ConflictError("Task belongs to a different agent/workflow")
+                raise ConflictError("任务属于其他 Agent/工作流")
             if not payload.conversation_id and task.conversation_id:
                 # Continuing a task stays in its conversation unless the caller
                 # explicitly names another one.
@@ -811,7 +854,14 @@ class ExecutionService:
                 "variables": payload.variables,
                 "metadata": payload.metadata,
                 "model_config_id": payload.model_config_id,
-                "root_id": payload.root_id or None,
+                "agent_model_config_id": (
+                    snapshot.model.config_id if snapshot is not None else None
+                ),
+                # Temporary attachments never enter automatic memory unless
+                # this execution explicitly opts in.
+                "attachments_temporary": bool(attachments)
+                and not metadata_opts_into_attachment_memory(payload.metadata),
+                "root_id": conversation.root_id,
                 "workflow_id": workflow_snapshot.workflow_id if workflow_snapshot else None,
             },
             trace_id=trace_id,
@@ -830,6 +880,13 @@ class ExecutionService:
             execution_id=execution_id,
             message_id=user_message.id,
         )
+        # Source fence for delayed memory extraction: the lifecycle checks this
+        # message id against deletion before writing, so a queued extraction
+        # cannot resurrect a fact after the user deletes the message.
+        execution.input_payload = {
+            **(execution.input_payload or {}),
+            "user_message_id": user_message.id,
+        }
         await self.db.commit()
 
         if workflow_snapshot is not None:
@@ -863,9 +920,9 @@ class ExecutionService:
     ) -> list[ExecutionOut]:
         self._require(actor, "executions:read")
         if status is not None and status not in {item.value for item in ExecutionStatus}:
-            raise ValidationError(f"Unknown execution status: {status}")
+            raise ValidationError(f"未知的执行状态：{status}")
         rows = await self.repo.list_executions(
-            user_id=None if actor.is_superuser else actor.user_id,
+            user_id=actor.user_id,
             agent_id=agent_id,
             status=status,
             limit=limit,
@@ -928,7 +985,7 @@ class ExecutionService:
         execution = await self._load_execution(execution_id)
         await self._require_execution_write(actor, execution)
         if execution.status in {status.value for status in TERMINAL_EXECUTION_STATUSES}:
-            raise ConflictError(f"Execution is already {execution.status}")
+            raise ConflictError(f"执行已处于 {execution.status} 状态")
 
         now = _now()
         for approval in await self.repo.list_pending_approvals(execution_id):
@@ -942,13 +999,18 @@ class ExecutionService:
         await self._sync_workflow_execution(execution_id, "cancelled")
 
         await ExecutionEventSink(self.session_factory, execution_id, broker=self.broker).emit(
-            "execution_cancelled", {"reason": "cancelled by user", "by": actor.user_id}
+            "execution_cancelled", {"reason": "用户取消", "by": actor.user_id}
         )
         _drop_queue_timer(execution_id)
-        await get_scheduler().cancel(execution_id)
-        task = _TASKS.get(execution_id)
-        if task is not None and not task.done():
-            task.cancel()
+        cancelled = await get_scheduler().cancel(execution_id)
+        if not cancelled:
+            # The scheduler cancels the very task registered in _TASKS.  A
+            # second cancel can interrupt aiosqlite's session close mid-await
+            # and leak its SQLite write lock into the next operation, so only
+            # cancel here when the scheduler was not tracking this execution.
+            task = _TASKS.get(execution_id)
+            if task is not None and not task.done():
+                task.cancel()
         return ExecutionOut.model_validate(execution)
 
     async def resume(
@@ -968,7 +1030,7 @@ class ExecutionService:
             ExecutionStatus.RUNNING.value,
             ExecutionStatus.QUEUED.value,
         }:
-            raise ConflictError(f"Cannot resume an execution in status {execution.status}")
+            raise ConflictError(f"无法恢复状态为 {execution.status} 的执行")
 
         owner = await self._owner_context(execution.user_id, fallback=actor)
         await self._require_target_access(owner, execution)
@@ -981,7 +1043,7 @@ class ExecutionService:
 
         pending = await self.repo.list_pending_approvals(execution_id)
         if pending:
-            raise ConflictError("Resolve all pending approvals before resuming")
+            raise ConflictError("恢复前请先处理所有待审批项")
 
         decision: dict[str, Any] | None = None
         interrupt_id: str | None = None
@@ -1035,7 +1097,7 @@ class ExecutionService:
         limit: int = 200,
     ) -> list[ApprovalOut]:
         self._require(actor, "approvals:read")
-        can_read_all = actor.is_superuser or actor.has("approvals:read_all")
+        can_read_all = actor.has("approvals:read_all")
         rows = await self.repo.list_approvals(
             execution_id=execution_id,
             status=status,
@@ -1052,28 +1114,16 @@ class ExecutionService:
         approved: bool,
         comment: str = "",
     ) -> ApprovalOut:
+        self._require(actor, "approvals:write")
         approval = await self.repo.get_approval(approval_id)
         if approval is None:
-            raise NotFoundError(f"Approval {approval_id} not found")
+            raise NotFoundError(f"审批 {approval_id} 不存在")
         if approval.status != "pending":
-            raise ConflictError(f"Approval is already {approval.status}")
+            raise ConflictError(f"审批已处于 {approval.status} 状态")
 
         execution = await self._load_execution(approval.execution_id)
-        can_read_all = actor.is_superuser or actor.has("approvals:read_all")
-        can_override = actor.is_superuser or actor.has("approvals:override")
-        is_owner = execution.user_id == actor.user_id
-        owner_self_service = (
-            is_owner
-            and bool(get_settings().approval_allow_self)
-            and actor.has("executions:write")
-        )
-        if not (actor.has("approvals:write") or owner_self_service):
-            raise PermissionDeniedError("No permission to resolve approvals")
-        if is_owner and not can_override and not owner_self_service:
-            raise PermissionDeniedError(
-                "Self-approval is disabled; another approver must decide"
-            )
-        if not (can_read_all or is_owner):
+        can_read_all = actor.has("approvals:read_all")
+        if not (can_read_all or execution.user_id == actor.user_id):
             await PermissionService(self.db).require_resource_access(
                 actor,
                 resource_type="execution",
@@ -1103,7 +1153,23 @@ class ExecutionService:
         )
         if result.rowcount != 1:
             await self.db.rollback()
-            raise ConflictError("Approval was already resolved")
+            raise ConflictError("审批已被处理")
+        await AuditService(self.db).record(
+            actor_id=actor.user_id,
+            actor_username=actor.username,
+            action="approval.approve" if approved else "approval.reject",
+            resource_type="approval",
+            resource_id=approval.id,
+            result="success",
+            details={
+                "execution_id": execution.id,
+                "target_user_id": execution.user_id,
+                "tool_name": approval.tool_name,
+                "approved": approved,
+                "self_approval": execution.user_id == actor.user_id,
+            },
+            commit=False,
+        )
         await self.db.commit()
         approval.status = status
         approval.resolved_at = resolved_at
@@ -1150,7 +1216,7 @@ class ExecutionService:
     # ------------------------------------------------------------------ recovery
 
     async def recover_stale_executions(
-        self, *, reason: str = "interrupted by restart; resumable"
+        self, *, reason: str = "服务重启导致中断，可恢复"
     ) -> int:
         rows = await self.repo.list_interrupted_executions()
         if not rows:
@@ -1159,7 +1225,7 @@ class ExecutionService:
         for row in rows:
             if row.status == ExecutionStatus.QUEUED.value:
                 row.error = (
-                    "interrupted by restart; queued task was not restarted"
+                    "服务重启导致中断，排队任务未重新启动"
                 )
             else:
                 row.error = reason
@@ -1332,12 +1398,12 @@ class ExecutionService:
             }:
                 return
             execution.status = ExecutionStatus.FAILED.value
-            execution.error = "queue rejected"
+            execution.error = "队列拒绝"
             execution.finished_at = _now()
             await db.commit()
         await ExecutionEventSink(
             self.session_factory, execution_id, broker=self.broker
-        ).emit("execution_failed", {"error": "queue rejected"})
+        ).emit("execution_failed", {"error": "队列拒绝"})
 
     async def _resume_deferred(
         self, execution_id: str, deferred: _DeferredResume
@@ -1465,6 +1531,7 @@ class ExecutionService:
                         "trace_id": execution.trace_id,
                     },
                 )
+            knowledge_scope_resolver = _personal_knowledge_scope_resolver(self.db)
             async with contextlib.AsyncExitStack() as stack:
                 (
                     model_gateway,
@@ -1493,6 +1560,7 @@ class ExecutionService:
                         sink=sink,
                         checkpointer=self._checkpointer,
                         workspace_path=workspace.path,
+                        knowledge_scope_resolver=knowledge_scope_resolver,
                     )
                     if mode == "start":
                         result = await runtime.run(
@@ -1514,7 +1582,7 @@ class ExecutionService:
                     snapshot = await self._pinned_agent_snapshot(
                         loader, execution.agent_id, execution.agent_version_id
                     )
-                    snapshot = _apply_model_override(
+                    snapshot = apply_model_override(
                         snapshot, (execution.input_payload or {}).get("model_config_id")
                     )
                     conversation_name = snapshot.agent_name
@@ -1537,6 +1605,7 @@ class ExecutionService:
                         ),
                         memory_gateway=MemoryService(self.session_factory),
                         artifact_image_loader=self._load_chat_image,
+                        knowledge_scope_resolver=knowledge_scope_resolver,
                     )
                     if mode == "start":
                         result = await runtime.run(
@@ -1549,6 +1618,8 @@ class ExecutionService:
                             workspace_path=workspace.path,
                             workspace_writable=workspace.writable,
                             workspace_id=workspace.workspace_id,
+                            workspace_personal=workspace.personal,
+                            workspace_owner_id=workspace.owner_id,
                             artifact_ids=(execution.input_payload or {}).get(
                                 "artifact_ids"
                             )
@@ -1566,25 +1637,13 @@ class ExecutionService:
                             workspace_path=workspace.path,
                             workspace_writable=workspace.writable,
                             workspace_id=workspace.workspace_id,
+                            workspace_personal=workspace.personal,
+                            workspace_owner_id=workspace.owner_id,
                         )
             await self._apply_result(execution_id, result, sink)
             if result.status == "completed" and execution.conversation_id:
-                # Re-resolve at submission so a grant revoked during the run
-                # never reaches the extraction task, even before its own
-                # pre-write check.
-                submitted_workspace_id: str | None = None
-                try:
-                    from app.modules.workspace.service import WorkspaceService
-
-                    submitted = await WorkspaceService(
-                        self.db
-                    ).resolve_execution_workspace(actor, execution_id)
-                    submitted_workspace_id = submitted.workspace_id
-                except Exception:  # noqa: BLE001 - extraction must still run
-                    logger.warning(
-                        "workspace resolution failed before memory extraction",
-                        extra={"execution_id": execution_id},
-                    )
+                # Memory extraction was already enqueued in the completion
+                # transaction; the durable worker owns its retries/recovery.
                 self._schedule_conversation_title(
                     execution_id=execution_id,
                     conversation_id=execution.conversation_id,
@@ -1596,20 +1655,6 @@ class ExecutionService:
                     current_input=str(
                         (execution.input_payload or {}).get("input") or ""
                     ),
-                )
-                self._schedule_memory_extraction(
-                    execution_id=execution_id,
-                    conversation_id=execution.conversation_id,
-                    user_id=execution.user_id,
-                    agent_id=execution.agent_id,
-                    user_text=execution.input_text,
-                    assistant_text=result.output_text or "",
-                    model_gateway=self._model_gateway,
-                    model_config_id=(
-                        snapshot.model.config_id if snapshot is not None else None
-                    ),
-                    actor=actor,
-                    workspace_id=submitted_workspace_id,
                 )
         except asyncio.CancelledError:
             # Release this worker's transaction before another session writes
@@ -1680,9 +1725,12 @@ class ExecutionService:
         else:
             skill_gateway = self._skill_gateway
         if self._knowledge_gateway is None:
-            from app.modules.knowledge.service import KnowledgeService
+            # The retrieval facade adds pinned index-generation diagnostics and
+            # authorized keyword fallback; KnowledgeService remains the
+            # document/CRUD owner used by validation and admin APIs.
+            from app.modules.knowledge.retrieval import create_retrieval_service
 
-            knowledge_gateway = KnowledgeService(db)
+            knowledge_gateway = create_retrieval_service(db)
         else:
             knowledge_gateway = self._knowledge_gateway
         return model_gateway, tool_gateway, loader, skill_gateway, knowledge_gateway
@@ -1756,39 +1804,6 @@ class ExecutionService:
             )
         return history
 
-    def _schedule_memory_extraction(
-        self,
-        *,
-        execution_id: str,
-        conversation_id: str,
-        user_id: str,
-        agent_id: str,
-        user_text: str,
-        assistant_text: str,
-        model_gateway: ModelGateway | None,
-        model_config_id: str | None,
-        actor: UserContext,
-        workspace_id: str | None,
-    ) -> None:
-        if _SHUTTING_DOWN or not assistant_text.strip():
-            return
-        task = asyncio.create_task(
-            self._extract_conversation_memory(
-                execution_id=execution_id,
-                conversation_id=conversation_id,
-                user_id=user_id,
-                agent_id=agent_id,
-                user_text=user_text,
-                assistant_text=assistant_text,
-                model_gateway=model_gateway,
-                model_config_id=model_config_id,
-                actor=actor,
-                workspace_id=workspace_id,
-            )
-        )
-        _MEMORY_TASKS.add(task)
-        task.add_done_callback(_memory_task_done)
-
     async def _extract_conversation_memory(
         self,
         *,
@@ -1822,10 +1837,13 @@ class ExecutionService:
                 gateway = model_gateway or _model_service(db)
                 await MemoryService(self.session_factory).extract_and_store(
                     user_id=user_id,
-                    agent_id=agent_id,
+                    # An empty agent id is not a namespace: legacy workflow
+                    # executions must use the unscoped (NULL) namespace instead
+                    # of a second, invisible "agent:" bucket.
+                    agent_id=agent_id or None,
                     conversation_id=conversation_id,
-                    user_text=user_text,
-                    assistant_text=assistant_text,
+                    user_text=strip_attachment_markers(user_text),
+                    assistant_text=strip_attachment_markers(assistant_text),
                     model_gateway=gateway,
                     model_config_id=model_config_id,
                     workspace_id=effective_workspace_id,
@@ -1960,6 +1978,52 @@ class ExecutionService:
                 },
             )
 
+    async def _enqueue_memory_extract_job(
+        self, execution: AgentExecution, result: RuntimeResult
+    ) -> None:
+        """Write the extraction job in the completion transaction (outbox).
+
+        A job insert failure must not discard a finished answer; it is logged
+        and the durable queue can be backfilled separately.  On success the job
+        row and the assistant message commit atomically.
+        """
+
+        if not execution.conversation_id or not (result.output_text or "").strip():
+            return
+        payload = execution.input_payload if isinstance(execution.input_payload, dict) else {}
+        model_config_id = payload.get("model_config_id") or payload.get(
+            "agent_model_config_id"
+        )
+        try:
+            await enqueue_outbox_job(
+                self.db,
+                user_id=execution.user_id,
+                job_type=MEMORY_EXTRACT_JOB,
+                resource_id=execution.id,
+                payload={
+                    "kind": CONVERSATION_EXTRACT_KIND,
+                    "execution_id": execution.id,
+                    "conversation_id": execution.conversation_id,
+                    "model_config_id": model_config_id,
+                    "attachments_temporary": attachments_are_temporary(payload),
+                    "source_message_ids": (
+                        [payload["user_message_id"]]
+                        if payload.get("user_message_id")
+                        else []
+                    ),
+                    "source_verified": True,
+                },
+                idempotency_key=build_job_key(
+                    MEMORY_EXTRACT_JOB, execution.id, "v1"
+                ),
+                priority=150,
+            )
+        except Exception:  # noqa: BLE001 - the answer commit is authoritative
+            logger.exception(
+                "failed to enqueue conversation memory extract job",
+                extra={"execution_id": execution.id},
+            )
+
     async def _apply_result(
         self, execution_id: str, result: RuntimeResult, sink: ExecutionEventSink
     ) -> None:
@@ -2036,7 +2100,9 @@ class ExecutionService:
                 await self.repo.attach_artifacts_to_message(
                     execution.id, assistant_message.id
                 )
+            await self._enqueue_memory_extract_job(execution, result)
             await self.db.commit()
+            wake_jobs()
             await self._sync_workflow_execution(
                 execution_id,
                 "completed",
@@ -2055,7 +2121,7 @@ class ExecutionService:
             return
 
         execution.status = ExecutionStatus.FAILED.value
-        execution.error = result.error or "execution failed"
+        execution.error = result.error or "执行失败"
         execution.finished_at = _now()
         await self.db.commit()
         await self._sync_workflow_execution(
@@ -2116,7 +2182,7 @@ class ExecutionService:
             await self.db.rollback()
             return
         await ExecutionEventSink(self.session_factory, execution_id, broker=self.broker).emit(
-            "execution_cancelled", {"reason": "task cancelled"}
+            "execution_cancelled", {"reason": "任务已取消"}
         )
 
     # -------------------------------------------------------------------- test
@@ -2132,7 +2198,7 @@ class ExecutionService:
                 if execution is not None and execution.status in terminal:
                     return execution.status
             await asyncio.sleep(0.05)
-        raise ExecutionError(f"execution {execution_id} did not finish within {timeout}s")
+        raise ExecutionError(f"执行 {execution_id} 未在 {timeout} 秒内完成")
 
 
 def start_executions() -> None:
@@ -2160,15 +2226,23 @@ async def shutdown_executions(timeout: float = 5.0) -> None:
     _cancel_all_queue_timers()
     best_effort = [
         task
-        for task in (*_TITLE_TASKS, *_MEMORY_TASKS)
-        if not task.done()
+        for task in _TITLE_TASKS
+        if not task.done() and not task.cancelling()
     ]
     for task in best_effort:
         task.cancel()
     if best_effort:
         await asyncio.wait(best_effort, timeout=1.0)
-    tasks = [task for task in _TASKS.values() if not task.done()]
-    tasks.extend(task for task in _RESUME_DRAINS if not task.done())
+    tasks = [
+        task
+        for task in _TASKS.values()
+        if not task.done() and not task.cancelling()
+    ]
+    tasks.extend(
+        task
+        for task in _RESUME_DRAINS
+        if not task.done() and not task.cancelling()
+    )
     for task in tasks:
         task.cancel()
     if tasks:
@@ -2181,7 +2255,6 @@ async def shutdown_executions(timeout: float = 5.0) -> None:
     _TASKS.clear()
     _RESUME_DRAINS.clear()
     _TITLE_TASKS.clear()
-    _MEMORY_TASKS.clear()
     _DEFERRED_RESUMES.clear()
 
 

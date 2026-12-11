@@ -2,7 +2,7 @@
 
 通用企业级 Agent 基座：**Agent 配置化、能力复用、执行可控、私有化可插拔**。
 
-本仓库提供平台基础设施，而非单一业务 Agent。默认使用 SQLite、本地文件、进程内执行器与离线 Mock 模型，可替换为 PostgreSQL、MinIO、Redis Worker 与 vLLM / LiteLLM；当前实现范围为 **Phase 0–4 核心闭环 + Phase 6 治理基线 + Audit 领域验证**。
+本仓库提供平台基础设施，而非单一业务 Agent。默认使用 SQLite、本地文件、进程内执行器与离线 Mock 模型，可替换为 PostgreSQL、MinIO、Redis Worker 与 vLLM / LiteLLM；当前实现范围为 **Phase 0–4 核心闭环 + Phase 6 治理基线**。
 
 详细架构与阶段规划见 [`roadmap.md`](./roadmap.md)。
 
@@ -38,7 +38,7 @@ Agent 执行链路：
 - **管理层与执行层分离**：发布后的 Agent 使用不可变版本快照，运行期不读取草稿。
 - **配置即实体**：Agent 的模型、Prompt、工具、执行策略、权限均来自配置。
 - **安全不依赖 Prompt**：RBAC、资源授权、工具权限、审批均在服务端强制校验。
-- **确定性优先**：审计规则、字段识别、异常定位由确定性代码完成，LLM 负责理解与解释。
+- **确定性优先**：规则检测、字段识别、异常定位由确定性代码完成，LLM 负责理解与解释。
 
 ---
 
@@ -47,7 +47,7 @@ Agent 执行链路：
 | 模块 | 能力 |
 |---|---|
 | 认证与权限 | JWT、用户/角色/权限、RBAC、资源级授权、首次初始化令牌 |
-| 模型管理 | Provider / Model Config、健康检查、API Key 加密与掩码、Mock + OpenAI 兼容 |
+| 模型管理 | Provider / Model Config、连接测试与 `/v1/models` 模型发现、健康检查、API Key 加密与掩码、Mock / 云端 OpenAI 兼容 / 本地 vLLM·Ollama |
 | Prompt | 模板版本、变量 Schema、渲染校验、预览、发布 |
 | Agent | CRUD、草稿/发布/停用、版本快照、发布前校验、工具版本固定 |
 | Tool Registry | Native / HTTP / MCP 工具、JSON Schema 校验、权限范围、风险等级、超时、脱敏、执行记录；L1 基线自动注入（计划、附件、HTTP、网页搜索/读取、计算、代码沙箱、浏览器自动化、工具检索、按需能力查询）；扩展工具全局发现、按需延迟注入 schema，无需 Agent 逐个绑定；`platform_capabilities` 惰性解析文档/运行环境/工具/Skill/知识库/模型/记忆能力，不预注入固定清单；工作区文件工具受工作区授权与 ACL 约束；工具管理页只展示扩展工具；聊天内 Canvas 可运行代码/预览 HTML |
@@ -62,7 +62,6 @@ Agent 执行链路：
 | Approval | 高风险工具人工审批、拒绝回传、批准后恢复、禁止非管理员自批 |
 | Artifacts | 文件上传/下载、类型与大小校验、会话归属校验、工具按 artifact_id 读取；内置 `create_artifact` 真实生成 MD/HTML/DOCX/PDF/XLSX/CSV/JSON，会话成果列表、预览/下载鉴权、右侧工作台按原格式预览（详见 [docs/artifacts.md](docs/artifacts.md)） |
 | Observability | 执行事件、LLM 调用、Tool 调用、Token 用量、Dashboard 聚合 |
-| Audit Pack | Excel/CSV 解析、字段识别、重复付款/大额/短期重复/数据质量、行号定位、报告导出 |
 
 ## 技术栈
 
@@ -86,7 +85,7 @@ docker compose up -d --build
 docker compose exec backend cat /data/initial_admin_password.txt
 ```
 
-打开 <http://localhost:8080>，使用 `admin` + 上述密码登录。审计演示 Agent、审计规则知识库、Audit Skill、审计工作流与样例数据会自动 seed；同时会 seed 内置通用助手 `general-assistant`（绑定平台基础工具），用于验证平台基础能力。
+打开 <http://localhost:8080>，使用 `admin` + 上述密码登录。平台会自动 seed 内置通用助手 `general-assistant`（绑定平台基础工具），用于验证平台基础能力。
 
 普通用户入口为 <http://localhost:8081>，使用管理员在「用户与角色」中创建并启用的账户登录；两个入口共用 `/data/platform.db` 与服务端文件存储（详见[多用户模式](#多用户模式)）。
 
@@ -130,7 +129,7 @@ npm run dev
 
 **角色**：仅 `admin` 与 `user`。管理员管理账户、配额、Agent 发布与授权；普通用户只能看到并调用已发布且被授权的 Agent，不能修改角色、配额或账户状态。
 
-**发布与授权**：管理员在「Agent 管理」中发布，发布时选择可见范围（`all` 全部普通用户 / `selected` 指定用户）以及 `max_concurrency`、`max_queue_size`；已发布 Agent 可下架（`unpublish`），下架后禁止提交新任务。「授权」抽屉按 `user_id` 授予或撤销使用权限（`PUT/DELETE /agents/{id}/access/{user_id}`）。`all` 可见时无需逐人授权。
+**发布与授权**：管理员在「Agent 管理」中发布，发布时选择可见范围（`all` 全部普通用户 / `selected` 指定用户）以及 `max_concurrency`、`max_queue_size`；已发布 Agent 可停用（`disable`），停用后禁止提交新任务；也可直接删除（`DELETE /agents/{id}`），其版本、授权与文件根目录挂载随数据库级联一并移除，不可恢复。「授权」抽屉按 `user_id` 授予或撤销使用权限（`PUT/DELETE /agents/{id}/access/{user_id}`）。`all` 可见时无需逐人授权。
 
 **并发与队列**：调度由单进程有界队列 + 信号量控制，限制项为全局、单用户、单 Agent 三层：
 
@@ -173,7 +172,7 @@ uv run alembic upgrade head
 ```bash
 make install     # 安装前后端依赖
 make migrate     # Alembic 升级
-make seed        # 初始化管理员 + Mock 模型 + Audit 演示
+make seed        # 初始化管理员 + Mock 模型 + 通用助手
 make test        # 后端测试
 make build       # 管理端生产构建
 make build-user  # 用户端生产构建
@@ -232,7 +231,7 @@ APP_HTTP_TOOL_MAX_RESPONSE_KB=256   # 单次响应截断上限，默认 256 KB
 
 ### 切换到真实模型
 
-在「模型管理」中新建 `openai_compatible` Provider（如 vLLM / LiteLLM 的 `/v1` 地址），再创建模型配置并绑定到 Agent。密钥加密存储，接口只返回掩码。
+在「模型管理」中新建 `openai_compatible`（云端 API）或 `local`（本地 vLLM / Ollama / LM Studio）Provider，填写 `/v1` 根地址；用「测试连接」读取 `/v1/models` 验证地址与密钥，并点击返回的模型直接创建配置，再绑定到 Agent。普通用户只看到模型配置，所以新建供应商后必须至少创建一个启用的配置。密钥加密存储，接口只返回掩码。
 
 ### 切换到 PostgreSQL
 
@@ -265,16 +264,14 @@ backend/
 │   │   ├── tool/               # Tool Registry / Executor / HTTP / MCP；builtin/ 为平台基础工具
 │   │   ├── runtime/            # LangGraph 适配层 / Checkpointer / RAG 上下文
 │   │   └── execution/          # 执行 / 会话 / 事件 / 审批 / 附件
-│   └── domain_plugins/audit/   # 审计领域包（工具 / Prompt / 样例 / 报告）
 ├── migrations/                 # Alembic
-├── seed/                       # 带标注的审计样例数据
-├── scripts/                    # seed / 样例生成
+├── scripts/                    # seed / 维护脚本
 └── tests/                      # 单元 + API + Runtime + 审批 + 审计
 
 frontend/
 ├── src/api/                    # Axios API 封装
 ├── src/views/                  # Dashboard / Agent / Knowledge / Skill / Prompt /
-│                               # Model / Tool(MCP) / Workspace / Executions / Audit
+│                               # Model / Tool(MCP) / Workspace / Executions
 ├── src/components/             # 通用组件与执行时间线
 └── src/composables/            # fetch + SSE（Authorization / 断线重连 / 重放）
 
@@ -305,7 +302,7 @@ python -m app.cli skills migrate
 - `POST /auth/login`、`POST /auth/bootstrap`、`GET /auth/me`
 - `GET/POST /agents`、`POST /agents/{id}/publish`、`GET /agents/{id}/versions`
 - `GET/POST /prompts`、`POST /prompts/{id}/versions`
-- `GET/POST /model-providers`、`GET/POST /model-configs`
+- `GET/POST /model-providers`、`POST /model-providers/probe`、`GET/POST /model-configs`、`GET /model-configs/available`
 - `GET/POST /tools`、`POST /tools/{id}/test`
 - `GET/POST /mcp-servers`、`POST /mcp-servers/{id}/sync`
 - `GET/POST /knowledge-bases`、`POST /knowledge-bases/{id}/documents`、`POST /knowledge-bases/{id}/search`
@@ -318,21 +315,8 @@ python -m app.cli skills migrate
 - `GET /executions/{id}/tool-calls`、`GET /approvals`、`POST /approvals/{id}/approve|reject`
 - `POST /artifacts`、`GET /conversations/{id}/messages`
 - `GET /dashboard/stats`
-- `GET /audit/sample-file`、`GET /audit/rules`、`POST /audit/report`
 
 SSE 事件带单调 `seq`，支持 `Last-Event-ID` / `?after=` 重放；浏览器断线不会取消执行。
-
----
-
-## 审计演示
-
-1. 登录后进入「审计演示」，下载示例 Excel。
-2. 上传文件并启动分析。
-3. Agent 调用 `analyze_transactions`，执行确定性规则，返回带行号的异常清单。
-4. Runtime 从 `audit-rules` 知识库检索规则并以 `[K#]` 引用注入上下文；Skill 注入审计方法；前端展示异常明细、数据质量问题、规则命中统计与知识引用，并调用 `/audit/report` 生成 Markdown 报告。
-5. 另提供 `audit-review` 演示工作流：Agent 节点 → 条件判断 → 人工复核节点 → 结束，可在「工作流」页面执行并跳转执行详情。
-
-样例：83 笔交易，注入 11 条标注异常（另有 3 条数据质量问题）。当前规则在标注集上 **precision 1.0 / recall 1.0**。测试位于 `backend/tests/test_audit_domain.py` 与 `test_audit_tool_integration.py`。
 
 ---
 
@@ -349,7 +333,7 @@ npx vue-tsc --noEmit -p tsconfig.app.json
 npm run build
 ```
 
-当前结果：**387 个后端测试通过**，前端类型检查与生产构建通过。测试不依赖真实模型、PostgreSQL、Redis 或 MinIO。记忆质量离线评测：`backend/scripts/memory_eval.py`。
+当前结果以 CI 为准；测试不依赖真实模型、PostgreSQL、Redis 或 MinIO。记忆质量离线评测：`backend/scripts/memory_eval.py`。
 
 ---
 
@@ -361,7 +345,6 @@ npm run build
 - 工具参数记录前脱敏；审批展示同样脱敏；执行访问按所有者或资源授权校验。
 - 高风险/极高风险工具由平台策略强制审批，Agent 配置无法关闭。
 - 模型只能调用运行时注入的基线工具、Agent 快照中绑定的工具，或经 `platform_search_tools` 发现且通过访问策略校验的扩展工具；绑定工具版本在发布时固定。
-- 审计文件解析设置行/列/大小上限，并在工作线程执行。
 - Skill/MCP 管理仅管理员可写；MCP 支持 `${TOOL_SECRET_*}` 引用，stdio 命令由管理员配置。
 - 审批采用 maker-checker：执行发起人默认不能自批（超级管理员/`approvals:override` 例外）；`approver` 角色可查看并处理他人审批。
 - 所有变更类 API 写入追加式审计日志；登录成功/失败单独记录。请求审计不保存请求体，敏感字段在服务层记录时脱敏。
@@ -386,7 +369,6 @@ npm run build
 - Embedding 默认离线 Hash 模型，语义质量有限；生产建议切换到真实 Embedding Provider。
 - 模型 Provider 配置尚未按 Agent 快照固定；生产建议由管理员统一管理并审计变更。
 - 分布式 Worker / Redis 队列未接入；当前为单进程内 Runner。
-- 审计报告接口直接调用领域函数（带 60s 超时），不写入 `tool_executions`。
 
 ## 运维：备份与恢复
 

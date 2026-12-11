@@ -17,6 +17,7 @@ const props = withDefaults(
     canStop: boolean
     disabled: boolean
     hint?: string
+    attachmentIngest?: 'default' | 'save' | 'skip'
   }>(),
   {
     modelValue: '',
@@ -30,6 +31,7 @@ const props = withDefaults(
     canStop: false,
     disabled: false,
     hint: 'Enter 发送 · Shift + Enter 换行',
+    attachmentIngest: 'default',
   },
 )
 
@@ -40,6 +42,7 @@ const emit = defineEmits<{
   attach: [files: File[]]
   'remove-attachment': [index: number]
   'update:model-id': [value: string]
+  'update:attachment-ingest': [value: 'default' | 'save' | 'skip']
 }>()
 
 const TEXTAREA_MIN_HEIGHT = 56
@@ -120,8 +123,19 @@ function onFileChange(event: Event) {
 
 let clipboardSequence = 0
 
+function modelOptionLabel(model: AvailableModel): string {
+  const provider = model.provider_name || model.provider_type
+  return `${provider} · ${model.model_name}`
+}
+
 function onModelChange(event: Event) {
   emit('update:model-id', (event.target as HTMLSelectElement).value)
+}
+
+function onIngestChange(event: Event) {
+  const value = (event.target as HTMLSelectElement).value
+  if (value === 'save' || value === 'skip') emit('update:attachment-ingest', value)
+  else emit('update:attachment-ingest', 'default')
 }
 
 function onPaste(event: ClipboardEvent) {
@@ -265,6 +279,24 @@ function resetDrag() {
             @change="onFileChange"
           />
 
+          <label
+            v-if="attachments.length"
+            class="model-picker"
+            title="附件上传时按此设置决定是否存入个人知识库"
+          >
+            <span class="model-label">附件入库</span>
+            <select
+              class="model-select"
+              :value="attachmentIngest"
+              aria-label="附件是否存入个人知识库"
+              @change="onIngestChange"
+            >
+              <option value="default">跟随设置</option>
+              <option value="save">本次保存</option>
+              <option value="skip">本次不保存</option>
+            </select>
+          </label>
+
           <label v-if="models.length" class="model-picker" title="选择本次对话使用的模型">
             <span class="model-label">模型</span>
             <select
@@ -275,7 +307,7 @@ function resetDrag() {
               @change="onModelChange"
             >
               <option v-for="model in models" :key="model.id" :value="model.id">
-                {{ model.display_name || model.name }}
+                {{ modelOptionLabel(model) }}
               </option>
             </select>
           </label>
@@ -456,7 +488,7 @@ function resetDrag() {
   align-items: center;
   gap: 5px;
   min-width: 0;
-  max-width: 190px;
+  max-width: 260px;
   padding: 0 4px;
   font-size: 11px;
   color: var(--app-muted);
@@ -468,7 +500,7 @@ function resetDrag() {
 
 .model-select {
   min-width: 0;
-  max-width: 150px;
+  max-width: 220px;
   padding: 3px 5px;
   border: 1px solid var(--app-border);
   border-radius: 6px;

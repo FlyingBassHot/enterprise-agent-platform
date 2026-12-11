@@ -1,3 +1,5 @@
+import type { KnowledgeCitation } from '@shared/components/knowledgeCitations'
+
 export interface UserProfile {
   id: string
   username: string
@@ -41,6 +43,7 @@ export interface AvailableModel {
   name: string
   display_name: string
   provider_type: string
+  provider_name: string
   model_name: string
   is_default: boolean
   description: string
@@ -105,21 +108,6 @@ export interface MessageInfo {
   created_at: string
 }
 
-export interface ApprovalInfo {
-  id: string
-  execution_id: string
-  kind: string
-  tool_call_id?: string | null
-  tool_name: string
-  arguments: Record<string, unknown>
-  payload?: Record<string, unknown>
-  status: string
-  requested_at: string
-  resolved_at?: string | null
-  resolved_by?: string | null
-  comment?: string | null
-}
-
 export interface ExecutionInfo {
   id: string
   agent_id: string
@@ -133,6 +121,11 @@ export interface ExecutionInfo {
   finished_at?: string | null
   created_at: string
   updated_at?: string
+}
+
+export interface ExecutionDetailInfo extends ExecutionInfo {
+  output_payload?: Record<string, unknown> | null
+  input_payload?: Record<string, unknown>
 }
 
 /** Mirrors the shared ArtifactInfo so shared renderers accept it unchanged. */
@@ -154,6 +147,11 @@ export interface ArtifactInfo {
   mime_type: string
   preview_url: string
   download_url: string
+  /** w42b artifact ingestion state: pending/processing/ready/failed, null if none. */
+  ingestion_status?: string | null
+  knowledge_document_id?: string | null
+  knowledge_base_id?: string | null
+  ingestion_error?: string | null
   created_at: string
 }
 
@@ -208,6 +206,7 @@ export interface ChatMessage {
   streaming?: boolean
   pending?: boolean
   artifacts?: ArtifactInfo[]
+  citations?: KnowledgeCitation[]
   error?: string | null
 }
 
@@ -251,6 +250,21 @@ export interface AgentSuggestion {
 export type MemoryKind = 'fact' | 'preference' | 'goal' | 'profile'
 
 export type MemoryScope = 'user' | 'workspace' | 'agent'
+export type MemoryStatus = 'active' | 'conflicted' | 'archived' | 'deleted'
+
+export interface MemoryDetail extends MemoryInfo {
+  content_version?: number | null
+  observation_count?: number | null
+  index_status?: string | null
+  access_count?: number | null
+  last_accessed_at?: string | null
+  expires_at?: string | null
+  superseded_by?: string | null
+  subject_type?: string | null
+  subject_key?: string | null
+  attribute_key?: string | null
+  deleted_at?: string | null
+}
 
 export interface MemoryInfo {
   id: string
@@ -272,6 +286,17 @@ export interface MemoryInfo {
   revision?: number | null
   created_at?: string | null
   updated_at?: string | null
+  /** w43a lifecycle fields; absent on older rows. */
+  content_version?: number | null
+  observation_count?: number | null
+  index_status?: string | null
+  access_count?: number | null
+  last_accessed_at?: string | null
+  expires_at?: string | null
+  superseded_by?: string | null
+  subject_type?: string | null
+  subject_key?: string | null
+  attribute_key?: string | null
 }
 
 export interface MemoryStats {
@@ -296,6 +321,7 @@ export interface MemoryListParams {
   query?: string
   kind?: MemoryKind | ''
   scope?: MemoryScope | ''
+  status?: MemoryStatus | ''
   workspace_id?: string
   agent_id?: string
   offset?: number
@@ -330,3 +356,156 @@ export type MemoryUpdatePayload = Partial<
     | 'summary'
   >
 >
+
+export interface KnowledgeBase {
+  id: string
+  name: string
+  description: string
+  owner_id: string
+  access_scope: string
+  status: string
+  embedding_model: string
+  chunk_size: number | null
+  chunk_overlap: number | null
+  document_count: number
+  index_generation?: string | null
+  is_personal?: boolean
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface KnowledgeDocument {
+  id: string
+  knowledge_base_id: string
+  owner_id: string
+  filename: string
+  content_type: string
+  size: number
+  status: string
+  version: number
+  ready_version?: number | null
+  pending_version?: number | null
+  pending_status?: string | null
+  error: string
+  metadata: Record<string, unknown>
+  access_scope: string
+  chunk_count: number
+  parser_version?: string | null
+  source?: string | null
+  tags: string[]
+  original_available?: boolean
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface KnowledgeChunk {
+  id: string
+  document_id: string
+  version: number
+  chunk_index: number
+  content: string
+  char_count: number
+  metadata: Record<string, unknown>
+}
+
+export interface KnowledgeSearchHit {
+  chunk_id: string
+  document_id: string
+  document_title: string
+  knowledge_base_id: string
+  content: string
+  score: number | null
+  metadata: Record<string, unknown>
+}
+
+export interface DocumentPreviewSection {
+  title: string
+  page: number | null
+  content: string
+}
+
+export interface DocumentPreview {
+  document_id: string | null
+  version: number | null
+  markdown: string
+  text: string
+  sections: DocumentPreviewSection[]
+  original_available?: boolean
+  parser_version?: string | null
+  warnings: string[]
+}
+
+export interface DocumentVersion {
+  id: string
+  document_id: string
+  version: number
+  kind: string
+  status: string
+  size: number
+  checksum: string
+  created_by: string | null
+  created_at: string | null
+}
+
+export interface PersonalKnowledgeSettings {
+  auto_ingest_attachments: boolean
+  auto_ingest_scope: string
+  search_top_k: number
+}
+
+export interface AttachmentIngestResult {
+  document_id: string | null
+  knowledge_base_id: string | null
+  status: string | null
+  error: string | null
+}
+
+export interface MemoryVersion {
+  id: string
+  memory_id: string
+  revision: number
+  content: string
+  kind: string
+  status: string
+  confidence: number
+  importance?: number | null
+  subject_type?: string | null
+  subject_key?: string | null
+  attribute_key?: string | null
+  action: string
+  actor_type: string
+  actor_id?: string | null
+  source_id?: string | null
+  created_at?: string | null
+}
+
+export interface MemorySource {
+  id: string
+  source_type: string
+  source_id?: string | null
+  conversation_id?: string | null
+  message_id?: string | null
+  excerpt?: string | null
+  verified?: boolean | null
+  created_at?: string | null
+}
+
+export interface MemoryConsolidationRun {
+  id: string
+  trigger: string
+  status: string
+  scope?: string | null
+  agent_id?: string | null
+  workspace_id?: string | null
+  candidate_count: number
+  added: number
+  merged: number
+  updated: number
+  skipped: number
+  archived: number
+  conflicted: number
+  error?: string | null
+  started_at?: string | null
+  finished_at?: string | null
+  created_at?: string | null
+}

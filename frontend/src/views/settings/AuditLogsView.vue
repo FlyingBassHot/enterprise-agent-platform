@@ -41,10 +41,46 @@ const resultOptions = [
 
 function describeError(value: unknown): string {
   if (typeof value === 'object' && value !== null && 'response' in value) {
-    const response = (value as { response?: { data?: { message?: string } } }).response
-    if (response?.data?.message) return response.data.message
+    const response = value.response
+    if (typeof response === 'object' && response !== null && 'data' in response) {
+      const data = response.data
+      if (typeof data === 'string') return data
+      if (data && typeof data === 'object') {
+        if ('message' in data && typeof data.message === 'string') return data.message
+        if ('detail' in data && typeof data.detail === 'string') return data.detail
+      }
+    }
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
+}
+
+const ADMIN_READ_ACTIONS = [
+  { action: 'knowledge.admin.read', label: '知识库读取' },
+  { action: 'knowledge.admin.write', label: '知识库管理写' },
+  { action: 'memory.admin.read', label: '记忆读取' },
+  { action: 'memory.admin.delete', label: '记忆删除' },
+]
+
+function applyAction(action: string) {
+  actionFilter.value = action
+  offset.value = 0
+  void loadLogs()
+}
+
+function logPurpose(log: AuditLogInfo): string {
+  const details = log.details
+  if (!details || typeof details !== 'object') return ''
+  if ('purpose' in details && typeof details.purpose === 'string') return details.purpose
+  return ''
+}
+
+function logTargetUser(log: AuditLogInfo): string {
+  const details = log.details
+  if (!details || typeof details !== 'object') return ''
+  if ('target_user_id' in details && typeof details.target_user_id === 'string') {
+    return details.target_user_id
+  }
+  return ''
 }
 
 function resultMeta(result: string): {
@@ -213,6 +249,19 @@ onMounted(() => {
             <el-button size="small" @click="resetFilters">重置</el-button>
           </div>
           </div>
+          <div class="action-presets">
+            <span class="muted">管理员读取审计：</span>
+            <el-button
+              v-for="preset in ADMIN_READ_ACTIONS"
+              :key="preset.action"
+              size="small"
+              :type="actionFilter === preset.action ? 'primary' : undefined"
+              plain
+              @click="applyAction(preset.action)"
+            >
+              {{ preset.label }}
+            </el-button>
+          </div>
         </el-form>
       </div>
 
@@ -250,6 +299,15 @@ onMounted(() => {
               <div class="name-cell">
                 <span>{{ row.resource_type || '-' }}</span>
                 <span class="muted mono">{{ shortId(row.resource_id, 14) }}</span>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="审计用途" min-width="130">
+            <template #default="{ row }">
+              <span v-if="logPurpose(row)" class="purpose-cell">{{ logPurpose(row) }}</span>
+              <span v-else class="muted">-</span>
+              <div v-if="logTargetUser(row)" class="muted mono target">
+                {{ shortId(logTargetUser(row), 12) }}
               </div>
             </template>
           </el-table-column>
@@ -326,6 +384,12 @@ onMounted(() => {
             <span>{{ detailLog.actor_username || '匿名' }}</span>
             <span class="mono muted detail-extra">{{ detailLog.actor_id || '-' }}</span>
           </el-descriptions-item>
+          <el-descriptions-item v-if="logPurpose(detailLog)" label="审计用途">
+            {{ logPurpose(detailLog) }}
+          </el-descriptions-item>
+          <el-descriptions-item v-if="logTargetUser(detailLog)" label="目标用户">
+            <span class="mono">{{ logTargetUser(detailLog) }}</span>
+          </el-descriptions-item>
           <el-descriptions-item label="动作">
             <span class="mono">{{ detailLog.action }}</span>
           </el-descriptions-item>
@@ -358,7 +422,7 @@ onMounted(() => {
         </el-descriptions>
 
         <div class="details-block">
-          <div class="block-label">Details</div>
+          <div class="block-label">详情</div>
           <JsonBlock :value="detailLog.details" max-height="420px" />
         </div>
       </template>
@@ -414,6 +478,25 @@ onMounted(() => {
   flex-direction: column;
   gap: 2px;
   line-height: 1.35;
+}
+
+.action-presets {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.purpose-cell {
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.purpose-cell + .target {
+  font-size: 11px;
 }
 
 .action {

@@ -14,19 +14,19 @@ def normalize_relative(raw: str | None) -> PurePosixPath:
 
     value = (raw or "").strip()
     if "\x00" in value:
-        raise ValidationError("Invalid path")
+        raise ValidationError("无效的路径")
     value = value.replace("\\", "/")
     if value.startswith("/"):
-        raise ValidationError("Absolute paths are not allowed")
+        raise ValidationError("不允许使用绝对路径")
     path = PurePosixPath(value)
     if path.is_absolute():
-        raise ValidationError("Absolute paths are not allowed")
+        raise ValidationError("不允许使用绝对路径")
     parts = [part for part in path.parts if part not in {"", "."}]
     if any(part == ".." for part in parts):
-        raise ValidationError("Path traversal is not allowed")
+        raise ValidationError("不允许路径穿越")
     normalized = PurePosixPath(*parts) if parts else PurePosixPath(".")
     if len(normalized.as_posix()) > MAX_PATH_LENGTH:
-        raise ValidationError("Path is too long")
+        raise ValidationError("路径过长")
     return normalized
 
 
@@ -40,7 +40,7 @@ def safe_target(root_path: Path, relative: PurePosixPath) -> Path:
         target = (root_path / Path(*relative.parts)).resolve()
         target.relative_to(root_path)
     except (OSError, ValueError) as exc:
-        raise ValidationError("Path escapes the file root") from exc
+        raise ValidationError("路径超出文件根目录范围") from exc
     return target
 
 
@@ -55,7 +55,7 @@ def safe_entry(root_path: Path, relative: PurePosixPath) -> Path:
     try:
         entry.resolve().relative_to(root_path)
     except (OSError, ValueError) as exc:
-        raise ValidationError("Path escapes the file root") from exc
+        raise ValidationError("路径超出文件根目录范围") from exc
     return entry
 
 

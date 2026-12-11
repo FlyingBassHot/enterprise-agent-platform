@@ -5,7 +5,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, View } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
-import { agentsApi, capabilitiesApi, knowledgeApi, modelsApi, promptsApi, skillsApi, usersApi, workflowApi } from '@/api/platform'
+import { agentsApi, capabilitiesApi, modelsApi, promptsApi, skillsApi, usersApi, workflowApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
 import type {
   AgentConfig,
@@ -13,13 +13,11 @@ import type {
   AgentSystemPreview,
   AgentValidation,
   CapabilityKernel,
-  KnowledgeBaseInfo,
   ModelConfig,
   PermissionInfo,
   PromptInfo,
   PromptVersion,
   ResolvedPrompt,
-  RoleInfo,
   SkillInfo,
   WorkflowInfo,
 } from '@/types/api'
@@ -48,14 +46,11 @@ const promptsLoading = ref(false)
 const promptVersions = ref<PromptVersion[]>([])
 const promptVersionsLoading = ref(false)
 const promptVersionsPromptId = ref('')
-const knowledgeBases = ref<KnowledgeBaseInfo[]>([])
-const knowledgeLoading = ref(false)
 const skills = ref<SkillInfo[]>([])
 const skillsLoading = ref(false)
 const workflows = ref<WorkflowInfo[]>([])
 const workflowsLoading = ref(false)
 const permissions = ref<PermissionInfo[]>([])
-const roles = ref<RoleInfo[]>([])
 
 const validation = ref<AgentValidation | null>(null)
 const validationVisible = ref(false)
@@ -102,12 +97,7 @@ const selectedPromptVersion = computed(() => {
 
 const promptVariables = computed(() => selectedPromptVersion.value?.variables || [])
 
-const selectableKnowledgeBases = computed(() => {
-  const selected = new Set(config.value.knowledge_base_ids)
-  return knowledgeBases.value.filter(
-    (base) => base.status === 'active' || selected.has(base.id),
-  )
-})
+const legacyKnowledgeIds = computed(() => config.value.knowledge_base_ids || [])
 
 const selectableSkills = computed(() => {
   const selected = new Set(config.value.skill_names)
@@ -142,13 +132,9 @@ function onExecutionModeChange(mode: string) {
   }
 }
 
-function scopeLabel(scope: string): string {
-  const map: Record<string, string> = {
-    public: '公开',
-    department: '部门',
-    private: '私有',
-  }
-  return map[scope] || scope
+function clearLegacyKnowledge() {
+  config.value.knowledge_base_ids = []
+  ElMessage.success('已解除旧静态知识库绑定；运行时按认证用户动态选择个人库')
 }
 
 function emptyConfig(): AgentConfig {
@@ -169,9 +155,18 @@ function emptyConfig(): AgentConfig {
       approval_risk_levels: ['high', 'critical'],
       streaming: true,
     },
-    permissions: { required_permissions: [], allowed_roles: [] },
+    permissions: { required_permissions: [] },
     metadata: {},
   }
+}
+
+/** Drop the legacy allowed_roles field; access is governed by required_permissions. */
+function normalizeConfig(source: AgentConfig): AgentConfig {
+  const cloned = structuredClone(source)
+  cloned.permissions = {
+    required_permissions: cloned.permissions?.required_permissions || [],
+  }
+  return cloned
 }
 
 function describeError(value: unknown): string {
@@ -179,21 +174,19 @@ function describeError(value: unknown): string {
     const response = (value as { response?: { data?: { message?: string } } }).response
     if (response?.data?.message) return response.data.message
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 async function loadOptions() {
   modelsLoading.value = true
   promptsLoading.value = true
-  knowledgeLoading.value = true
   skillsLoading.value = true
   workflowsLoading.value = true
 
-  const [modelResult, promptResult, knowledgeResult, skillResult, workflowResult] =
+  const [modelResult, promptResult, skillResult, workflowResult] =
     await Promise.allSettled([
       modelsApi.configs(),
       promptsApi.list(),
-      knowledgeApi.listBases(),
       skillsApi.list(),
       workflowApi.list(),
     ])
@@ -204,9 +197,6 @@ async function loadOptions() {
   if (promptResult.status === 'fulfilled') prompts.value = promptResult.value
   promptsLoading.value = false
 
-  if (knowledgeResult.status === 'fulfilled') knowledgeBases.value = knowledgeResult.value
-  knowledgeLoading.value = false
-
   if (skillResult.status === 'fulfilled') skills.value = skillResult.value
   skillsLoading.value = false
 
@@ -214,12 +204,10 @@ async function loadOptions() {
   workflowsLoading.value = false
 
   if (canManageRoles.value) {
-    const [permissionResult, roleResult] = await Promise.allSettled([
-      usersApi.permissions(),
-      usersApi.roles(),
-    ])
-    if (permissionResult.status === 'fulfilled') permissions.value = permissionResult.value
-    if (roleResult.status === 'fulfilled') roles.value = roleResult.value
+    const permissionResult = await Promise.allSettled([usersApi.permissions()])
+    if (permissionResult[0].status === 'fulfilled') {
+      permissions.value = permissionResult[0].value
+    }
   }
 }
 
@@ -277,7 +265,7 @@ async function loadAgent(id: string) {
     agent.value = data
     name.value = data.name
     description.value = data.description
-    config.value = structuredClone(data.draft_config)
+    config.value = normalizeConfig(data.draft_config)
     await loadPromptVersions(data.draft_config.prompt.prompt_id)
     syncPromptVariables()
   } catch (err) {
@@ -320,7 +308,7 @@ async function saveDraft(silent = false): Promise<boolean> {
       agentId.value = data.id
       await router.replace(`/agents/${data.id}/edit`)
     }
-    config.value = structuredClone(data.draft_config)
+    config.value = normalizeConfig(data.draft_config)
     if (!silent) ElMessage.success('草稿已保存')
     return true
   } catch {
@@ -626,36 +614,33 @@ onMounted(async () => {
       <div class="card">
         <div class="section-head">
           <h3>知识与技能</h3>
-          <span class="muted">绑定知识库与 Skill；发布时由服务端校验可用性与权限</span>
+          <span class="muted">检索按认证用户解析个人库；Skill 发布时校验依赖工具</span>
         </div>
-        <el-form-item label="知识库">
-          <el-select
-            v-model="config.knowledge_base_ids"
-            multiple
-            filterable
-            :loading="knowledgeLoading"
-            placeholder="选择知识库（可多选）"
-            class="full"
-          >
-            <el-option
-              v-for="base in selectableKnowledgeBases"
-              :key="base.id"
-              :label="base.name"
-              :value="base.id"
-            >
-              <div class="option-row">
-                <span>{{ base.name }}</span>
-                <span class="muted">{{ base.document_count ?? 0 }} 文档</span>
-                <el-tag size="small" effect="plain">{{ scopeLabel(base.access_scope) }}</el-tag>
-                <el-tag v-if="base.status !== 'active'" size="small" type="info" effect="plain">
-                  已停用
-                </el-tag>
-              </div>
-            </el-option>
-          </el-select>
-          <div v-if="!knowledgeLoading && !knowledgeBases.length" class="inline-hint muted">
-            暂无可用知识库，可先在「知识库」中创建并上传文档。
+        <el-form-item label="知识库范围">
+          <div class="inline-hint muted">
+            检索按<strong>每个认证用户</strong>的个人知识库动态选择，无需绑定静态库；Agent 不持有跨用户数据权限。
           </div>
+          <el-alert
+            v-if="legacyKnowledgeIds.length"
+            type="warning"
+            :closable="false"
+            show-icon
+            class="legacy-knowledge-alert"
+            title="该 Agent 仍保留旧静态知识库 ID（仅历史元数据，运行时不会据此跨用户召回）"
+          >
+            <div class="legacy-ids">
+              <el-tag
+                v-for="id in legacyKnowledgeIds"
+                :key="id"
+                size="small"
+                effect="plain"
+                class="mono"
+              >
+                {{ id }}
+              </el-tag>
+              <el-button link type="primary" @click="clearLegacyKnowledge">解除旧绑定</el-button>
+            </div>
+          </el-alert>
         </el-form-item>
 
         <div class="grid-2">
@@ -837,7 +822,7 @@ onMounted(async () => {
       <div class="card">
         <div class="section-head">
           <h3>权限</h3>
-          <span class="muted">限制可调用该 Agent 的权限与角色；服务端最终裁决</span>
+          <span class="muted">限制可调用该 Agent 的权限；服务端最终裁决</span>
         </div>
         <div class="grid-2">
           <el-form-item label="所需权限 required_permissions">
@@ -873,37 +858,6 @@ onMounted(async () => {
               <span v-if="!config.permissions.required_permissions.length" class="muted">未配置</span>
               <div class="inline-hint muted">
                 当前账号无权读取权限清单，已保留现有配置且不可编辑。
-              </div>
-            </div>
-          </el-form-item>
-          <el-form-item label="允许角色 allowed_roles">
-            <el-select
-              v-if="roles.length"
-              v-model="config.permissions.allowed_roles"
-              multiple
-              filterable
-              placeholder="选择角色（留空表示不限制）"
-              class="full"
-            >
-              <el-option
-                v-for="role in roles"
-                :key="role.id"
-                :label="role.name"
-                :value="role.name"
-              />
-            </el-select>
-            <div v-else class="readonly-tags">
-              <el-tag
-                v-for="roleName in config.permissions.allowed_roles"
-                :key="roleName"
-                size="small"
-                class="perm-tag"
-              >
-                {{ roleName }}
-              </el-tag>
-              <span v-if="!config.permissions.allowed_roles.length" class="muted">未配置</span>
-              <div class="inline-hint muted">
-                {{ canManageRoles ? '角色列表加载失败或为空。' : '当前账号无权读取角色列表，已保留现有配置。' }}
               </div>
             </div>
           </el-form-item>
@@ -1164,6 +1118,23 @@ onMounted(async () => {
   .span-2 {
     grid-column: span 1;
   }
+}
+
+.legacy-knowledge-alert {
+  margin-top: 8px;
+}
+
+.legacy-ids {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.mono {
+  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
+  font-size: 11px;
 }
 
 .full {

@@ -6,6 +6,7 @@ import { Plus, Refresh, Search, Upload } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import PageGuide from '@/components/PageGuide.vue'
 import JsonBlock from '@/components/JsonBlock.vue'
+import AdminKnowledgePanel from '@/components/knowledge/AdminKnowledgePanel.vue'
 import { knowledgeApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
 import type {
@@ -59,6 +60,9 @@ const allowedExtensions = ['xlsx', 'xls', 'csv', 'pdf', 'docx', 'txt', 'md']
 const acceptTypes = '.xlsx,.xls,.csv,.pdf,.docx,.txt,.md'
 
 const canWrite = computed(() => auth.has('knowledge:write'))
+const canReadAll = computed(
+  () => auth.user?.is_superuser === true || auth.has('knowledge:read_all'),
+)
 
 const documentStats = computed(() => {
   const ready = documents.value.filter((item) => item.status === 'ready').length
@@ -76,7 +80,7 @@ function describeError(value: unknown): string {
     const response = (value as { response?: { data?: { message?: string } } }).response
     if (response?.data?.message) return response.data.message
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 function scopeLabel(scope: string): string {
@@ -413,8 +417,8 @@ onBeforeUnmount(stopPolling)
     <PageGuide title="使用说明：知识库、入库与检索">
       <ul>
         <li>
-          先新建知识库并选择访问范围：<code>public</code> 所有用户、<code>department</code> 同部门用户、
-          <code>private</code> 仅创建者（可再通过资源授权单独开放）。范围决定哪些用户与 Agent 能检索。
+          运行时按<strong>每个认证用户的个人知识库</strong>动态检索；Agent 启用检索即可，无需再绑定静态库。
+          本页的共享库/访问范围为 legacy 管理面，保留兼容，不会让普通 Agent 跨用户召回。
         </li>
         <li>
           支持 PDF / Word / Excel / CSV / TXT / Markdown。上传后自动解析、切片并生成向量，
@@ -424,8 +428,8 @@ onBeforeUnmount(stopPolling)
           删除文档会同时删除其切片与向量；删除知识库会级联删除名下全部文档与版本，操作不可恢复。
         </li>
         <li>
-          Agent 需要在配置里勾选该知识库并开启检索，命中片段才会注入上下文；
-          只建库不绑定不会影响任何 Agent。
+          Agent 只保留“启用/禁用检索”和 Top K；运行时解析当前用户的个人库，
+          旧快照里的 <code>knowledge_base_ids</code> 仅作历史元数据。
         </li>
         <li>
           “检索测试”为只读验证：可调 Top K 与 <code>metadata_filter</code>，不会修改索引；
@@ -473,7 +477,15 @@ onBeforeUnmount(stopPolling)
             </div>
             <div v-if="canWrite" class="kb-actions">
               <el-button link type="primary" @click.stop="openBaseDialog(base)">编辑</el-button>
-              <el-button link type="danger" @click.stop="deleteBase(base)">删除</el-button>
+              <el-button
+                v-if="!base.is_personal"
+                link
+                type="danger"
+                @click.stop="deleteBase(base)"
+              >
+                删除
+              </el-button>
+              <el-tag v-else size="small" effect="plain" round>个人库不可删除</el-tag>
             </div>
           </div>
         </div>
@@ -695,6 +707,8 @@ onBeforeUnmount(stopPolling)
         <el-button type="primary" :loading="savingBase" @click="saveBase">保存</el-button>
       </template>
     </el-dialog>
+
+    <AdminKnowledgePanel v-if="canReadAll" />
   </div>
 </template>
 

@@ -47,12 +47,16 @@ def unique_name(prefix: str) -> str:
 
 
 async def published_agent(
-    client: AsyncClient, admin: dict[str, str]
+    client: AsyncClient, admin: dict[str, str], **config_overrides
 ) -> dict:
     config_id = await create_model_config(client, admin)
     prompt_bundle = await create_prompt(client, admin)
     agent = await create_agent(
-        client, admin, config_id=config_id, prompt_id=prompt_bundle["prompt"]["id"]
+        client,
+        admin,
+        config_id=config_id,
+        prompt_id=prompt_bundle["prompt"]["id"],
+        **config_overrides,
     )
     response = await client.post(f"{API}/agents/{agent['id']}/publish", headers=admin)
     assert response.status_code == 200, response.text
@@ -99,7 +103,9 @@ async def upload(
 async def test_usable_agents_honor_snapshot_permissions(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    published = await published_agent(client, admin)
+    # Plain users cannot manage agents, so the published agent must not
+    # require administrator permissions to run.
+    published = await published_agent(client, admin, required_permissions=[])
 
     draft_config = await create_model_config(client, admin)
     draft_prompt = await create_prompt(client, admin)
@@ -120,15 +126,11 @@ async def test_usable_agents_honor_snapshot_permissions(
     assert entry["status"] == "published"
     assert entry["published_at"] is not None
 
-    _, viewer_headers, _ = await create_user(client, admin, role="viewer")
-    viewer_list = await client.get(f"{WORKSPACES}/agents", headers=viewer_headers)
-    # Viewers can read executions but cannot enter the work center.
-    assert viewer_list.status_code == 403, viewer_list.text
-
-    _, developer_headers, _ = await create_user(client, admin, role="developer")
-    developer_list = await client.get(f"{WORKSPACES}/agents", headers=developer_headers)
-    assert developer_list.status_code == 200, developer_list.text
-    assert published["id"] in {agent["id"] for agent in developer_list.json()}
+    _, member_headers, _ = await create_user(client, admin)
+    member_list = await client.get(f"{WORKSPACES}/agents", headers=member_headers)
+    assert member_list.status_code == 200, member_list.text
+    assert published["id"] in {agent["id"] for agent in member_list.json()}
+    assert draft["id"] not in {agent["id"] for agent in member_list.json()}
 
 
 async def test_conversations_are_scoped_to_path_agent(
@@ -285,8 +287,11 @@ async def test_file_root_upload_read_and_path_safety(
         f"{WORKSPACES}/agents/{agent['id']}/file-roots", headers=admin
     )
     assert roots.status_code == 200, roots.text
-    assert [item["id"] for item in roots.json()] == [root["id"]]
-    assert roots.json()[0]["permission"] == "write"
+    shared = [item for item in roots.json() if item["kind"] == "shared"]
+    assert [item["id"] for item in shared] == [root["id"]]
+    assert shared[0]["permission"] == "write"
+    # The caller's personal workspace is always listed alongside shared roots.
+    assert any(item["kind"] == "personal" for item in roots.json())
 
     uploaded = await upload(
         client, admin, agent["id"], root["id"], "docs/hello.txt", b"hello root"
@@ -364,7 +369,7 @@ async def test_task_cannot_be_continued_across_agents(
 async def test_file_access_intersects_user_and_agent_permissions(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    agent = await published_agent(client, admin)
+    agent = await published_agent(client, admin, required_permissions=[])
     root = await create_root(client, admin)
     await grant_agent(client, admin, root["id"], agent["id"], "write")
     uploaded = await upload(
@@ -372,24 +377,24 @@ async def test_file_access_intersects_user_and_agent_permissions(
     )
     assert uploaded.status_code == 201, uploaded.text
 
-    _, developer_headers, developer_id = await create_user(
-        client, admin, role="developer"
-    )
+    _, member_headers, member_id = await create_user(client, admin)
 
-    # Agent grant alone is not enough for a non-owner user.
+    # Agent grant alone is not enough for a non-owner user: only the caller's
+    # personal root is visible.
     roots = await client.get(
-        f"{WORKSPACES}/agents/{agent['id']}/file-roots", headers=developer_headers
+        f"{WORKSPACES}/agents/{agent['id']}/file-roots", headers=member_headers
     )
     assert roots.status_code == 200, roots.text
-    assert roots.json() == []
+    assert root["id"] not in {item["id"] for item in roots.json()}
+    assert any(item["kind"] == "personal" for item in roots.json())
     denied = await client.get(
         f"{WORKSPACES}/agents/{agent['id']}/file-roots/{root['id']}/content",
-        headers=developer_headers,
+        headers=member_headers,
         params={"path": "shared/note.txt"},
     )
     assert denied.status_code == 404, denied.text
     denied_upload = await upload(
-        client, developer_headers, agent["id"], root["id"], "shared/other.txt"
+        client, member_headers, agent["id"], root["id"], "shared/other.txt"
     )
     assert denied_upload.status_code == 404, denied_upload.text
 
@@ -400,28 +405,29 @@ async def test_file_access_intersects_user_and_agent_permissions(
             "resource_type": "file_root",
             "resource_id": root["id"],
             "subject_type": "user",
-            "subject_id": developer_id,
+            "subject_id": member_id,
             "actions": ["read"],
         },
     )
     assert grant.status_code == 201, grant.text
 
     roots = await client.get(
-        f"{WORKSPACES}/agents/{agent['id']}/file-roots", headers=developer_headers
+        f"{WORKSPACES}/agents/{agent['id']}/file-roots", headers=member_headers
     )
     assert roots.status_code == 200, roots.text
-    assert [item["id"] for item in roots.json()] == [root["id"]]
+    shared = next(item for item in roots.json() if item["id"] == root["id"])
     # Effective permission is the intersection: agent write + user read.
-    assert roots.json()[0]["permission"] == "read"
+    assert shared["permission"] == "read"
+    assert shared["kind"] == "shared"
     readable = await client.get(
         f"{WORKSPACES}/agents/{agent['id']}/file-roots/{root['id']}/content",
-        headers=developer_headers,
+        headers=member_headers,
         params={"path": "shared/note.txt"},
     )
     assert readable.status_code == 200, readable.text
     assert readable.content == b"shared"
     still_denied = await upload(
-        client, developer_headers, agent["id"], root["id"], "shared/other.txt"
+        client, member_headers, agent["id"], root["id"], "shared/other.txt"
     )
     assert still_denied.status_code == 404, still_denied.text
 
@@ -432,13 +438,13 @@ async def test_file_access_intersects_user_and_agent_permissions(
             "resource_type": "file_root",
             "resource_id": root["id"],
             "subject_type": "user",
-            "subject_id": developer_id,
+            "subject_id": member_id,
             "actions": ["read", "write"],
         },
     )
     assert regrant.status_code == 201, regrant.text
     allowed = await upload(
-        client, developer_headers, agent["id"], root["id"], "shared/other.txt"
+        client, member_headers, agent["id"], root["id"], "shared/other.txt"
     )
     assert allowed.status_code == 201, allowed.text
 
@@ -493,7 +499,9 @@ async def test_shared_root_and_revocation(
     roots_b = await client.get(
         f"{WORKSPACES}/agents/{agent_b['id']}/file-roots", headers=admin
     )
-    assert roots_b.json() == []
+    # The shared root is gone; the personal workspace stays listed.
+    assert root["id"] not in {item["id"] for item in roots_b.json()}
+    assert all(item["kind"] == "personal" for item in roots_b.json())
     still_ok = await client.get(
         f"{WORKSPACES}/agents/{agent_a['id']}/file-roots/{root['id']}/content",
         headers=admin,
@@ -506,9 +514,9 @@ async def test_shared_root_and_revocation(
         f"{API}/file-roots/{root['id']}/permissions/{agent_b['id']}", headers=admin
     )
     assert again.status_code == 404, again.text
-    _, operator_headers, _ = await create_user(client, admin, role="operator")
+    _, member_headers, _ = await create_user(client, admin)
     hidden = await client.get(
-        f"{API}/file-roots/{root['id']}/permissions", headers=operator_headers
+        f"{API}/file-roots/{root['id']}/permissions", headers=member_headers
     )
     assert hidden.status_code == 403, hidden.text
 
@@ -594,19 +602,25 @@ async def test_enabled_agent_cannot_be_used_by_wrong_role(
 ) -> None:
     config_id = await create_model_config(client, admin)
     prompt_bundle = await create_prompt(client, admin)
+    # An administrator-only audience excludes the plain user role.
     agent = await create_agent(
-        client, admin, config_id=config_id, prompt_id=prompt_bundle["prompt"]["id"]
+        client,
+        admin,
+        config_id=config_id,
+        prompt_id=prompt_bundle["prompt"]["id"],
+        required_permissions=[],
+        allowed_roles=["admin"],
     )
     published = await client.post(f"{API}/agents/{agent['id']}/publish", headers=admin)
     assert published.status_code == 200, published.text
 
-    _, operator_headers, _ = await create_user(client, admin, role="operator")
-    listed = await client.get(f"{WORKSPACES}/agents", headers=operator_headers)
+    _, member_headers, _ = await create_user(client, admin)
+    listed = await client.get(f"{WORKSPACES}/agents", headers=member_headers)
     assert listed.status_code == 200, listed.text
     assert agent["id"] not in {row["id"] for row in listed.json()}
     denied = await client.post(
         f"{API}/executions",
-        headers=operator_headers,
+        headers=member_headers,
         json={"agent_id": agent["id"], "input": "blocked"},
     )
     assert denied.status_code == 403, denied.text
@@ -736,37 +750,114 @@ async def test_resume_rechecks_current_agent_access(
     assert resumed.status_code == 409, resumed.text
 
 
-async def test_file_root_administration_is_owner_scoped(
+async def test_file_root_administration_requires_agents_write(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    _, developer_headers, _ = await create_user(client, admin, role="developer")
-    own = await client.post(
+    # Shared-root administration is an administrator capability; the plain
+    # user role does not hold agents:write anymore.
+    _, member_headers, _ = await create_user(client, admin)
+    denied_create = await client.post(
         f"{API}/file-roots",
-        headers=developer_headers,
-        json={"name": unique_name("dev-root"), "description": "developer owned"},
+        headers=member_headers,
+        json={"name": unique_name("member-root"), "description": "not allowed"},
     )
-    assert own.status_code == 201, own.text
+    assert denied_create.status_code == 403, denied_create.text
+    denied_list = await client.get(f"{API}/file-roots", headers=member_headers)
+    assert denied_list.status_code == 403, denied_list.text
+
     admin_root = await create_root(client, admin)
-
-    listed = await client.get(f"{API}/file-roots", headers=developer_headers)
-    assert listed.status_code == 200, listed.text
-    ids = {row["id"] for row in listed.json()}
-    assert own.json()["id"] in ids
-    assert admin_root["id"] not in ids
-
     agent = await published_agent(client, admin)
-    denied = await client.post(
+    denied_grant = await client.post(
         f"{API}/file-roots/{admin_root['id']}/permissions",
-        headers=developer_headers,
+        headers=member_headers,
         json={"agent_id": agent["id"], "permission": "write"},
     )
-    assert denied.status_code == 404, denied.text
+    assert denied_grant.status_code == 403, denied_grant.text
 
     all_roots = await client.get(f"{API}/file-roots", headers=admin)
-    assert {row["id"] for row in all_roots.json()} >= {
-        own.json()["id"],
-        admin_root["id"],
-    }
+    assert admin_root["id"] in {row["id"] for row in all_roots.json()}
+    # The administrator's personal root is listed alongside shared roots.
+    assert any(row["kind"] == "personal" for row in all_roots.json())
+
+
+async def test_admin_can_view_another_user_workspace(
+    client: AsyncClient, admin: dict[str, str]
+) -> None:
+    _, member_headers, member_id = await create_user(client, admin)
+
+    created = await client.post(
+        f"{API}/file-roots",
+        headers=admin,
+        json={
+            "name": unique_name("member-root"),
+            "description": "member workspace",
+            "owner_id": member_id,
+        },
+    )
+    assert created.status_code == 201, created.text
+    root = created.json()
+    assert root["owner_id"] == member_id
+
+    user_roots = await client.get(
+        f"{API}/file-roots", headers=admin, params={"owner_id": member_id}
+    )
+    assert user_roots.status_code == 200, user_roots.text
+    assert root["id"] in {row["id"] for row in user_roots.json()}
+    assert {row["owner_id"] for row in user_roots.json()} == {member_id}
+
+    # Plain users cannot enumerate or browse another account's workspace.
+    denied_list = await client.get(
+        f"{API}/file-roots", headers=member_headers, params={"owner_id": member_id}
+    )
+    assert denied_list.status_code == 403, denied_list.text
+    denied_entries = await client.get(
+        f"{API}/file-roots/{root['id']}/entries", headers=member_headers
+    )
+    assert denied_entries.status_code == 403, denied_entries.text
+
+    missing = await client.get(
+        f"{API}/file-roots", headers=admin, params={"owner_id": "no-such-user"}
+    )
+    assert missing.status_code == 404, missing.text
+
+    target = (
+        Path(get_settings().storage_dir) / "file_roots" / root["id"] / "docs"
+    )
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "note.txt").write_text("member note", encoding="utf-8")
+
+    entries = await client.get(
+        f"{API}/file-roots/{root['id']}/entries", headers=admin
+    )
+    assert entries.status_code == 200, entries.text
+    assert [(row["name"], row["type"]) for row in entries.json()] == [
+        ("docs", "directory")
+    ]
+
+    nested = await client.get(
+        f"{API}/file-roots/{root['id']}/entries",
+        headers=admin,
+        params={"path": "docs"},
+    )
+    assert nested.status_code == 200, nested.text
+    assert [(row["name"], row["type"]) for row in nested.json()] == [
+        ("note.txt", "file")
+    ]
+
+    content = await client.get(
+        f"{API}/file-roots/{root['id']}/content",
+        headers=admin,
+        params={"path": "docs/note.txt"},
+    )
+    assert content.status_code == 200, content.text
+    assert content.content == b"member note"
+
+    escape = await client.get(
+        f"{API}/file-roots/{root['id']}/content",
+        headers=admin,
+        params={"path": "../escape.txt"},
+    )
+    assert escape.status_code in {400, 404, 422}, escape.text
 
 
 async def test_deleting_a_symlink_keeps_the_target(
@@ -1057,22 +1148,22 @@ async def test_tool_service_resolves_conversation_workspace(
     db.add(execution)
     await db.commit()
 
-    path, writable = await ToolService(db)._workspace_context(
+    facts = await ToolService(db)._workspace_context(
         execution.id, agent["id"], actor
     )
-    assert path is not None
-    assert Path(path).name == root["id"]
-    assert writable is True
+    assert facts.path is not None
+    assert Path(facts.path).name == root["id"]
+    assert facts.writable is True
 
     revoked = await client.delete(
         f"{API}/file-roots/{root['id']}/permissions/{agent['id']}", headers=admin
     )
     assert revoked.status_code == 204, revoked.text
-    path, writable = await ToolService(db)._workspace_context(
+    facts = await ToolService(db)._workspace_context(
         execution.id, agent["id"], actor
     )
-    assert path is None
-    assert writable is False
+    assert facts.path is None
+    assert facts.writable is False
 
 
 async def test_execution_workspace_facts_reach_l0(
@@ -1200,9 +1291,19 @@ async def test_execution_workspace_facts_fail_closed(
     snapshot = make_snapshot(agent_id=agent["id"], agent_name=agent["name"])
     service = WorkspaceService(db)
 
+    # A legacy unbound conversation now resolves to the owner's personal root
+    # on demand instead of failing closed.
+    personal = await service.personal_root(actor)
+    assert personal is not None
     facts = await service.resolve_execution_workspace(actor, unbound_id)
-    assert facts.path is None
-    assert facts.writable is False
+    assert facts.bound is True
+    assert facts.personal is True
+    assert facts.workspace_id == personal.id
+    assert facts.path is not None
+    assert Path(facts.path) == (
+        Path(get_settings().storage_dir) / personal.storage_path
+    )
+    assert facts.writable is True
     missing = await service.resolve_execution_workspace(actor, "missing-execution")
     assert missing.path is None
     assert missing.writable is False
@@ -1213,13 +1314,16 @@ async def test_execution_workspace_facts_fail_closed(
         workspace_path=facts.path,
         workspace_writable=facts.writable,
     )
-    assert "工作区=未采集" in unbound_text
-    assert "可写=否" in unbound_text
+    assert "工作区=未采集" not in unbound_text
+    assert f"工作区={facts.path}" in unbound_text
+    assert "可写=是" in unbound_text
     assert root["id"] not in unbound_text
 
-    username, _headers, developer_id = await create_user(client, admin, role="developer")
-    developer = UserContext(user_id=developer_id, username=username, roles=["developer"])
-    cross_user = await service.resolve_execution_workspace(developer, bound_id)
+    # Cross-user reads are unbound even with a shared-root ACL grant; the
+    # execution/conversation owner is the only principal allowed to resolve it.
+    username, _headers, member_id = await create_user(client, admin)
+    member = UserContext(user_id=member_id, username=username, roles=["user"])
+    cross_user = await service.resolve_execution_workspace(member, bound_id)
     assert cross_user.path is None
     assert cross_user.writable is False
     shared = await client.post(
@@ -1229,17 +1333,17 @@ async def test_execution_workspace_facts_fail_closed(
             "resource_type": "file_root",
             "resource_id": root["id"],
             "subject_type": "user",
-            "subject_id": developer_id,
+            "subject_id": member_id,
             "actions": ["read", "write"],
         },
     )
     assert shared.status_code == 201, shared.text
     await db.rollback()
-    cross_user = await service.resolve_execution_workspace(developer, bound_id)
+    cross_user = await service.resolve_execution_workspace(member, bound_id)
     assert cross_user.path is None
     assert cross_user.writable is False
     cross_text = render_platform_context(
-        user=developer,
+        user=member,
         execution_id=bound_id,
         snapshot=snapshot,
         workspace_path=cross_user.path,
@@ -1324,7 +1428,7 @@ async def test_agent_can_modify_files_in_selected_workspace(
     await wait_for_status(
         client, admin, execution.json()["id"], {"waiting_approval"}
     )
-    _, approver_headers, _ = await create_user(client, admin, role="approver")
+    _, approver_headers, _ = await create_user(client, admin, role="admin")
     approvals = await client.get(
         f"{API}/approvals",
         headers=approver_headers,
@@ -1427,7 +1531,7 @@ async def test_agent_can_delete_files_in_selected_workspace(
     await wait_for_status(
         client, admin, execution.json()["id"], {"waiting_approval"}
     )
-    _, approver_headers, _ = await create_user(client, admin, role="approver")
+    _, approver_headers, _ = await create_user(client, admin, role="admin")
     approvals = await client.get(
         f"{API}/approvals",
         headers=approver_headers,
@@ -1474,14 +1578,14 @@ async def wait_for_status(
 async def test_delete_conversation_is_owner_scoped(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    agent = await published_agent(client, admin)
+    agent = await published_agent(client, admin, required_permissions=[])
     base = f"{WORKSPACES}/agents/{agent['id']}/conversations"
     created = await client.post(base, headers=admin, json={"title": "delete me"})
     assert created.status_code == 201, created.text
     conversation = created.json()
 
-    _, developer_headers, _ = await create_user(client, admin, role="developer")
-    denied = await client.delete(f"{base}/{conversation['id']}", headers=developer_headers)
+    _, member_headers, _ = await create_user(client, admin)
+    denied = await client.delete(f"{base}/{conversation['id']}", headers=member_headers)
     assert denied.status_code in {403, 404}, denied.text
     still_there = await client.get(f"{base}/{conversation['id']}", headers=admin)
     assert still_there.status_code == 200, still_there.text

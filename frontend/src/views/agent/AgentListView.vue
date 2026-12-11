@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Refresh } from '@element-plus/icons-vue'
+import { ArrowDown, Plus, Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import PageGuide from '@/components/PageGuide.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import JsonBlock from '@/components/JsonBlock.vue'
-import { agentsApi, modelsApi, usersApi } from '@/api/platform'
+import OverflowText from '@/components/OverflowText.vue'
+import { agentsApi, usersApi } from '@/api/platform'
 import { useAuthStore } from '@/stores/auth'
 import type {
   AgentAccessInfo,
@@ -16,7 +17,6 @@ import type {
   AgentValidation,
   AgentVersion,
   AgentVisibility,
-  ModelConfig,
   UserInfo,
 } from '@/types/api'
 import { formatDate, shortId } from '@/utils/format'
@@ -25,14 +25,13 @@ const router = useRouter()
 const auth = useAuthStore()
 
 const agents = ref<AgentInfo[]>([])
-const models = ref<ModelConfig[]>([])
 const loading = ref(false)
 const error = ref('')
 const statusFilter = ref('all')
 
 const validatingId = ref('')
 const publishingId = ref('')
-const unpublishingId = ref('')
+const deletingId = ref('')
 const validation = ref<AgentValidation | null>(null)
 const validationVisible = ref(false)
 
@@ -63,7 +62,26 @@ const selectedVersionId = ref('')
 const canWrite = computed(() => auth.has('agents:write'))
 const canPublish = computed(() => auth.has('agents:publish'))
 
-const modelMap = computed(() => new Map(models.value.map((item) => [item.id, item])))
+// Every data column shares one width; only the actions column keeps its own.
+const DATA_COLUMN_COUNT = 5
+const ACTION_COLUMN_WIDTH = 300
+const MIN_DATA_COLUMN_WIDTH = 96
+const tableWrap = ref<HTMLElement | null>(null)
+const dataColumnWidth = ref(120)
+const columnVars = computed(() => ({
+  '--data-column-width': `${dataColumnWidth.value}px`,
+  '--action-column-width': `${ACTION_COLUMN_WIDTH}px`,
+}))
+let tableObserver: ResizeObserver | undefined
+
+function measureColumns() {
+  const width = tableWrap.value?.clientWidth ?? 0
+  if (width <= 0) return
+  dataColumnWidth.value = Math.max(
+    MIN_DATA_COLUMN_WIDTH,
+    Math.floor((width - ACTION_COLUMN_WIDTH) / DATA_COLUMN_COUNT),
+  )
+}
 
 const filteredAgents = computed(() =>
   statusFilter.value === 'all'
@@ -99,38 +117,20 @@ function describeError(value: unknown): string {
     const response = (value as { response?: { data?: { message?: string } } }).response
     if (response?.data?.message) return response.data.message
   }
-  return value instanceof Error ? value.message : '请求失败'
-}
-
-function modelLabel(agent: AgentInfo): string {
-  const configId = agent.draft_config.model?.config_id
-  if (!configId) return '对话时选择'
-  const config = modelMap.value.get(configId)
-  return config ? config.name : shortId(configId, 10)
-}
-
-function modelHint(agent: AgentInfo): string {
-  const model = agent.draft_config.model
-  return model ? `T ${model.temperature}` : '按对话模型'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 async function load() {
   loading.value = true
   error.value = ''
-  const [agentResult, modelResult] = await Promise.allSettled([
-    agentsApi.list(),
-    modelsApi.configs(),
-  ])
-  if (agentResult.status === 'fulfilled') {
-    agents.value = agentResult.value
-  } else {
+  try {
+    agents.value = await agentsApi.list()
+  } catch (err) {
     agents.value = []
-    error.value = describeError(agentResult.reason)
+    error.value = describeError(err)
+  } finally {
+    loading.value = false
   }
-  if (modelResult.status === 'fulfilled') {
-    models.value = modelResult.value
-  }
-  loading.value = false
 }
 
 function goCreate() {
@@ -155,10 +155,6 @@ async function validateAgent(agent: AgentInfo) {
   } finally {
     validatingId.value = ''
   }
-}
-
-function visibilityLabel(value: string): string {
-  return value === 'selected' ? '指定用户' : '全部用户'
 }
 
 function accessUserLabel(userId: string): string {
@@ -225,25 +221,46 @@ async function submitPublish() {
   }
 }
 
-async function unpublishAgent(agent: AgentInfo) {
+function rowBusy(agent: AgentInfo): boolean {
+  return validatingId.value === agent.id || deletingId.value === agent.id
+}
+
+async function runRowAction(command: string, agent: AgentInfo) {
+  switch (command) {
+    case 'validate':
+      await validateAgent(agent)
+      break
+    case 'access':
+      await openAccess(agent)
+      break
+    case 'disable':
+      await disableAgent(agent)
+      break
+    case 'versions':
+      await openVersions(agent)
+      break
+  }
+}
+
+async function deleteAgent(agent: AgentInfo) {
   try {
     await ElMessageBox.confirm(
-      `确定下架 Agent「${agent.name}」吗？下架后普通用户无法再提交新任务，已运行任务按平台策略处理。`,
-      '下架确认',
-      { confirmButtonText: '下架', cancelButtonText: '取消', type: 'warning' },
+      `确定删除 Agent「${agent.name}」吗？删除后不可恢复，其版本、使用授权与文件根目录挂载将一并删除；正在运行的任务可能失败。`,
+      '删除确认',
+      { confirmButtonText: '删除', cancelButtonText: '取消', type: 'error' },
     )
   } catch {
     return
   }
-  unpublishingId.value = agent.id
+  deletingId.value = agent.id
   try {
-    await agentsApi.unpublish(agent.id)
-    ElMessage.success('Agent 已下架')
+    await agentsApi.remove(agent.id)
+    ElMessage.success('Agent 已删除')
     await load()
   } catch {
     // interceptor surfaces the backend message
   } finally {
-    unpublishingId.value = ''
+    deletingId.value = ''
   }
 }
 
@@ -351,7 +368,16 @@ async function openVersions(agent: AgentInfo) {
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  void load()
+  measureColumns()
+  if (typeof ResizeObserver !== 'undefined' && tableWrap.value) {
+    tableObserver = new ResizeObserver(measureColumns)
+    tableObserver.observe(tableWrap.value)
+  }
+})
+
+onBeforeUnmount(() => tableObserver?.disconnect())
 </script>
 
 <template>
@@ -379,7 +405,8 @@ onMounted(load)
           未授权用户既看不到也无法提交任务。
         </li>
         <li>
-          下架/停用只阻止新任务，已在运行的任务按平台策略继续或取消；再次上架需要重新发布。
+          停用只阻止新任务，已在运行的任务按平台策略继续或取消；停用后仍可直接删除，再次启用需要重新发布。
+          <strong>删除</strong>会永久移除 Agent 及其版本、授权和文件根目录挂载，不可恢复。
         </li>
         <li>
           <code>max_concurrency</code> 控制该 Agent 的并行执行数，<code>max_queue_size</code> 控制排队上限；
@@ -410,121 +437,113 @@ onMounted(load)
         <span class="muted">共 {{ filteredAgents.length }} 个 Agent</span>
       </div>
 
-      <el-table v-loading="loading" :data="filteredAgents" row-key="id" size="small">
-        <el-table-column label="名称" min-width="160">
-          <template #default="{ row }">
-            <div class="name-cell">
-              <span class="name">{{ row.name }}</span>
-              <span class="muted mono">{{ shortId(row.id, 10) }}</span>
-            </div>
+      <div ref="tableWrap" class="table-wrap" :style="columnVars">
+        <el-table
+          v-loading="loading"
+          :data="filteredAgents"
+          row-key="id"
+          size="small"
+          class="agent-table"
+        >
+          <el-table-column label="名称" :width="dataColumnWidth">
+            <template #default="{ row }">
+              <div class="cell-stack">
+                <OverflowText :text="row.name" strong />
+                <OverflowText :text="shortId(row.id, 10)" muted mono small />
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="描述" :width="dataColumnWidth">
+            <template #default="{ row }">
+              <OverflowText :text="row.description || '-'" muted small />
+            </template>
+          </el-table-column>
+          <el-table-column label="状态" :width="dataColumnWidth">
+            <template #default="{ row }">
+              <StatusTag :status="row.status" />
+            </template>
+          </el-table-column>
+          <el-table-column label="当前版本" :width="dataColumnWidth">
+            <template #default="{ row }">
+              <OverflowText
+                v-if="row.current_version"
+                :text="`v${row.current_version}`"
+                mono
+              />
+              <OverflowText v-else text="未发布" muted small />
+            </template>
+          </el-table-column>
+          <el-table-column label="更新时间" :width="dataColumnWidth">
+            <template #default="{ row }">
+              <OverflowText :text="formatDate(row.updated_at)" small />
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" :width="ACTION_COLUMN_WIDTH" fixed="right">
+            <template #default="{ row }">
+              <div class="row-actions">
+                <el-button
+                  v-if="auth.has('executions:write') && row.status === 'published'"
+                  link
+                  type="primary"
+                  @click="goWorkspace(row)"
+                >
+                  进入工作区
+                </el-button>
+                <el-button v-if="canWrite" link type="primary" @click="goEdit(row)">编辑</el-button>
+                <el-button
+                  v-if="canPublish"
+                  link
+                  type="success"
+                  :loading="publishingId === row.id"
+                  @click="openPublish(row)"
+                >
+                  {{ row.status === 'published' ? '重新发布' : '发布' }}
+                </el-button>
+                <el-dropdown trigger="click" @command="(command: string) => runRowAction(command, row)">
+                  <el-button link type="primary" :loading="rowBusy(row)">
+                    更多
+                    <el-icon class="el-icon--right"><ArrowDown /></el-icon>
+                  </el-button>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item command="validate">校验</el-dropdown-item>
+                      <el-dropdown-item
+                        v-if="canPublish && row.status === 'published'"
+                        command="access"
+                      >
+                        授权
+                      </el-dropdown-item>
+                      <el-dropdown-item
+                        v-if="canPublish && row.status === 'published'"
+                        command="disable"
+                      >
+                        停用
+                      </el-dropdown-item>
+                      <el-dropdown-item command="versions" divided>版本</el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
+                <el-button
+                  v-if="canWrite"
+                  link
+                  type="danger"
+                  :loading="deletingId === row.id"
+                  @click="deleteAgent(row)"
+                >
+                  删除
+                </el-button>
+              </div>
+            </template>
+          </el-table-column>
+          <template #empty>
+            <el-empty
+              :description="statusFilter === 'all' ? '暂无 Agent，点击右上角新建' : '当前筛选条件下没有 Agent'"
+              :image-size="80"
+            />
           </template>
-        </el-table-column>
-        <el-table-column label="描述" min-width="190">
-          <template #default="{ row }">
-            <span class="muted desc">{{ row.description || '-' }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="状态" width="100">
-          <template #default="{ row }">
-            <StatusTag :status="row.status" />
-          </template>
-        </el-table-column>
-        <el-table-column label="当前版本" width="96">
-          <template #default="{ row }">
-            <span v-if="row.current_version" class="mono">v{{ row.current_version }}</span>
-            <span v-else class="muted">未发布</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="发布配置" width="168">
-          <template #default="{ row }">
-            <div class="publish-cell">
-              <span class="muted">{{ visibilityLabel(row.visibility) }}</span>
-              <span class="muted mono">
-                并发 {{ row.max_concurrency }} · 队列 {{ row.max_queue_size }}
-              </span>
-            </div>
-          </template>
-        </el-table-column>
-        <el-table-column label="模型" min-width="150">
-          <template #default="{ row }">
-            <div class="name-cell">
-              <span>{{ modelLabel(row) }}</span>
-              <span class="muted model-hint">{{ modelHint(row) }}</span>
-            </div>
-          </template>
-        </el-table-column>
-        <el-table-column label="模型配置 ID" width="130">
-          <template #default="{ row }">
-            <span class="mono muted">{{ shortId(row.draft_config.model.config_id, 12) }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="更新时间" width="168">
-          <template #default="{ row }">{{ formatDate(row.updated_at) }}</template>
-        </el-table-column>
-        <el-table-column label="操作" width="430" fixed="right">
-          <template #default="{ row }">
-            <div class="row-actions">
-              <el-button
-                v-if="auth.has('executions:write') && row.status === 'published'"
-                link
-                type="primary"
-                @click="goWorkspace(row)"
-              >
-                进入工作区
-              </el-button>
-              <el-button v-if="canWrite" link type="primary" @click="goEdit(row)">编辑</el-button>
-              <el-button
-                link
-                :loading="validatingId === row.id"
-                @click="validateAgent(row)"
-              >
-                校验
-              </el-button>
-              <el-button
-                v-if="canPublish"
-                link
-                type="success"
-                :loading="publishingId === row.id"
-                @click="openPublish(row)"
-              >
-                {{ row.status === 'published' ? '重新发布' : '发布' }}
-              </el-button>
-              <el-button
-                v-if="canPublish && row.status === 'published'"
-                link
-                type="primary"
-                @click="openAccess(row)"
-              >
-                授权
-              </el-button>
-              <el-button
-                v-if="canPublish && row.status === 'published'"
-                link
-                type="danger"
-                :loading="unpublishingId === row.id"
-                @click="unpublishAgent(row)"
-              >
-                下架
-              </el-button>
-              <el-button
-                v-if="canPublish && row.status === 'published'"
-                link
-                type="warning"
-                @click="disableAgent(row)"
-              >
-                停用
-              </el-button>
-              <el-button link @click="openVersions(row)">版本</el-button>
-            </div>
-          </template>
-        </el-table-column>
-        <template #empty>
-          <el-empty
-            :description="statusFilter === 'all' ? '暂无 Agent，点击右上角新建' : '当前筛选条件下没有 Agent'"
-            :image-size="80"
-          />
-        </template>
-      </el-table>
+        </el-table>
+      </div>
+
     </div>
 
     <el-dialog v-model="validationVisible" title="校验结果" width="560px">
@@ -769,6 +788,34 @@ onMounted(load)
   margin-bottom: 14px;
 }
 
+.table-wrap {
+  width: 100%;
+}
+
+.agent-table :deep(col:not(:last-child)) {
+  width: var(--data-column-width) !important;
+}
+
+.agent-table :deep(col:last-child) {
+  width: var(--action-column-width) !important;
+}
+
+.agent-table :deep(.cell) {
+  white-space: nowrap !important;
+}
+
+.cell-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  line-height: 1.4;
+}
+
+.cell-stack > * {
+  min-width: 0;
+}
+
 .name-cell {
   display: flex;
   flex-direction: column;
@@ -776,26 +823,20 @@ onMounted(load)
   line-height: 1.35;
 }
 
-.name {
-  font-weight: 560;
-}
-
-.model-hint {
-  font-size: 11px;
-}
-
-.desc {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  font-size: 12px;
-}
-
 .row-actions {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
+  flex-wrap: nowrap;
   gap: 2px;
+  white-space: nowrap;
+}
+
+.row-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.row-actions :deep(.el-dropdown) {
+  line-height: 1;
 }
 
 .validation-head {
@@ -855,14 +896,6 @@ onMounted(load)
   font-size: 12px;
   font-weight: 600;
   margin-bottom: 8px;
-}
-
-.publish-cell {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 12px;
-  line-height: 1.4;
 }
 
 .publish-head {

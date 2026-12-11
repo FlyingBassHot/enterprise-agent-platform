@@ -70,7 +70,7 @@ async def scan_source(
 ):
     spec = parse_source_payload(payload.model_dump(exclude_none=True))
     if spec.source_type != "github":
-        raise ValidationError("Scan supports public GitHub sources; upload a ZIP for local files")
+        raise ValidationError("扫描仅支持公开的 GitHub 来源；本地文件请上传 ZIP")
     job = await SkillImportService(db).create_github_job(spec, user)
     return job_payload(job)
 
@@ -84,11 +84,11 @@ async def upload_zip(
 ):
     filename = (file.filename or "skill.zip").replace("\\", "/").split("/")[-1]
     if not filename.lower().endswith(".zip"):
-        raise ValidationError("Only .zip uploads are supported")
+        raise ValidationError("仅支持上传 .zip 文件")
     limit = 50 * 1024 * 1024
     data = await file.read(limit + 1)
     if len(data) > limit:
-        raise ValidationError("ZIP upload exceeds 50 MB")
+        raise ValidationError("ZIP 上传超过 50 MB")
     selected = [item.strip() for item in selected_skills.split(",") if item.strip()]
     job = await SkillImportService(db).create_zip_job(
         data, filename, user, selected_skills=selected
@@ -156,7 +156,7 @@ async def install_skill(
             payload.job_id, payload.candidate_ids, user
         )
     if not payload.source:
-        raise ValidationError("Provide either job_id or source")
+        raise ValidationError("请提供 job_id 或 source")
     return await SkillService(db).install(
         payload.source,
         user,
@@ -306,7 +306,7 @@ async def read_skill_reference(
     try:
         return PlainTextResponse(content.decode("utf-8"))
     except UnicodeDecodeError as exc:
-        raise ValidationError("Skill resource is not valid UTF-8 text") from exc
+        raise ValidationError("技能资源不是有效的 UTF-8 文本") from exc
 
 
 async def _binding_out(db: AsyncSession, binding) -> SkillBindingOut:  # noqa: ANN001

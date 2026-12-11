@@ -55,7 +55,7 @@ async function download() {
       window.setTimeout(() => URL.revokeObjectURL(url), 4000)
     }
   } catch (err) {
-    ElMessage.error(`下载失败：${err instanceof Error ? err.message : String(err)}`)
+    ElMessage.error(`下载失败：${err instanceof Error && /[\u4e00-\u9fff]/.test(err.message) ? err.message : '未知错误'}`)
   } finally {
     downloading.value = false
   }

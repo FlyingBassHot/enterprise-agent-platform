@@ -241,7 +241,7 @@ class OpenAICompatibleProvider(BaseModelProvider):
     def _url(self, suffix: str) -> str:
         base = (self.resolved.base_url or "").rstrip("/")
         if not base:
-            raise ModelError("Model provider base_url is not configured")
+            raise ModelError("模型服务商的 base_url 未配置")
         return f"{base}/{suffix}"
 
     def _headers(self) -> dict[str, str]:
@@ -324,19 +324,19 @@ class OpenAICompatibleProvider(BaseModelProvider):
                 )
         except httpx.HTTPError as exc:
             raise ModelError(
-                f"Model request failed: {exc}", failure=_transport_failure(exc)
+                f"模型请求失败：{exc}", failure=_transport_failure(exc)
             ) from exc
         if response.status_code >= 400:
             body = response.text[:500]
             raise ModelError(
-                f"Model provider returned {response.status_code}: {body}",
+                f"模型服务商返回 {response.status_code}：{body}",
                 failure=_http_failure(response.status_code, body, response.headers),
             )
         content_type = _content_type(response)
         if not _is_json(content_type):
             raise ModelError(
-                "Model provider returned "
-                f"{content_type or 'an unknown content type'} instead of JSON: "
+                "模型服务商返回的内容类型为 "
+                f"{content_type or '未知'}，并非 JSON："
                 f"{response.text[:300]}",
                 failure=ProviderFailure(ProviderFailureKind.INVALID_REQUEST, False),
             )
@@ -346,7 +346,7 @@ class OpenAICompatibleProvider(BaseModelProvider):
             raw_message = choice.get("message") or {}
         except (KeyError, IndexError, TypeError) as exc:
             raise ModelError(
-                "Model provider returned an unexpected payload",
+                "模型服务商返回了无法识别的响应内容",
                 failure=ProviderFailure(ProviderFailureKind.UNKNOWN, True),
             ) from exc
         reasoning_field = self.resolved.reasoning_field or "reasoning_content"
@@ -442,7 +442,7 @@ class OpenAICompatibleProvider(BaseModelProvider):
                     if response.status_code >= 400:
                         body = (await response.aread()).decode(errors="replace")
                         raise ModelError(
-                            f"Model provider returned {response.status_code}: {body[:500]}",
+                            f"模型服务商返回 {response.status_code}：{body[:500]}",
                             failure=_http_failure(
                                 response.status_code, body, response.headers
                             ),
@@ -451,9 +451,9 @@ class OpenAICompatibleProvider(BaseModelProvider):
                     if "text/event-stream" not in content_type:
                         body = (await response.aread()).decode(errors="replace")
                         raise ModelError(
-                            "Model provider returned "
-                            f"{content_type or 'an unknown content type'} instead of "
-                            f"an SSE stream: {body[:300]}",
+                            "模型服务商返回的内容类型为 "
+                            f"{content_type or '未知'}，并非 "
+                            f"SSE 流：{body[:300]}",
                             failure=ProviderFailure(
                                 ProviderFailureKind.INCOMPLETE_STREAM,
                                 True,
@@ -474,7 +474,7 @@ class OpenAICompatibleProvider(BaseModelProvider):
                             continue
                         if isinstance(chunk, dict) and chunk.get("error"):
                             raise ModelError(
-                                f"Model provider stream error: {str(chunk['error'])[:300]}",
+                                f"模型服务商流式响应错误：{str(chunk['error'])[:300]}",
                                 failure=ProviderFailure(
                                     ProviderFailureKind.PROVIDER_INTERNAL, True
                                 ),
@@ -524,12 +524,12 @@ class OpenAICompatibleProvider(BaseModelProvider):
                                 estimated_completion += max(1, len(function["arguments"]) // 4)
         except httpx.HTTPError as exc:
             raise ModelError(
-                f"Model stream failed: {exc}", failure=_transport_failure(exc)
+                f"模型流式请求失败：{exc}", failure=_transport_failure(exc)
             ) from exc
 
         if not saw_data:
             raise ModelError(
-                "Model provider returned an empty stream (no data events)",
+                "模型服务商返回了空的流式响应（没有 data 事件）",
                 failure=ProviderFailure(
                     ProviderFailureKind.INCOMPLETE_STREAM,
                     True,
@@ -538,7 +538,7 @@ class OpenAICompatibleProvider(BaseModelProvider):
             )
         if not saw_choice:
             raise ModelError(
-                "Model provider stream contained no completion choices",
+                "模型服务商的流式响应中没有可用的完成选项",
                 failure=ProviderFailure(
                     ProviderFailureKind.INCOMPLETE_STREAM,
                     True,
@@ -592,18 +592,22 @@ class OpenAICompatibleProvider(BaseModelProvider):
                     "message": "模型元数据不是 JSON",
                     "latency_ms": latency,
                 }
-            parsed = parse_models_metadata(response.json(), self.resolved.model)
+            payload = response.json()
+            models = parse_models_list(payload)
+            parsed = parse_models_metadata(payload, self.resolved.model)
             if parsed.get("context_window"):
                 return {
                     "ok": True,
                     "message": "已读取 vLLM /v1/models 元数据",
                     "latency_ms": latency,
+                    "models": models,
                     **parsed,
                 }
             return {
                 "ok": True,
                 "message": "已连接，但模型元数据没有上下文长度",
                 "latency_ms": latency,
+                "models": models,
             }
         except (httpx.HTTPError, ModelError, TypeError, ValueError) as exc:
             return {
@@ -656,6 +660,27 @@ def _model_id_matches(candidate: str, model_name: str) -> bool:
     if left == right:
         return True
     return left.split("/")[-1] == right.split("/")[-1]
+
+
+def parse_models_list(payload: Any) -> list[dict[str, str]]:
+    """Return ``/v1/models`` entries as ``{id, owned_by}`` pairs."""
+
+    if not isinstance(payload, dict):
+        return []
+    data = payload.get("data")
+    if not isinstance(data, list):
+        return []
+    models: list[dict[str, str]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        model_id = str(item.get("id") or "").strip()
+        if not model_id:
+            continue
+        models.append(
+            {"id": model_id, "owned_by": str(item.get("owned_by") or "")}
+        )
+    return models
 
 
 def parse_models_metadata(payload: Any, model_name: str) -> dict[str, int]:

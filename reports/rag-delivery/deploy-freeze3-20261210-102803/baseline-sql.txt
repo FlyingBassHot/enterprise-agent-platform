@@ -1,0 +1,5 @@
+documents 1
+chunks 7
+embedding_records 7
+orphan_doc_in_sql 0
+chunk_group 5e72e815-3876-49ca-8573-852433b1091d 7

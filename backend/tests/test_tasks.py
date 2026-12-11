@@ -207,20 +207,20 @@ async def test_task_is_not_readable_by_other_users(
     # Do not leave a runner sleeping past this test's lifespan teardown.
     await _wait_for(client, admin, created.json()["id"])
 
-    username = f"viewer_{uuid.uuid4().hex[:8]}"
+    username = f"other_{uuid.uuid4().hex[:8]}"
     registered = await client.post(
         f"{API}/users",
         headers=admin,
-        json={"username": username, "password": "viewer-pass-123", "role_names": ["viewer"]},
+        json={"username": username, "password": "user-pass-123", "role_names": ["user"]},
     )
     assert registered.status_code == 201, registered.text
     login = await client.post(
-        f"{API}/auth/login", json={"username": username, "password": "viewer-pass-123"}
+        f"{API}/auth/login", json={"username": username, "password": "user-pass-123"}
     )
     assert login.status_code == 200, login.text
-    viewer = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    other_user = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
-    response = await client.get(f"{API}/tasks/{task_id}", headers=viewer)
+    response = await client.get(f"{API}/tasks/{task_id}", headers=other_user)
     assert response.status_code == 403, response.text
 
 

@@ -36,8 +36,13 @@ from app.modules.execution.schemas import (
     TaskOut,
 )
 from app.modules.files.paths import normalize_relative, safe_entry, safe_target
+from app.modules.files.service import FilesService
 from app.modules.permission.service import PermissionService
-from app.modules.workspace.models import AgentFileRoot, FileRoot
+from app.modules.workspace.models import (
+    FILE_ROOT_KIND_PERSONAL,
+    AgentFileRoot,
+    FileRoot,
+)
 from app.modules.workspace.repository import WorkspaceRepository
 from app.modules.workspace.schemas import (
     DirectoryEntryOut,
@@ -64,7 +69,7 @@ def normalize_workspace_path(raw: str | None) -> str:
     if not value:
         return ""
     if "\\" in value:
-        raise ValidationError("Backslashes are not allowed in workspace paths")
+        raise ValidationError("工作区路径中不允许使用反斜杠")
     try:
         normalized = normalize_relative(value)
     except AppError as exc:
@@ -90,6 +95,10 @@ class WorkspaceFacts:
     # ``None`` whenever any authorization link is missing or revoked; never
     # populate this from ``path``.
     workspace_id: str | None = None
+    # True when the workspace is the caller's own personal root, which needs
+    # no agent grant and no per-root ACL.
+    personal: bool = False
+    owner_id: str | None = None
 
     @property
     def bound(self) -> bool:
@@ -103,6 +112,71 @@ class WorkspaceService:
         self.executions = ExecutionRepository(db)
         self.permissions = PermissionService(db)
         self.agents = AgentService(db)
+
+    # ---------------------------------------------------------- personal workspace
+
+    @staticmethod
+    def _personal_root_name(username: str) -> str:
+        return f"个人工作区-{username}"[:120]
+
+    @staticmethod
+    def _personal_storage_path(user_id: str) -> str:
+        return f"users/{user_id}/data"
+
+    async def personal_root(self, actor: UserContext) -> FileRoot | None:
+        """Return the actor's personal root without creating it."""
+
+        return await self.repo.get_personal_root(actor.user_id)
+
+    async def ensure_personal_root(self, user_id: str, username: str) -> FileRoot:
+        """Create or reuse ``<storage_dir>/users/<user_id>/data`` for a user.
+
+        Idempotent: an existing personal root for the owner wins. A root that
+        already occupies the fixed storage path is reused only when it belongs
+        to the same user; another owner's root at that path is a conflict.
+        """
+
+        existing = await self.repo.get_personal_root(user_id)
+        if existing is not None:
+            return existing
+
+        storage_path = self._personal_storage_path(user_id)
+        name = self._personal_root_name(username)
+        by_path = await self.repo.get_root_by_storage_path(storage_path)
+        if by_path is not None and by_path.owner_id != user_id:
+            raise ConflictError("个人工作区路径属于其他用户")
+        clash = await self.repo.get_root_by_name(name)
+        if clash is not None and (by_path is None or clash.id != by_path.id):
+            raise ConflictError("个人工作区名称已存在")
+
+        await asyncio.to_thread(FilesService(self.db).owner_root, user_id)
+        if by_path is not None:
+            by_path.kind = FILE_ROOT_KIND_PERSONAL
+            by_path.name = name
+            await self.db.commit()
+            await self.db.refresh(by_path)
+            return by_path
+
+        root = FileRoot(
+            id=new_id(),
+            name=name,
+            description=f"用户 {username} 的个人工作区",
+            owner_id=user_id,
+            storage_path=storage_path,
+            kind=FILE_ROOT_KIND_PERSONAL,
+        )
+        self.db.add(root)
+        await self.db.commit()
+        await self.db.refresh(root)
+        return root
+
+    async def _username_for(self, user_id: str) -> str:
+        from app.modules.permission.models import User
+
+        user = await self.db.get(User, user_id)
+        if user is None:
+            raise NotFoundError("用户不存在")
+        return user.username
 
     # ------------------------------------------------------------- agent access
 
@@ -129,8 +203,9 @@ class WorkspaceService:
         self, actor: UserContext, agent_id: str, *, limit: int = 100
     ) -> list[ConversationOut]:
         agent = await self._usable_agent(agent_id, actor)
+        can_read_all = actor.has("approvals:read_all")
         rows = await self.executions.list_conversations(
-            user_id=None if actor.is_superuser else actor.user_id,
+            user_id=None if can_read_all else actor.user_id,
             agent_id=agent.id,
             limit=limit,
         )
@@ -149,6 +224,10 @@ class WorkspaceService:
         if root_id:
             root = await self._root_or_404(root_id)
             await self._require_agent_root(actor, agent, root, "read")
+        else:
+            # A conversation without an explicit shared root always starts in
+            # the caller's personal workspace.
+            root_id = (await self.ensure_personal_root(actor.user_id, actor.username)).id
         conversation = await self.executions.create_conversation(
             agent_id=agent.id,
             user_id=actor.user_id,
@@ -191,16 +270,43 @@ class WorkspaceService:
         execution = await self.db.get(AgentExecution, execution_id)
         if execution is None or not execution.conversation_id:
             return WorkspaceFacts()
-        if not actor.is_superuser and execution.user_id != actor.user_id:
+        if execution.user_id != actor.user_id:
             return WorkspaceFacts()
         conversation = await self.db.get(Conversation, execution.conversation_id)
-        if conversation is None or not conversation.root_id:
+        if conversation is None:
             return WorkspaceFacts()
-        if not actor.is_superuser and conversation.user_id != actor.user_id:
+        if conversation.user_id != actor.user_id:
             return WorkspaceFacts()
+        if not conversation.root_id:
+            # Legacy agent conversations predate personal roots. Bind the
+            # owner's personal workspace on first use so resumed executions
+            # resolve a workspace instead of staying unbound. Workflow
+            # executions keep their existing unbound behaviour.
+            if execution.mode == "workflow":
+                return WorkspaceFacts()
+            personal_root = await self.ensure_personal_root(
+                actor.user_id, actor.username
+            )
+            conversation.root_id = personal_root.id
+            await self.db.commit()
         root = await self.repo.get_root(conversation.root_id)
         if root is None:
             return WorkspaceFacts()
+        if getattr(root, "kind", "shared") == FILE_ROOT_KIND_PERSONAL:
+            # The owner's personal root needs neither an agent grant nor a
+            # per-root user ACL; anyone else stays unbound.
+            if root.owner_id != actor.user_id:
+                return WorkspaceFacts()
+            try:
+                return WorkspaceFacts(
+                    path=str(self.root_path(root)),
+                    writable=True,
+                    workspace_id=root.id,
+                    personal=True,
+                    owner_id=root.owner_id,
+                )
+            except AppError:
+                return WorkspaceFacts()
         effective_agent_id = agent_id or execution.agent_id
         if not effective_agent_id:
             return WorkspaceFacts()
@@ -233,19 +339,24 @@ class WorkspaceService:
             return WorkspaceFacts()
 
     async def _conversation_for_agent(
-        self, actor: UserContext, agent_id: str, conversation_id: str
+        self,
+        actor: UserContext,
+        agent_id: str,
+        conversation_id: str,
+        *,
+        action: str = "read",
     ):
         agent = await self._usable_agent(agent_id, actor)
         conversation = await self.executions.get_conversation(conversation_id)
         if conversation is None or conversation.agent_id != agent.id:
             # Cross-agent IDs are indistinguishable from missing resources.
-            raise NotFoundError("Conversation not found for this agent")
-        if not actor.is_superuser and conversation.user_id != actor.user_id:
+            raise NotFoundError("此 Agent 下不存在该会话")
+        if conversation.user_id != actor.user_id and not actor.has("approvals:read_all"):
             await self.permissions.require_resource_access(
                 actor,
                 resource_type="conversation",
                 resource_id=conversation.id,
-                action="read",
+                action=action,
                 owner_id=conversation.user_id,
             )
         return conversation
@@ -263,12 +374,21 @@ class WorkspaceService:
 
         Executions, tasks and branch links are detached by the database
         (``ON DELETE SET NULL``); they stay in the execution centre as audit
-        history. Only the owner (or a superuser) may delete a conversation.
+        history. Only the owner or an explicitly granted writer may delete a
+        conversation; administrator status alone is not enough.
         """
 
-        conversation = await self._conversation_for_agent(actor, agent_id, conversation_id)
-        if not actor.is_superuser and conversation.user_id != actor.user_id:
-            raise PermissionDeniedError("Only the conversation owner can delete it")
+        conversation = await self._conversation_for_agent(
+            actor, agent_id, conversation_id, action="write"
+        )
+        if conversation.user_id != actor.user_id:
+            await self.permissions.require_resource_access(
+                actor,
+                resource_type="conversation",
+                resource_id=conversation.id,
+                action="write",
+                owner_id=conversation.user_id,
+            )
         await self._audit(
             actor,
             "conversation.delete",
@@ -314,6 +434,15 @@ class WorkspaceService:
         if source.root_id:
             root = await self._root_or_404(source.root_id)
             await self._require_agent_root(actor, agent, root, "read")
+            branch_root_id = source.root_id
+        else:
+            # Legacy conversations without a root inherit the owner's personal
+            # workspace rather than branching unbound.
+            branch_root_id = (
+                await self.ensure_personal_root(
+                    source.user_id, await self._username_for(source.user_id)
+                )
+            ).id
 
         rows = await self.executions.list_messages_chronological(source.id)
         if message_id is not None:
@@ -322,7 +451,7 @@ class WorkspaceService:
                 None,
             )
             if index is None:
-                raise NotFoundError("Message not found in this conversation")
+                raise NotFoundError("此会话中不存在该消息")
             prefix = rows[: index + 1]
         else:
             prefix = rows
@@ -331,7 +460,7 @@ class WorkspaceService:
         branch = await self.executions.create_conversation(
             agent_id=source.agent_id,
             user_id=source.user_id,
-            root_id=source.root_id,
+            root_id=branch_root_id,
             title=branch_title,
             workspace_path=source.workspace_path,
             parent_conversation_id=source.id,
@@ -400,8 +529,9 @@ class WorkspaceService:
         offset: int = 0,
     ) -> list[ExecutionOut]:
         agent = await self._usable_agent(agent_id, actor)
+        can_read_all = actor.has("approvals:read_all")
         rows = await self.executions.list_executions(
-            user_id=None if actor.is_superuser else actor.user_id,
+            user_id=None if can_read_all else actor.user_id,
             agent_id=agent.id,
             limit=limit,
             offset=offset,
@@ -412,8 +542,9 @@ class WorkspaceService:
         self, actor: UserContext, agent_id: str, *, limit: int = 100
     ) -> list[TaskOut]:
         agent = await self._usable_agent(agent_id, actor)
+        can_read_all = actor.has("approvals:read_all")
         rows = await self.executions.list_tasks(
-            user_id=None if actor.is_superuser else actor.user_id,
+            user_id=None if can_read_all else actor.user_id,
             agent_id=agent.id,
             limit=limit,
         )
@@ -448,9 +579,26 @@ class WorkspaceService:
     ) -> list[FileRootAccessOut]:
         agent = await self._usable_agent(agent_id, actor)
         result: list[FileRootAccessOut] = []
+        seen: set[str] = set()
+        personal = await self.repo.get_personal_root(actor.user_id)
+        if personal is not None:
+            seen.add(personal.id)
+            result.append(
+                FileRootAccessOut(
+                    id=personal.id,
+                    name=personal.name,
+                    description=personal.description,
+                    permission="write",
+                    kind=FILE_ROOT_KIND_PERSONAL,
+                )
+            )
         for grant in await self.repo.list_agent_roots(agent.id):
             root = await self.repo.get_root(grant.root_id)
-            if root is None:
+            if root is None or root.id in seen:
+                continue
+            kind = getattr(root, "kind", "shared")
+            if kind == FILE_ROOT_KIND_PERSONAL and root.owner_id != actor.user_id:
+                # Another user's personal workspace is never a shared root.
                 continue
             if not await self.permissions.can_access_resource(
                 actor,
@@ -476,6 +624,7 @@ class WorkspaceService:
                     name=root.name,
                     description=root.description,
                     permission=permission,  # type: ignore[arg-type]
+                    kind=kind,  # type: ignore[arg-type]
                 )
             )
         return result
@@ -483,7 +632,7 @@ class WorkspaceService:
     async def _root_or_404(self, root_id: str) -> FileRoot:
         root = await self.repo.get_root(root_id)
         if root is None:
-            raise NotFoundError("File root not found")
+            raise NotFoundError("文件根目录不存在")
         return root
 
     @staticmethod
@@ -491,15 +640,21 @@ class WorkspaceService:
         if actor.is_superuser or root.owner_id == actor.user_id:
             return
         # Other owners' roots are invisible to this administrator.
-        raise NotFoundError("File root not found")
+        raise NotFoundError("文件根目录不存在")
 
     async def _require_agent_root(
         self, actor: UserContext, agent: Agent, root: FileRoot, action: str
-    ) -> AgentFileRoot:
+    ) -> AgentFileRoot | None:
+        if getattr(root, "kind", "shared") == FILE_ROOT_KIND_PERSONAL:
+            # Personal workspaces are authorized by ownership alone; no agent
+            # grant or per-root ACL entry is required. Anyone else sees a 404.
+            if root.owner_id == actor.user_id:
+                return None
+            raise NotFoundError("文件根目录不存在")
         grant = await self.repo.get_agent_root(agent.id, root.id)
         if grant is None:
             # Unauthorized roots are indistinguishable from missing ones.
-            raise NotFoundError("File root not found")
+            raise NotFoundError("文件根目录不存在")
         allowed = await self.permissions.can_access_resource(
             actor,
             resource_type="file_root",
@@ -508,9 +663,9 @@ class WorkspaceService:
             owner_id=root.owner_id,
         )
         if not allowed:
-            raise NotFoundError("File root not found")
+            raise NotFoundError("文件根目录不存在")
         if action == "write" and grant.permission != "write":
-            raise PermissionDeniedError("Agent has read-only access to this file root")
+            raise PermissionDeniedError("Agent 对此文件根目录只有只读权限")
         return grant
 
     def _storage_base(self) -> Path:
@@ -531,14 +686,14 @@ class WorkspaceService:
             path = raw.resolve()
             allowed = self._workspace_roots()
             if not any(path == base or base in path.parents for base in allowed):
-                raise ValidationError("File root is outside configured workspace roots")
+                raise ValidationError("文件根目录位于已配置的工作区根目录之外")
             return path
         base = self._storage_base()
         try:
             path = (base / raw).resolve()
             path.relative_to(base)
         except ValueError as exc:
-            raise ValidationError("Invalid file root storage path") from exc
+            raise ValidationError("无效的文件根目录存储路径") from exc
         return path
 
     def root_path(self, root: FileRoot) -> Path:
@@ -584,24 +739,14 @@ class WorkspaceService:
 
         return safe_entry(root_path, relative)
 
-    async def list_entries(
-        self,
-        actor: UserContext,
-        agent_id: str,
-        root_id: str,
-        *,
-        path: str | None = None,
+    def _directory_entries(
+        self, root_path: Path, relative: PurePosixPath
     ) -> list[FileRootEntryOut]:
-        agent = await self._usable_agent(agent_id, actor)
-        root = await self._root_or_404(root_id)
-        await self._require_agent_root(actor, agent, root, "read")
-        relative = self._relative_path(path)
-        root_path = self._root_path(root)
         target = self._safe_target(root_path, relative)
         if not target.exists():
-            raise NotFoundError("Path not found")
+            raise NotFoundError("路径不存在")
         if not target.is_dir():
-            raise ValidationError("Path is not a directory")
+            raise ValidationError("路径不是目录")
 
         entries: list[FileRootEntryOut] = []
         for child in sorted(target.iterdir(), key=lambda item: item.name):
@@ -625,6 +770,21 @@ class WorkspaceService:
             )
         return entries
 
+    async def list_entries(
+        self,
+        actor: UserContext,
+        agent_id: str,
+        root_id: str,
+        *,
+        path: str | None = None,
+    ) -> list[FileRootEntryOut]:
+        agent = await self._usable_agent(agent_id, actor)
+        root = await self._root_or_404(root_id)
+        await self._require_agent_root(actor, agent, root, "read")
+        return self._directory_entries(
+            self._root_path(root), self._relative_path(path)
+        )
+
     async def file_path(
         self, actor: UserContext, agent_id: str, root_id: str, *, path: str | None = None
     ) -> Path:
@@ -634,9 +794,9 @@ class WorkspaceService:
         relative = self._relative_path(path)
         target = self._safe_target(self._root_path(root), relative)
         if not target.exists():
-            raise NotFoundError("File not found")
+            raise NotFoundError("文件不存在")
         if not target.is_file():
-            raise ValidationError("Path is not a file")
+            raise ValidationError("路径不是文件")
         return target
 
     async def upload(
@@ -653,13 +813,13 @@ class WorkspaceService:
         await self._require_agent_root(actor, agent, root, "write")
         relative = self._relative_path(path)
         if relative == PurePosixPath("."):
-            raise ValidationError("An upload path is required")
+            raise ValidationError("上传路径不能为空")
         root_path = self._root_path(root)
         target = self._safe_entry(root_path, relative)
         if target.is_symlink():
-            raise ValidationError("Upload target cannot be a symbolic link")
+            raise ValidationError("上传目标不能是符号链接")
         if target.exists() and target.is_dir():
-            raise ValidationError("Upload path is a directory")
+            raise ValidationError("上传路径是目录")
 
         max_bytes = get_settings().max_upload_mb * 1024 * 1024
         chunks: list[bytes] = []
@@ -671,7 +831,7 @@ class WorkspaceService:
             total += len(chunk)
             if total > max_bytes:
                 raise ValidationError(
-                    f"File exceeds the {get_settings().max_upload_mb} MB limit"
+                    f"文件超过 {get_settings().max_upload_mb} MB 上限"
                 )
             chunks.append(chunk)
         data = b"".join(chunks)
@@ -696,12 +856,12 @@ class WorkspaceService:
         await self._require_agent_root(actor, agent, root, "write")
         relative = self._relative_path(path)
         if relative == PurePosixPath("."):
-            raise ValidationError("A file path is required")
+            raise ValidationError("文件路径不能为空")
         entry = self._safe_entry(self._root_path(root), relative)
         if not entry.exists() and not entry.is_symlink():
-            raise NotFoundError("File not found")
+            raise NotFoundError("文件不存在")
         if entry.is_dir():
-            raise ValidationError("Directories cannot be deleted through this endpoint")
+            raise ValidationError("此接口不能删除目录")
         await asyncio.to_thread(entry.unlink)
         await self._audit(
             actor,
@@ -717,10 +877,56 @@ class WorkspaceService:
 
     # ------------------------------------------------------- admin: file roots
 
+    async def _resolve_root_owner(
+        self, actor: UserContext, owner_id: str | None
+    ) -> str:
+        """Return the workspace owner a root is managed for.
+
+        Only administrators may manage another user's workspace; everyone else
+        is pinned to their own id so the target can never be spoofed.
+        """
+
+        target = (owner_id or "").strip()
+        if not target or target == actor.user_id:
+            return actor.user_id
+        if not actor.is_superuser:
+            raise PermissionDeniedError("只有管理员才能管理其他用户的工作区")
+        if await self.permissions.repo.get_user(target) is None:
+            raise NotFoundError("用户不存在")
+        return target
+
+    async def list_root_entries(
+        self, actor: UserContext, root_id: str, *, path: str | None = None
+    ) -> list[FileRootEntryOut]:
+        """List a root's directory for its manager (owner or administrator)."""
+
+        await self.permissions.require_permission(actor, "agents:write")
+        root = await self._root_or_404(root_id)
+        self._require_root_manager(actor, root)
+        return self._directory_entries(
+            self._root_path(root), self._relative_path(path)
+        )
+
+    async def root_file_path(
+        self, actor: UserContext, root_id: str, *, path: str | None = None
+    ) -> Path:
+        """Resolve one file inside a root for its manager."""
+
+        await self.permissions.require_permission(actor, "agents:write")
+        root = await self._root_or_404(root_id)
+        self._require_root_manager(actor, root)
+        target = self._safe_target(self._root_path(root), self._relative_path(path))
+        if not target.exists():
+            raise NotFoundError("文件不存在")
+        if not target.is_file():
+            raise ValidationError("路径不是文件")
+        return target
+
     async def create_root(self, actor: UserContext, payload: FileRootCreate) -> FileRootOut:
         await self.permissions.require_permission(actor, "agents:write")
+        owner_id = await self._resolve_root_owner(actor, payload.owner_id)
         if await self.repo.get_root_by_name(payload.name):
-            raise ConflictError("File root name already exists")
+            raise ConflictError("文件根目录名称已存在")
         root_id = new_id()
         storage_path = f"file_roots/{root_id}"
         base = self._storage_base()
@@ -728,13 +934,13 @@ class WorkspaceService:
         try:
             path.relative_to(base)
         except ValueError as exc:  # pragma: no cover - defensive
-            raise ValidationError("Invalid file root storage path") from exc
+            raise ValidationError("无效的文件根目录存储路径") from exc
         await asyncio.to_thread(path.mkdir, parents=True, exist_ok=True)
         root = FileRoot(
             id=root_id,
             name=payload.name,
             description=payload.description,
-            owner_id=actor.user_id,
+            owner_id=owner_id,
             storage_path=storage_path,
         )
         self.db.add(root)
@@ -742,31 +948,40 @@ class WorkspaceService:
             actor,
             "file_root.create",
             root_id,
-            details={"name": payload.name, "storage_path": storage_path},
+            details={
+                "name": payload.name,
+                "storage_path": storage_path,
+                "owner_id": owner_id,
+            },
         )
         await self.db.commit()
         await self.db.refresh(root)
         return FileRootOut.model_validate(root)
 
-    async def list_roots(self, actor: UserContext) -> list[FileRootOut]:
+    async def list_roots(
+        self, actor: UserContext, *, owner_id: str | None = None
+    ) -> list[FileRootOut]:
         await self.permissions.require_permission(actor, "agents:write")
         roots = await self.repo.list_roots()
-        if not actor.is_superuser:
+        target = await self._resolve_root_owner(actor, owner_id) if owner_id else None
+        if target is not None:
+            roots = [root for root in roots if root.owner_id == target]
+        elif not actor.is_superuser:
             roots = [root for root in roots if root.owner_id == actor.user_id]
         return [FileRootOut.model_validate(root) for root in roots]
 
     def _resolve_local_path(self, raw: str) -> tuple[Path, Path]:
         bases = self._workspace_roots()
         if not bases:
-            raise ValidationError("No local workspace roots configured")
+            raise ValidationError("未配置本地工作区根目录")
         candidate = Path(raw).expanduser()
         if not candidate.is_absolute():
-            raise ValidationError("Directory path must be absolute")
+            raise ValidationError("目录路径必须是绝对路径")
         path = candidate.resolve()
         for base in bases:
             if path == base or base in path.parents:
                 return path, base
-        raise NotFoundError("Directory not found")
+        raise NotFoundError("目录不存在")
 
     async def browse_directories(
         self, actor: UserContext, path: str | None = None
@@ -774,10 +989,10 @@ class WorkspaceService:
         await self.permissions.require_permission(actor, "agents:write")
         bases = self._workspace_roots()
         if not bases:
-            raise ValidationError("No local workspace roots configured")
+            raise ValidationError("未配置本地工作区根目录")
         target, base = self._resolve_local_path(path or str(bases[0]))
         if not target.is_dir():
-            raise NotFoundError("Directory not found")
+            raise NotFoundError("目录不存在")
 
         entries: list[DirectoryEntryOut] = []
         for child in sorted(target.iterdir(), key=lambda item: item.name):
@@ -805,13 +1020,18 @@ class WorkspaceService:
         self, actor: UserContext, payload: FileRootFromPathCreate
     ) -> FileRootOut:
         await self.permissions.require_permission(actor, "agents:write")
+        owner_id = await self._resolve_root_owner(actor, payload.owner_id)
         path, _ = self._resolve_local_path(payload.path)
         if not path.is_dir():
-            raise NotFoundError("Directory not found")
+            raise NotFoundError("目录不存在")
 
         existing = await self.repo.get_root_by_storage_path(str(path))
         if existing is not None:
             self._require_root_manager(actor, existing)
+            if existing.owner_id != owner_id:
+                raise ConflictError(
+                    "该目录已注册为其他工作区"
+                )
             return FileRootOut.model_validate(existing)
 
         base_name = (payload.name or path.name or "workspace").strip() or "workspace"
@@ -823,7 +1043,7 @@ class WorkspaceService:
         root = FileRoot(
             name=name,
             description=f"本地目录 {path}",
-            owner_id=actor.user_id,
+            owner_id=owner_id,
             storage_path=str(path),
         )
         self.db.add(root)
@@ -832,7 +1052,7 @@ class WorkspaceService:
             actor,
             "file_root.register_local",
             root.id,
-            details={"name": name, "path": str(path)},
+            details={"name": name, "path": str(path), "owner_id": owner_id},
         )
         await self.db.commit()
         await self.db.refresh(root)
@@ -864,7 +1084,7 @@ class WorkspaceService:
         self._require_root_manager(actor, root)
         agent = await AgentRepository(self.db).get_agent(payload.agent_id)
         if agent is None:
-            raise NotFoundError("Agent not found")
+            raise NotFoundError("Agent 不存在")
         grant = await self.repo.upsert_agent_root(
             agent_id=agent.id, root_id=root.id, permission=payload.permission
         )
@@ -890,7 +1110,7 @@ class WorkspaceService:
         self._require_root_manager(actor, root)
         grant = await self.repo.get_agent_root(agent_id, root.id)
         if grant is None:
-            raise NotFoundError("Agent is not authorized for this file root")
+            raise NotFoundError("Agent 未获授权访问此文件根目录")
         await self.repo.delete_agent_root(grant)
         await self._audit(
             actor,

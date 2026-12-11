@@ -1,0 +1,2 @@
+points 9
+orphan_filter 2

@@ -169,7 +169,7 @@ async def test_zip_slip_and_symlink_are_rejected(client, admin, db) -> None:
     )
     job = await wait_job(client, admin, response.json()["id"])
     assert job["status"] == "failed"
-    assert "path" in job["error"].lower() or "unsafe" in job["error"].lower()
+    assert "路径" in job["error"] or "不安全" in job["error"]
     assert list(await db.scalars(select(Skill))) == []
 
     buffer = io.BytesIO()
@@ -184,7 +184,7 @@ async def test_zip_slip_and_symlink_are_rejected(client, admin, db) -> None:
     )
     job = await wait_job(client, admin, response.json()["id"])
     assert job["status"] == "failed"
-    assert "symlink" in job["error"].lower()
+    assert "符号链接" in job["error"]
     assert list(await db.scalars(select(Skill))) == []
 
 
@@ -353,4 +353,4 @@ async def test_tampered_preview_hash_blocks_install(client, admin, db) -> None:
     async with get_session_factory()() as session:
         row = await session.get(SkillImportJob, job["id"])
         assert row is not None and row.status == "failed"
-        assert "hash" in row.error.lower()
+        assert "哈希" in row.error

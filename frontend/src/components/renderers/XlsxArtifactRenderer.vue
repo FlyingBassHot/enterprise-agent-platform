@@ -109,7 +109,7 @@ async function load() {
     if (current === token) measure()
   } catch (err) {
     if (current === token)
-      error.value = err instanceof Error ? err.message : '表格加载失败'
+      error.value = err instanceof Error && /[\u4e00-\u9fff]/.test(err.message) ? err.message : '表格加载失败'
   } finally {
     if (current === token) loading.value = false
   }

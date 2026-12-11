@@ -24,11 +24,11 @@ async def get_current_user(
     db: AsyncSession = Depends(get_db),
 ) -> UserContext:
     if credentials is None or credentials.scheme.lower() != "bearer":
-        raise AuthenticationError("Missing bearer token")
+        raise AuthenticationError("缺少 Bearer 令牌")
     payload = decode_access_token(credentials.credentials)
     user_id = payload.get("sub")
     if not user_id:
-        raise AuthenticationError("Invalid token subject")
+        raise AuthenticationError("无效的令牌主体")
     return await PermissionService(db).load_context(user_id)
 
 
@@ -36,7 +36,7 @@ def require_permission(*codes: str) -> Callable:
     async def _checker(user: UserContext = Depends(get_current_user)) -> UserContext:
         missing = [code for code in codes if not user.has(code)]
         if missing:
-            raise PermissionDeniedError(f"Missing permission: {', '.join(missing)}")
+            raise PermissionDeniedError(f"缺少权限：{'、'.join(missing)}")
         return user
 
     return _checker
@@ -44,14 +44,14 @@ def require_permission(*codes: str) -> Callable:
 
 async def require_superuser(user: UserContext = Depends(get_current_user)) -> UserContext:
     if not user.is_superuser:
-        raise PermissionDeniedError("Administrator privileges are required")
+        raise PermissionDeniedError("需要管理员权限")
     return user
 
 
 def require_role(*roles: str) -> Callable:
     async def _checker(user: UserContext = Depends(get_current_user)) -> UserContext:
         if not user.is_superuser and not set(roles).intersection(user.roles):
-            raise PermissionDeniedError("Insufficient role")
+            raise PermissionDeniedError("角色权限不足")
         return user
 
     return _checker

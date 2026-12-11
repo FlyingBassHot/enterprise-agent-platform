@@ -31,7 +31,7 @@ function describeError(value: unknown): string {
     if (data?.detail) return data.detail
     if (data?.error) return data.error
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 function formatNumber(value?: number | null): string {

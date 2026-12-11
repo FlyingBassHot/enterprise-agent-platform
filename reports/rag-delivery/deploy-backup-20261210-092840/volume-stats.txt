@@ -1,0 +1,6 @@
+platform_files=70
+platform_dirs=77
+qdrant_files=413
+qdrant_dirs=91
+279910894	/src
+222893843	/q

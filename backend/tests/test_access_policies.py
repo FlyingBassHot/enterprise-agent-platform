@@ -8,7 +8,7 @@ from app.modules.permission.service import PermissionService
 from tests.conftest import admin_headers
 
 
-async def test_abac_allow_deny_and_superuser_bypass(
+async def test_abac_allow_deny_and_no_superuser_bypass(
     client: AsyncClient, db: AsyncSession
 ) -> None:
     headers = await admin_headers(client)
@@ -19,15 +19,20 @@ async def test_abac_allow_deny_and_superuser_bypass(
     await service.create_policy(
         admin,
         AccessPolicyCreate(
-            name="viewer-abac-document-read",
+            name="user-abac-document-read",
             resource_type="abac_document",
             action="read",
-            subject_roles=["viewer"],
+            subject_roles=["user"],
             priority=0,
         ),
     )
     context = admin.model_copy(
-        update={"is_superuser": False, "roles": ["viewer"], "permissions": set()}
+        update={
+            "is_superuser": False,
+            "role": "user",
+            "roles": ["user"],
+            "permissions": set(),
+        }
     )
     assert await service.can_access_resource(
         context, resource_type="abac_document", resource_id="doc-1", action="read"
@@ -36,10 +41,10 @@ async def test_abac_allow_deny_and_superuser_bypass(
     await service.create_policy(
         admin,
         AccessPolicyCreate(
-            name="block-viewer-abac-document",
+            name="block-user-abac-document",
             resource_type="abac_document",
             action="read",
-            subject_roles=["viewer"],
+            subject_roles=["user"],
             effect="deny",
             priority=10,
         ),
@@ -51,7 +56,8 @@ async def test_abac_allow_deny_and_superuser_bypass(
         action="read",
         owner_id=context.user_id,
     )
-    assert await service.can_access_resource(
+    # Administrators no longer bypass resource authorization implicitly.
+    assert not await service.can_access_resource(
         admin, resource_type="abac_document", resource_id="doc-1", action="read"
     )
 
@@ -66,24 +72,21 @@ async def test_policy_api_permissions(
             "name": "api-policy",
             "resource_type": "abac_workflow",
             "action": "read",
-            "subject_roles": ["operator"],
+            "subject_roles": ["user"],
         },
     )
     assert created.status_code == 201, created.text
     assert created.json()["effect"] == "allow"
 
-    await client.post(
+    member = await client.post(
         "/api/v1/users",
         headers=admin,
-        json={
-            "username": "policy-developer",
-            "password": "developer-pass-123",
-            "role_names": ["developer"],
-        },
+        json={"username": "policy-member", "password": "member-pass-123"},
     )
+    assert member.status_code == 201, member.text
     login = await client.post(
         "/api/v1/auth/login",
-        json={"username": "policy-developer", "password": "developer-pass-123"},
+        json={"username": "policy-member", "password": "member-pass-123"},
     )
     forbidden = await client.get(
         "/api/v1/access-policies",

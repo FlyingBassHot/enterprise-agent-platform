@@ -26,20 +26,19 @@ async def web_search_tool(
 ) -> dict[str, Any]:
     query = str(arguments.get("query") or "").strip()
     if not query:
-        raise ToolError("query is required")
+        raise ToolError("query 不能为空")
 
     settings = get_settings()
     endpoint = settings.search_url.strip()
     if not endpoint:
         raise ToolError(
-            "Web search is not configured; set APP_SEARCH_URL to a "
-            "SearXNG-compatible JSON endpoint"
+            "Web 搜索未配置；请将 APP_SEARCH_URL 设置为兼容 SearXNG 的 JSON 端点"
         )
 
     try:
         max_results = int(arguments.get("max_results") or settings.search_max_results)
     except (TypeError, ValueError) as exc:
-        raise ToolError("max_results must be an integer") from exc
+        raise ToolError("max_results 必须是整数") from exc
     max_results = max(1, min(_HARD_MAX_RESULTS, max_results))
 
     headers: dict[str, str] = {}
@@ -56,19 +55,19 @@ async def web_search_tool(
                 headers=headers,
             )
     except httpx.HTTPError as exc:
-        raise ToolError(f"Search request failed: {exc}") from exc
+        raise ToolError(f"搜索请求失败：{exc}") from exc
 
     if response.status_code >= 400:
         raise ToolError(
-            f"Search provider returned {response.status_code}: {response.text[:200]}"
+            f"搜索服务商返回 {response.status_code}：{response.text[:200]}"
         )
     try:
         payload = response.json()
     except ValueError as exc:
-        raise ToolError("Search provider returned a non-JSON response") from exc
+        raise ToolError("搜索服务商返回了非 JSON 响应") from exc
     raw_results = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(raw_results, list):
-        raise ToolError("Search provider returned an unexpected payload")
+        raise ToolError("搜索服务商返回了无法识别的数据")
 
     results: list[dict[str, str]] = []
     for item in raw_results:

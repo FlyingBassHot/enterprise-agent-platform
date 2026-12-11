@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -11,6 +12,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -19,8 +21,21 @@ from app.infrastructure.database.base import Base, TimestampMixin, UUIDMixin
 
 class KnowledgeBase(UUIDMixin, TimestampMixin, Base):
     __tablename__ = "knowledge_bases"
+    __table_args__ = (
+        Index("ix_knowledge_bases_owner_name", "owner_id", "name"),
+        Index(
+            "uq_knowledge_bases_personal_owner",
+            "owner_id",
+            unique=True,
+            sqlite_where=text("is_personal = 1"),
+            postgresql_where=text("is_personal = 1"),
+        ),
+    )
 
-    name: Mapped[str] = mapped_column(String(120), unique=True, index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(120), index=True, nullable=False)
+    is_personal: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="0", nullable=False
+    )
     description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     owner_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
     tenant_id: Mapped[str] = mapped_column(
@@ -59,6 +74,15 @@ class Document(UUIDMixin, TimestampMixin, Base):
     error: Mapped[str] = mapped_column(Text, default="", nullable=False)
     doc_metadata: Mapped[dict] = mapped_column("metadata", default=dict, nullable=False)
     access_scope: Mapped[str] = mapped_column(String(16), default="private", nullable=False)
+    parsed_storage_key: Mapped[str] = mapped_column(
+        String(500), default="", server_default="", nullable=False
+    )
+    parser_version: Mapped[str] = mapped_column(
+        String(64), default="", server_default="", nullable=False
+    )
+    source: Mapped[str] = mapped_column(
+        String(32), default="upload", server_default="upload", nullable=False
+    )
 
 
 class DocumentVersion(UUIDMixin, Base):
@@ -71,6 +95,12 @@ class DocumentVersion(UUIDMixin, Base):
         ForeignKey("documents.id", ondelete="CASCADE"), index=True, nullable=False
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(
+        String(16), default="original", server_default="original", nullable=False
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), default="ready", server_default="ready", nullable=False
+    )
     storage_key: Mapped[str] = mapped_column(String(500), nullable=False)
     size: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     checksum: Mapped[str] = mapped_column(String(64), default="", nullable=False)
@@ -119,4 +149,23 @@ class EmbeddingRecord(UUIDMixin, Base):
     vector: Mapped[list] = mapped_column(default=list, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class UserKnowledgeSettings(UUIDMixin, TimestampMixin, Base):
+    """Per-user personal knowledge preferences; one row per user."""
+
+    __tablename__ = "user_knowledge_settings"
+
+    user_id: Mapped[str] = mapped_column(
+        String(36), unique=True, index=True, nullable=False
+    )
+    auto_ingest_attachments: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="0", nullable=False
+    )
+    auto_ingest_scope: Mapped[str] = mapped_column(
+        String(16), default="personal", server_default="personal", nullable=False
+    )
+    search_top_k: Mapped[int] = mapped_column(
+        Integer, default=5, server_default="5", nullable=False
     )

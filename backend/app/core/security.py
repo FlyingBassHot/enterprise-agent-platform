@@ -63,11 +63,11 @@ def decode_access_token(token: str) -> dict[str, Any]:
     try:
         payload = jwt.decode(token, _jwt_key(), algorithms=["HS256"])
     except jwt.ExpiredSignatureError as exc:
-        raise AuthenticationError("Token expired") from exc
+        raise AuthenticationError("令牌已过期") from exc
     except jwt.InvalidTokenError as exc:
-        raise AuthenticationError("Invalid token") from exc
+        raise AuthenticationError("无效的令牌") from exc
     if payload.get("type") != "access":
-        raise AuthenticationError("Invalid token type")
+        raise AuthenticationError("无效的令牌类型")
     return payload
 
 
@@ -83,7 +83,7 @@ def decrypt_secret(value: str) -> str:
     try:
         return Fernet(get_settings().fernet_key).decrypt(value.encode()).decode()
     except InvalidToken as exc:
-        raise AuthenticationError("Stored secret cannot be decrypted with current key") from exc
+        raise AuthenticationError("已存储的加密值无法使用当前密钥解密") from exc
 
 
 def mask_secret(value: str, visible: int = 4) -> str:

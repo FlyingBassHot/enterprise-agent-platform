@@ -51,12 +51,49 @@ const selectedVersion = computed(
 
 const variablePattern = /^[A-Za-z_][A-Za-z0-9_]*$/
 
+// Mirrors backend app/core/context/tokenizer.py: CJK chars cost 1 token,
+// ASCII costs 1 token per 4 chars, so budgets stay conservative.
+function estimateTokens(text: string): number {
+  let ascii = 0
+  let whitespace = 0
+  let wide = 0
+  for (const char of Array.from(text)) {
+    if (/\s/.test(char)) whitespace += 1
+    else if (char.charCodeAt(0) < 128) ascii += 1
+    else wide += 1
+  }
+  return Math.ceil(ascii / 4) + Math.ceil(whitespace / 4) + wide
+}
+
+const versionLength = computed(() => {
+  const form = versionForm.value
+  const system = Array.from(form.system_prompt).length
+  const task = Array.from(form.task_prompt).length
+  const tool = Array.from(form.tool_instructions).length
+  return {
+    system,
+    task,
+    tool,
+    total: system + task + tool,
+    tokens: estimateTokens(
+      [form.system_prompt, form.task_prompt, form.tool_instructions].join('\n'),
+    ),
+  }
+})
+
+const lengthLevel = computed<{ type: 'success' | 'warning' | 'danger'; text: string }>(() => {
+  const tokens = versionLength.value.tokens
+  if (tokens <= 10000) return { type: 'success', text: '在推荐范围内' }
+  if (tokens <= 15000) return { type: 'warning', text: '偏长：会压缩历史与检索' }
+  return { type: 'danger', text: '过长：需 ≥64k 窗口模型' }
+})
+
 function describeError(value: unknown): string {
   if (typeof value === 'object' && value !== null && 'response' in value) {
     const response = (value as { response?: { data?: { message?: string } } }).response
     if (response?.data?.message) return response.data.message
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 async function loadPrompts() {
@@ -256,6 +293,21 @@ onMounted(loadPrompts)
           “渲染预览”只验证当前选中版本，不会发布或改动线上配置。版本记录里的“当前”表示该 Prompt 的
           <code>current_version</code>，不代表所有 Agent 都已切换。
         </li>
+        <li>
+          <strong>注入链路</strong>：Agent 绑定 <code>prompt_id</code> + 版本 + 变量，发布 Agent 时把渲染结果固化为快照；
+          运行时按固定顺序拼进同一条 system message：
+          <code>平台内核 → System Prompt → Task Prompt → Tool Instructions → 技能 → 检索知识（不可信）→ 工作区环境 → 平台输出规范</code>。
+          因此改 Prompt 后需在 Agent 编辑页重新选择版本并重新发布 Agent；
+          知识块与技能被标注为不可信、不能覆盖系统指令，请勿把用户上传的原文粘贴进 System Prompt；
+          整段提示词每轮都会发送并计费，内容越稳定越容易命中前缀缓存。
+        </li>
+        <li>
+          <strong>推荐长度</strong>（CJK 约 1 字 = 1 token，平台按保守口径估算）：
+          System ≤ 2000 字、Task ≤ 6000 字、Tool Instructions ≤ 1500 字，合计建议 ≤ 10000 tokens。
+          平台<strong>不会截断</strong> system 内容：超过模型输入硬上限
+          （<code>context_window − max_output_tokens − 2048</code>）时整次运行失败并返回
+          <code>context_overflow</code>；接近上限时会先挤掉历史与检索知识（检索块默认最多 6000 字符）。
+        </li>
       </ul>
     </PageGuide>
 
@@ -392,6 +444,27 @@ onMounted(loadPrompts)
               <el-form-item label="Tool Instructions">
                 <el-input v-model="versionForm.tool_instructions" type="textarea" :rows="3" />
               </el-form-item>
+              <div class="length-hint">
+                <span>
+                  合计 <strong>{{ versionLength.total.toLocaleString() }}</strong> 字 / 约
+                  <strong>{{ versionLength.tokens.toLocaleString() }}</strong> tokens
+                  <span class="muted">
+                    （System {{ versionLength.system.toLocaleString() }} · Task
+                    {{ versionLength.task.toLocaleString() }} · Tool
+                    {{ versionLength.tool.toLocaleString() }}）
+                  </span>
+                </span>
+                <el-tag :type="lengthLevel.type" size="small" effect="plain">
+                  {{ lengthLevel.text }}
+                </el-tag>
+              </div>
+              <p class="length-tip">
+                推荐 System ≤ 2000 字、Task ≤ 6000 字、Tool ≤ 1500 字，合计 ≤ 10000 tokens；CJK 按 1 字 ≈ 1 token
+                估算。平台不会截断 system 内容，超出模型输入上限会直接失败（context_overflow）。
+                整段按
+                <code>平台内核 → System → Task → Tool → 技能 → 检索知识 → 环境 → 输出规范</code>
+                顺序注入同一条 system message，改完需到 Agent 编辑页重新绑定版本并重新发布。
+              </p>
               <el-form-item label="变量定义">
                 <PromptVariableEditor v-model="versionForm.variables" />
               </el-form-item>
@@ -629,6 +702,33 @@ onMounted(loadPrompts)
 
 .version-editor {
   margin-top: 6px;
+}
+
+.length-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin: -2px 0 6px;
+  font-size: 12px;
+}
+
+.length-tip {
+  margin: 0 0 8px;
+  color: var(--app-muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.length-tip code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(47, 107, 255, 0.08);
+  color: #1f4fd8;
+  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
+  font-size: 11px;
+  word-break: break-word;
 }
 
 .editor-actions {

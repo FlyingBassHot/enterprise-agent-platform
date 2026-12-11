@@ -45,6 +45,7 @@ from app.modules.runtime.context import (
     truncate_tool_output,
 )
 from app.modules.runtime.file_guard import GuardedToolGateway
+from app.modules.runtime.retrieval import resolve_knowledge_scope
 from app.modules.workflow.schemas import WorkflowNode, WorkflowSnapshot
 
 if TYPE_CHECKING:
@@ -255,7 +256,7 @@ def _parse_literal(raw: str) -> Any:
         return int(text)
     if re.fullmatch(r"-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?", text) and "." in text:
         return float(text)
-    raise ValueError(f"unsupported condition literal {raw!r}; quote string literals")
+    raise ValueError(f"不支持的条件字面量 {raw!r}，请用引号包裹字符串字面量")
 
 
 def _compare(actual: Any, op: str, expected: Any) -> bool:
@@ -274,7 +275,7 @@ def _compare(actual: Any, op: str, expected: Any) -> bool:
             return expected in actual
         return False
     if isinstance(actual, bool) or isinstance(expected, bool):
-        raise ValueError(f"operator {op!r} requires comparable values")
+        raise ValueError(f"运算符 {op!r} 需要可比较的值")
     if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
         left: Any = actual
         right: Any = expected
@@ -282,7 +283,7 @@ def _compare(actual: Any, op: str, expected: Any) -> bool:
         left, right = actual, expected
     else:
         raise ValueError(
-            f"operator {op!r} cannot compare {type(actual).__name__} with {type(expected).__name__}"
+            f"运算符 {op!r} 无法比较 {type(actual).__name__} 与 {type(expected).__name__}"
         )
     if op == ">":
         return left > right
@@ -299,8 +300,8 @@ def evaluate_condition(expression: str, variables: dict[str, Any]) -> bool:
     match = _CONDITION_RE.match(expression or "")
     if not match:
         raise ValueError(
-            "unsupported condition expression; expected 'field op literal' "
-            "with op in ==, !=, >, >=, <, <=, contains"
+            "不支持的条件表达式；应为 '字段 运算符 字面量' 形式，"
+            "运算符支持 ==、!=、>、>=、<、<=、contains"
         )
     field = match.group("field")
     op = match.group("op")
@@ -327,6 +328,9 @@ class _WorkflowExecutor:
         sink: ExecutionSink,
         user: UserContext,
         execution_id: str,
+        knowledge_scope_resolver: (
+            Callable[[UserContext], Awaitable[Sequence[str]]] | None
+        ) = None,
     ) -> None:
         self.snapshot = snapshot
         self.definition = snapshot.definition
@@ -338,6 +342,7 @@ class _WorkflowExecutor:
         self.sink = sink
         self.user = user
         self.execution_id = execution_id
+        self.knowledge_scope_resolver = knowledge_scope_resolver
 
     # -- helpers ---------------------------------------------------------
 
@@ -355,7 +360,7 @@ class _WorkflowExecutor:
                     raise
                 if backoff:
                     await asyncio.sleep(backoff)
-        raise RuntimeError("retry loop exhausted")  # pragma: no cover - defensive
+        raise RuntimeError("重试次数已耗尽")  # pragma: no cover - defensive
 
     def _node_timeout(self, node: WorkflowNode) -> float | None:
         raw = node.config.get("timeout_seconds")
@@ -546,7 +551,7 @@ class _WorkflowExecutor:
 
     async def _agent(self, node: WorkflowNode, state: WorkflowState) -> _Outcome:
         if self.agent_loader is None:
-            raise RuntimeError("agent node requires an agent loader")
+            raise RuntimeError("agent 节点需要 Agent 加载器")
         config = node.config
         variables = dict(state.get("variables") or {})
         agent_id = str(config.get("agent_id") or "")
@@ -566,12 +571,23 @@ class _WorkflowExecutor:
             ]
             if missing:
                 raise PermissionError(
-                    f"agent node {node.id} requires permissions: {', '.join(missing)}"
+                    f"agent 节点 {node.id} 需要以下权限：{', '.join(missing)}"
                 )
-        if snapshot.allowed_roles and not self.user.is_superuser:
-            if not set(snapshot.allowed_roles).intersection(self.user.roles):
+        if snapshot.allowed_roles:
+            # Same audience rule as AgentService.require_snapshot_access:
+            # admin/user are the only meaningful roles, an empty list means
+            # unrestricted, and retired role names fail closed to admins.
+            from app.modules.agent.service import AGENT_ALLOWED_ROLES
+
+            allowed = set(snapshot.allowed_roles)
+            if allowed - AGENT_ALLOWED_ROLES:
+                if "admin" not in self.user.roles:
+                    raise PermissionError(
+                        f"agent 节点 {node.id} 使用了已废弃的角色，仅管理员可运行"
+                    )
+            elif not allowed.intersection(self.user.roles):
                 raise PermissionError(
-                    f"agent node {node.id} role is not allowed to run the agent"
+                    f"agent 节点 {node.id} 的当前角色无权运行该 Agent"
                 )
         descriptors = []
         if snapshot.tool_names:
@@ -590,7 +606,7 @@ class _WorkflowExecutor:
         if blocked:
             names = ", ".join(sorted(descriptor.name for descriptor in blocked))
             raise PermissionError(
-                f"agent node {node.id} binds tools that require approval: {names}"
+                f"agent 节点 {node.id} 绑定了需要审批的工具：{names}"
             )
         tools = [descriptor.to_spec() for descriptor in descriptors if descriptor.enabled]
         descriptor_by_name = {descriptor.name: descriptor for descriptor in descriptors}
@@ -625,34 +641,63 @@ class _WorkflowExecutor:
                     },
                 )
         chunks = []
-        if (
-            snapshot.retrieval_enabled
-            and snapshot.knowledge_base_ids
-            and self.knowledge_gateway is not None
-        ):
-            chunks = await self.knowledge_gateway.search(
-                knowledge_base_ids=snapshot.knowledge_base_ids,
-                query=input_text,
-                user=self.user,
-                top_k=snapshot.retrieval_top_k,
+        if snapshot.retrieval_enabled and self.knowledge_gateway is not None:
+            base_ids, scope_error = await resolve_knowledge_scope(
+                self.knowledge_scope_resolver,
+                self.user,
+                snapshot.knowledge_base_ids,
             )
-            if chunks:
+            if scope_error is not None:
                 await self.sink.emit(
-                    "knowledge_retrieved",
+                    "knowledge_retrieval_failed",
                     {
                         "node_id": node.id,
-                        "count": len(chunks),
-                        "citations": [
-                            {
-                                "chunk_id": chunk.chunk_id,
-                                "document_id": chunk.document_id,
-                                "document_title": chunk.document_title,
-                                "score": chunk.score,
-                            }
-                            for chunk in chunks
-                        ],
+                        "phase": "workflow_agent",
+                        "reason": scope_error,
+                        "degraded": True,
                     },
                 )
+            elif base_ids and input_text.strip():
+                try:
+                    chunks = list(
+                        await self.knowledge_gateway.search(
+                            knowledge_base_ids=base_ids,
+                            query=input_text,
+                            user=self.user,
+                            top_k=snapshot.retrieval_top_k,
+                        )
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - retrieval degrades the node
+                    await self.sink.emit(
+                        "knowledge_retrieval_failed",
+                        {
+                            "node_id": node.id,
+                            "phase": "workflow_agent",
+                            "reason": "search_failed",
+                            "error": str(exc)[:300],
+                            "degraded": True,
+                        },
+                    )
+                else:
+                    if chunks:
+                        await self.sink.emit(
+                            "knowledge_retrieved",
+                            {
+                                "node_id": node.id,
+                                "count": len(chunks),
+                                "citations": [
+                                    {
+                                        "chunk_id": chunk.chunk_id,
+                                        "document_id": chunk.document_id,
+                                        "document_title": chunk.document_title,
+                                        "score": chunk.score,
+                                    }
+                                    for chunk in chunks
+                                ],
+                            },
+                        )
         system_prompt = build_system_prompt(
             snapshot,
             variables=variables,
@@ -795,7 +840,7 @@ class _WorkflowExecutor:
                                     "status": "denied",
                                     "ok": False,
                                     "error_code": "tool_not_bound",
-                                    "error": f"tool not bound to this agent: {call.name}",
+                                    "error": f"该 Agent 未绑定工具：{call.name}",
                                     "retryable": False,
                                 },
                                 ensure_ascii=False,
@@ -882,8 +927,7 @@ class _WorkflowExecutor:
                 )
         if final_text is None:
             raise RuntimeError(
-                f"agent node {node.id} exceeded max_iterations ({max_iterations}) "
-                "without a final answer"
+                f"agent 节点 {node.id} 超过最大迭代次数（{max_iterations}）仍未给出最终回答"
             )
         key = _output_key(config, "agent_output")
         return _Outcome(output=final_text, variables={key: final_text}, usage=usage)
@@ -899,7 +943,7 @@ class _WorkflowExecutor:
             (item for item in descriptors if item.name == tool_name and item.enabled), None
         )
         if descriptor is None:
-            raise RuntimeError(f"tool {tool_name!r} is unknown or disabled")
+            raise RuntimeError(f"工具 {tool_name!r} 不存在或已禁用")
         arguments = render_value(config.get("arguments") or {}, variables)
         if not isinstance(arguments, dict):
             arguments = {"value": arguments}
@@ -971,8 +1015,8 @@ class _WorkflowExecutor:
                         status="rejected",
                     )
                 raise PermissionError(
-                    f"tool {tool_name!r} was rejected by the user"
-                    + (f": {decision['comment']}" if decision["comment"] else "")
+                    f"工具 {tool_name!r} 已被用户拒绝"
+                    + (f"：{decision['comment']}" if decision["comment"] else "")
                 )
         else:
             decision = {"approved": True, "comment": ""}
@@ -1003,7 +1047,7 @@ class _WorkflowExecutor:
                 self.user,
             )
             if not result.ok:
-                raise RuntimeError(result.error or f"tool returned status {result.status}")
+                raise RuntimeError(result.error or f"工具返回状态 {result.status}")
             return result
 
         try:
@@ -1041,7 +1085,7 @@ class _WorkflowExecutor:
 
     async def _knowledge(self, node: WorkflowNode, state: WorkflowState) -> _Outcome:
         if self.knowledge_gateway is None:
-            raise RuntimeError("knowledge node requires a knowledge gateway")
+            raise RuntimeError("知识检索节点需要知识网关")
         config = node.config
         variables = dict(state.get("variables") or {})
         query = render_text(str(config.get("query") or ""), variables)
@@ -1054,16 +1098,42 @@ class _WorkflowExecutor:
             metadata_filter = render_value(metadata_filter, variables)
         else:
             metadata_filter = None
-        chunks = await self._with_retry(
-            node,
-            lambda: self.knowledge_gateway.search(  # type: ignore[union-attr]
-                knowledge_base_ids=list(bases),
-                query=query,
-                user=self.user,
-                top_k=top_k,
-                metadata_filter=metadata_filter,
-            ),
-        )
+        if self.knowledge_scope_resolver is not None:
+            # Production: ignore legacy snapshot ids entirely and use the
+            # authenticated user's personal library.
+            base_ids, scope_error = await resolve_knowledge_scope(
+                self.knowledge_scope_resolver, self.user, ()
+            )
+        else:
+            # Legacy/custom gateway doubles without a resolver keep the
+            # explicit ids they were configured with.
+            base_ids, scope_error = list(bases), None
+        chunks = []
+        degraded_reason: str | None = None
+        degraded_error: str | None = None
+        if scope_error is not None:
+            degraded_reason = scope_error
+        elif not base_ids:
+            degraded_reason = "no_authorized_base"
+        elif query.strip():
+            try:
+                chunks = list(
+                    await self._with_retry(
+                        node,
+                        lambda: self.knowledge_gateway.search(  # type: ignore[union-attr]
+                            knowledge_base_ids=list(base_ids),
+                            query=query,
+                            user=self.user,
+                            top_k=top_k,
+                            metadata_filter=metadata_filter,
+                        ),
+                    )
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - degrade instead of failing
+                degraded_reason = "search_failed"
+                degraded_error = str(exc)[:300]
         citations = [
             {
                 "label": f"K{index}",
@@ -1083,11 +1153,29 @@ class _WorkflowExecutor:
                 f"(chunk={chunk.chunk_id}, score={chunk.score:.3f})\n"
                 f"{chunk.content.strip()[:1200]}"
             )
-        context = "\n\n".join(parts) if chunks else ""
-        await self.sink.emit(
-            "knowledge_retrieved",
-            {"query": query, "count": len(citations), "citations": citations, "node_id": node.id},
-        )
+        if degraded_reason is not None:
+            context = f"知识检索不可用（{degraded_reason}）；不要编造检索结果。"
+            await self.sink.emit(
+                "knowledge_retrieval_failed",
+                {
+                    "node_id": node.id,
+                    "phase": "workflow_knowledge",
+                    "reason": degraded_reason,
+                    "error": degraded_error,
+                    "degraded": True,
+                },
+            )
+        else:
+            context = "\n\n".join(parts) if chunks else ""
+            await self.sink.emit(
+                "knowledge_retrieved",
+                {
+                    "query": query,
+                    "count": len(citations),
+                    "citations": citations,
+                    "node_id": node.id,
+                },
+            )
         key = _output_key(config, "knowledge")
         return _Outcome(
             output=context,
@@ -1146,7 +1234,7 @@ class _WorkflowExecutor:
             if isinstance(outcome, asyncio.CancelledError):
                 raise outcome
             if isinstance(outcome, BaseException):
-                errors.append(f"{query}: {outcome}")
+                errors.append(f"查询 {query}：{outcome}")
                 await self.sink.emit(
                     "deep_research_query_failed",
                     {
@@ -1159,7 +1247,7 @@ class _WorkflowExecutor:
                 continue
             if not outcome.ok:
                 error = outcome.error or outcome.status
-                errors.append(f"{query}: {error}")
+                errors.append(f"查询 {query}：{error}")
                 await self.sink.emit(
                     "deep_research_query_failed",
                     {
@@ -1174,7 +1262,7 @@ class _WorkflowExecutor:
             if results:
                 batches.append(results)
             else:
-                errors.append(f"{query}: no results")
+                errors.append(f"查询 {query}：无结果")
         return batches, errors
 
     async def _research_fetch_round(
@@ -1212,7 +1300,7 @@ class _WorkflowExecutor:
             if isinstance(outcome, asyncio.CancelledError):
                 raise outcome
             if isinstance(outcome, BaseException):
-                errors.append(f"{candidate['url']}: {outcome}")
+                errors.append(f"来源 {candidate['url']}：{outcome}")
                 await self.sink.emit(
                     "deep_research_source_failed",
                     {
@@ -1225,7 +1313,7 @@ class _WorkflowExecutor:
                 continue
             if not outcome.ok:
                 error = outcome.error or outcome.status
-                errors.append(f"{candidate['url']}: {error}")
+                errors.append(f"来源 {candidate['url']}：{error}")
                 await self.sink.emit(
                     "deep_research_source_failed",
                     {
@@ -1284,7 +1372,7 @@ class _WorkflowExecutor:
         ).strip()
         if not question or ("{{" in question and "}}" in question):
             raise RuntimeError(
-                f"deep_research node {node.id} requires a non-empty question"
+                f"深度研究节点 {node.id} 需要非空的问题"
             )
 
         max_queries = _config_int(
@@ -1362,14 +1450,14 @@ class _WorkflowExecutor:
         ]
         if missing:
             raise RuntimeError(
-                f"deep_research node {node.id} requires tools: {', '.join(missing)}"
+                f"深度研究节点 {node.id} 需要以下工具：{', '.join(missing)}"
             )
         for name in (SEARCH_TOOL, FETCH_TOOL):
             descriptor = available[name]
             if decide_tool_approval(descriptor).effect is PolicyEffect.REQUIRE_APPROVAL:
                 raise RuntimeError(
-                    f"deep_research node {node.id} cannot use {name!r}: "
-                    "interactive approval is not supported inside the node"
+                    f"深度研究节点 {node.id} 无法使用 {name!r}："
+                    "节点内不支持交互式审批"
                 )
 
         await self.sink.emit(
@@ -1439,8 +1527,8 @@ class _WorkflowExecutor:
             )
             if not batches:
                 if round_number == 1:
-                    detail = search_errors[0] if search_errors else "no results"
-                    raise RuntimeError(f"deep research search failed: {detail}")
+                    detail = search_errors[0] if search_errors else "无结果"
+                    raise RuntimeError(f"深度研究检索失败：{detail}")
                 await self.sink.emit(
                     "deep_research_round_completed",
                     {
@@ -1480,11 +1568,11 @@ class _WorkflowExecutor:
             fetched_count = 0
             for candidate, output in fetched:
                 if not isinstance(output, dict):
-                    fetch_errors.append(f"{candidate['url']}: invalid fetch output")
+                    fetch_errors.append(f"来源 {candidate['url']}：抓取结果无效")
                     continue
                 text = str(output.get("text") or "").strip()
                 if not text:
-                    fetch_errors.append(f"{candidate['url']}: no extractable text")
+                    fetch_errors.append(f"来源 {candidate['url']}：没有可提取的文本")
                     continue
                 source_url = str(
                     output.get("final_url") or output.get("url") or candidate["url"]
@@ -1558,16 +1646,16 @@ class _WorkflowExecutor:
             rounds_run = round_number
             if round_number == 1 and fetched_count == 0:
                 raise RuntimeError(
-                    "deep research could not fetch any source after round 1"
+                    "深度研究在第 1 轮后未能抓取到任何来源"
                 )
             if round_number > 1 and fetched_count == 0:
                 break
         if rounds_run == 0:
-            raise RuntimeError("deep research did not complete a search round")
+            raise RuntimeError("深度研究未完成任何检索轮次")
 
         selected = select_quality_sources(entries.values(), limit=max_sources)
         if not selected:
-            raise RuntimeError("deep research could not fetch any source")
+            raise RuntimeError("深度研究未能抓取到任何来源")
         sources = sources_from_entries(selected, max_chars=max_source_chars)
         selected_urls = {entry["url"] for entry in selected}
         dropped = sum(
@@ -1607,7 +1695,7 @@ class _WorkflowExecutor:
         )
         body = (synthesis_result.message.content or "").strip()
         if not body:
-            raise RuntimeError("deep research synthesis returned an empty report")
+            raise RuntimeError("深度研究综合阶段返回了空报告")
         check = citation_check(body, len(sources))
         if not check["valid"]:
             try:
@@ -1735,8 +1823,8 @@ class _WorkflowExecutor:
         if not decision["approved"]:
             if str(config.get("on_reject") or "fail") != "continue":
                 raise PermissionError(
-                    f"approval node {node.id} was rejected"
-                    + (f": {decision['comment']}" if decision["comment"] else "")
+                    f"审批节点 {node.id} 已被拒绝"
+                    + (f"：{decision['comment']}" if decision["comment"] else "")
                 )
             return _Outcome(output=output, variables={node.id: output}, status="rejected")
         return _Outcome(output=output, variables={node.id: output})
@@ -1797,7 +1885,7 @@ class _WorkflowExecutor:
                 raise
             except Exception as exc:
                 duration_ms = int((time.perf_counter() - started) * 1000)
-                error = f"{node.type} node '{node.id}' failed: {exc}"
+                error = f"{node.type} 节点「{node.id}」执行失败：{exc}"
                 await self.sink.emit(
                     "workflow_node_failed",
                     {
@@ -1887,6 +1975,9 @@ def build_workflow_graph(
     skill_gateway: SkillGateway | None = None,
     agent_loader: AgentLoader | None = None,
     checkpointer: Any = None,
+    knowledge_scope_resolver: (
+        Callable[[UserContext], Awaitable[Sequence[str]]] | None
+    ) = None,
 ) -> CompiledStateGraph:
     """Compile the frozen definition into a LangGraph state graph."""
 
@@ -1901,6 +1992,7 @@ def build_workflow_graph(
         sink=sink,
         user=user,
         execution_id=execution_id,
+        knowledge_scope_resolver=knowledge_scope_resolver,
     )
     graph: StateGraph = StateGraph(WorkflowState)
     nodes = {node.id: node for node in definition.nodes}
@@ -1911,7 +2003,7 @@ def build_workflow_graph(
         (node.id for node in definition.nodes if node.type == "start"), None
     )
     if start_id is None:  # pragma: no cover - validation rejects this
-        raise ValueError("workflow has no start node")
+        raise ValueError("工作流没有开始节点")
     graph.add_edge(START, start_id)
 
     for node in definition.nodes:

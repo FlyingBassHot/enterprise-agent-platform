@@ -13,9 +13,9 @@ from app.core.exceptions import (
     NotFoundError,
     PermissionDeniedError,
     ValidationError,
+    pydantic_error_reason,
 )
 from app.modules.agent.service import AgentService
-from app.modules.knowledge.service import KnowledgeService
 from app.modules.model.service import ModelService
 from app.modules.permission.service import PermissionService
 from app.modules.tool.service import ToolService
@@ -37,6 +37,7 @@ from app.modules.workflow.schemas import (
 )
 
 _HIGH_RISK_LEVELS = {"high", "critical"}
+_ACTION_LABELS = {"read": "读取", "write": "写入", "publish": "发布"}
 
 
 class WorkflowService:
@@ -53,7 +54,7 @@ class WorkflowService:
     ) -> WorkflowOut:
         await PermissionService(self.db).require_permission(actor, "workflows:write")
         if await self.repo.get_workflow_by_name(payload.name):
-            raise ConflictError("Workflow name already exists")
+            raise ConflictError("工作流名称已存在")
         workflow = Workflow(
             name=payload.name,
             description=payload.description,
@@ -83,7 +84,7 @@ class WorkflowService:
         )
         if payload.name is not None and payload.name != workflow.name:
             if await self.repo.get_workflow_by_name(payload.name):
-                raise ConflictError("Workflow name already exists")
+                raise ConflictError("工作流名称已存在")
             workflow.name = payload.name
         if payload.description is not None:
             workflow.description = payload.description
@@ -99,7 +100,7 @@ class WorkflowService:
         )
         if workflow.status == "published":
             raise ConflictError(
-                "Published workflows cannot be deleted; disable it first"
+                "已发布的工作流不能删除，请先停用"
             )
         await self.db.delete(workflow)
         await self.db.commit()
@@ -130,7 +131,7 @@ class WorkflowService:
         result = await self._validate_workflow(workflow, actor)
         if not result.valid:
             raise ValidationError(
-                "Workflow definition is invalid",
+                "工作流定义无效",
                 details={"errors": result.errors, "warnings": result.warnings},
             )
         definition = WorkflowDefinition.model_validate(workflow.draft_definition)
@@ -178,7 +179,7 @@ class WorkflowService:
             owner_id=workflow.owner_id,
         ):
             raise PermissionDeniedError(
-                f"No read access to workflow {workflow.id}"
+                f"无权读取工作流 {workflow.id}"
             )
         version = await self._require_published_version(workflow)
         return self._snapshot(workflow, version)
@@ -194,7 +195,7 @@ class WorkflowService:
         workflow = await self._get_or_404(workflow_id)
         version = await self.repo.get_version(version_id)
         if version is None or version.workflow_id != workflow.id:
-            raise NotFoundError("Workflow version not found")
+            raise NotFoundError("工作流版本不存在")
         return self._snapshot(workflow, version)
 
     # -------------------------------------------------------------- executions
@@ -219,10 +220,10 @@ class WorkflowService:
         workflow = await self._get_or_404(workflow_id)
         version_id = workflow_version_id or workflow.current_version_id
         if not version_id:
-            raise ValidationError("Workflow has no version to execute")
+            raise ValidationError("工作流没有可执行的版本")
         version = await self.repo.get_version(version_id)
         if version is None or version.workflow_id != workflow.id:
-            raise NotFoundError("Workflow version not found")
+            raise NotFoundError("工作流版本不存在")
         if finished_at is None and status in {"succeeded", "failed", "cancelled"}:
             finished_at = datetime.now(UTC)
         execution = WorkflowExecution(
@@ -271,7 +272,7 @@ class WorkflowService:
             definition = WorkflowDefinition.model_validate(workflow.draft_definition)
         except PydanticValidationError as exc:
             errors = [
-                f"{'.'.join(str(part) for part in item['loc'])}: {item['msg']}"
+                f"{'.'.join(str(part) for part in item['loc'])}：{pydantic_error_reason(item)}"
                 for item in exc.errors()
             ]
             return WorkflowValidationResult(valid=False, errors=errors, warnings=[])
@@ -291,7 +292,6 @@ class WorkflowService:
     ) -> list[str]:
         tool_service = ToolService(self.db)
         agent_service = AgentService(self.db)
-        knowledge_service = KnowledgeService(self.db)
         model_service = ModelService(self.db)
         errors: list[str] = []
 
@@ -303,12 +303,11 @@ class WorkflowService:
                 try:
                     descriptors = await tool_service.describe([tool_name], actor)
                 except AppError as exc:
-                    errors.append(f"tool node {node.id}: {exc.message}")
+                    errors.append(f"工具节点 {node.id}：{exc.message}")
                 else:
                     if not any(item.name == tool_name for item in descriptors):
                         errors.append(
-                            f"tool node {node.id}: tool {tool_name} is unavailable or "
-                            "not permitted"
+                            f"工具节点 {node.id}：工具 {tool_name} 不可用或没有权限"
                         )
             elif node.type == "agent":
                 agent_id = node.config.get("agent_id")
@@ -317,27 +316,22 @@ class WorkflowService:
                 try:
                     snapshot = await agent_service.load_published(agent_id)
                 except AppError as exc:
-                    errors.append(f"agent node {node.id}: {exc.message}")
+                    errors.append(f"agent 节点 {node.id}：{exc.message}")
                     continue
                 if snapshot.mode != "agent":
                     errors.append(
-                        f"agent node {node.id}: agent {snapshot.agent_name} runs in "
-                        f"'{snapshot.mode}' mode; only plain agents can be workflow nodes"
+                        f"agent 节点 {node.id}：agent {snapshot.agent_name} 当前为"
+                        f"「{snapshot.mode}」模式；只有普通 Agent 才能作为工作流节点"
                     )
                     continue
                 errors.extend(
                     await self._agent_tool_errors(node.id, snapshot.tool_names, actor)
                 )
             elif node.type == "knowledge":
-                base_ids = node.config.get("knowledge_base_ids")
-                if not isinstance(base_ids, list) or not base_ids:
-                    continue
-                try:
-                    await knowledge_service.validate_bindings(
-                        [str(base) for base in base_ids], actor
-                    )
-                except AppError as exc:
-                    errors.append(f"knowledge node {node.id}: {exc.message}")
+                # Legacy static base ids are ignored: retrieval runs against
+                # the execution user's personal library.  Do not resolve old
+                # ids here, because that could expose another owner's metadata.
+                continue
             elif node.type == "llm":
                 config_id = node.config.get("model_config_id")
                 try:
@@ -347,7 +341,7 @@ class WorkflowService:
                         else None
                     )
                 except AppError as exc:
-                    errors.append(f"llm node {node.id}: {exc.message}")
+                    errors.append(f"llm 节点 {node.id}：{exc.message}")
         return errors
 
     async def _agent_tool_errors(
@@ -362,7 +356,7 @@ class WorkflowService:
         found = {descriptor.name for descriptor in descriptors}
         missing = [name for name in tool_names if name not in found]
         errors = [
-            f"agent node {node_id}: agent tool {name} is unavailable or not permitted"
+            f"agent 节点 {node_id}：Agent 工具 {name} 不可用或没有权限"
             for name in missing
         ]
         risky = [
@@ -372,27 +366,27 @@ class WorkflowService:
         ]
         if risky:
             errors.append(
-                f"agent node {node_id}: agent tools require approval and cannot pause "
-                "inside a workflow: " + ", ".join(sorted(risky))
+                f"agent 节点 {node_id}：Agent 工具需要审批，无法在工作流内暂停："
+                + ", ".join(sorted(risky))
             )
         return errors
 
     async def _require_published_version(self, workflow: Workflow) -> WorkflowVersion:
         if workflow.status == "disabled":
             raise WorkflowDisabledError(
-                f"Workflow {workflow.name} is disabled"
+                f"工作流 {workflow.name} 已停用"
             )
         if workflow.status != "published":
             raise WorkflowNotPublishedError(
-                f"Workflow {workflow.name} is not published (status={workflow.status})"
+                f"工作流 {workflow.name} 未发布（状态={workflow.status}）"
             )
         if not workflow.current_version_id:
             raise WorkflowNotPublishedError(
-                f"Workflow {workflow.name} has no published version"
+                f"工作流 {workflow.name} 没有已发布的版本"
             )
         version = await self.repo.get_version(workflow.current_version_id)
         if version is None:
-            raise WorkflowNotPublishedError("Published workflow version is missing")
+            raise WorkflowNotPublishedError("已发布的工作流版本缺失")
         return version
 
     def _snapshot(
@@ -410,7 +404,7 @@ class WorkflowService:
     async def _get_or_404(self, workflow_id: str) -> Workflow:
         workflow = await self.repo.get_workflow(workflow_id)
         if workflow is None:
-            raise NotFoundError("Workflow not found")
+            raise NotFoundError("工作流不存在")
         return workflow
 
     async def _get_authorized(
@@ -431,7 +425,7 @@ class WorkflowService:
             owner_id=workflow.owner_id,
         ):
             raise PermissionDeniedError(
-                f"No {action} access to workflow {workflow.id}"
+                f"无权{_ACTION_LABELS.get(action, action)}工作流 {workflow.id}"
             )
         return workflow
 

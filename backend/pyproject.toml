@@ -29,6 +29,7 @@ dependencies = [
     "reportlab>=4.2",
     "pillow>=11",
     "selenium>=4.54.0",
+    "qdrant-client>=1.20.0",
 ]
 
 [dependency-groups]

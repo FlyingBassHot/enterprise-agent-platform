@@ -21,7 +21,6 @@ from tests.test_agents import (
 
 AVAILABLE = f"{AGENTS}/available"
 ME = "/api/v1/auth/me"
-ROLES = "/api/v1/roles"
 
 
 async def create_publishable_agent(
@@ -141,8 +140,8 @@ async def test_selected_visibility_requires_explicit_grant(
     agent_id = agent["id"]
     await publish_agent(client, admin, agent_id, visibility="selected")
 
-    _, alice_headers, alice_id = await create_user(client, admin, role="operator")
-    _, bob_headers, _ = await create_user(client, admin, role="operator")
+    _, alice_headers, alice_id = await create_user(client, admin, role="user")
+    _, bob_headers, _ = await create_user(client, admin, role="user")
 
     assert agent_id not in await available_ids(client, alice_headers)
     assert agent_id not in await available_ids(client, bob_headers)
@@ -194,7 +193,7 @@ async def test_unpublish_removes_agent_from_available(
     agent_id = agent["id"]
     await publish_agent(client, admin, agent_id)
 
-    _, user_headers, user_id = await create_user(client, admin, role="operator")
+    _, user_headers, user_id = await create_user(client, admin, role="user")
     assert agent_id in await available_ids(client, user_headers)
     actor = await actor_context(db, user_id)
     await AgentService(db).load_usable_agent(agent_id, actor)
@@ -223,7 +222,7 @@ async def test_available_endpoint_filters_drafts_and_ungranted_selected(
 ) -> None:
     config_id = await create_model_config(client, admin)
     prompt_id = (await create_prompt(client, admin))["prompt"]["id"]
-    _, user_headers, user_id = await create_user(client, admin, role="operator")
+    _, user_headers, user_id = await create_user(client, admin, role="user")
 
     draft = await create_publishable_agent(
         client, admin, config_id=config_id, prompt_id=prompt_id, display_name="Draft Agent"
@@ -283,9 +282,11 @@ async def test_access_management_requires_owner_or_admin(
 ) -> None:
     config_id = await create_model_config(client, admin)
     prompt_id = (await create_prompt(client, admin))["prompt"]["id"]
-    _, owner_headers, owner_id = await create_user(client, admin, role="developer")
-    _, other_headers, other_id = await create_user(client, admin, role="developer")
-    _, viewer_headers, viewer_id = await create_user(client, admin, role="viewer")
+    # Publishing and access management are administrator capabilities; the
+    # plain user role holds neither agents:publish nor agents:write.
+    _, owner_headers, owner_id = await create_user(client, admin, role="admin")
+    _, other_headers, other_id = await create_user(client, admin, role="admin")
+    _, member_headers, member_id = await create_user(client, admin)
 
     agent = await create_publishable_agent(
         client, owner_headers, config_id=config_id, prompt_id=prompt_id
@@ -307,36 +308,37 @@ async def test_access_management_requires_owner_or_admin(
         f"{AGENTS}/{agent_id}/access/{other_id}", headers=other_headers
     )
     assert other_revoke.status_code == 403
-    viewer_grant = await client.put(
-        f"{AGENTS}/{agent_id}/access/{viewer_id}", headers=viewer_headers
+    member_grant = await client.put(
+        f"{AGENTS}/{agent_id}/access/{member_id}", headers=member_headers
     )
-    assert viewer_grant.status_code == 403
-    viewer_publish = await client.post(f"{AGENTS}/{agent_id}/publish", headers=viewer_headers)
-    assert viewer_publish.status_code == 403
+    assert member_grant.status_code == 403
+    member_publish = await client.post(f"{AGENTS}/{agent_id}/publish", headers=member_headers)
+    assert member_publish.status_code == 403
 
+    # A different administrator is not the owner and has no implicit ACL.
     admin_grant = await client.put(f"{AGENTS}/{agent_id}/access/{other_id}", headers=admin)
-    assert admin_grant.status_code == 200, admin_grant.text
-    owner_grant = await client.put(f"{AGENTS}/{agent_id}/access/{owner_id}", headers=owner_headers)
+    assert admin_grant.status_code == 403, admin_grant.text
+    owner_grant = await client.put(f"{AGENTS}/{agent_id}/access/{other_id}", headers=owner_headers)
     assert owner_grant.status_code == 200, owner_grant.text
+    owner_self_grant = await client.put(
+        f"{AGENTS}/{agent_id}/access/{owner_id}", headers=owner_headers
+    )
+    assert owner_self_grant.status_code == 200, owner_self_grant.text
     access = await client.get(f"{AGENTS}/{agent_id}/access", headers=owner_headers)
     assert {item["user_id"] for item in access.json()} == {other_id, owner_id}
 
-    unknown_user = await client.put(f"{AGENTS}/{agent_id}/access/not-a-user", headers=admin)
+    unknown_user = await client.put(
+        f"{AGENTS}/{agent_id}/access/not-a-user", headers=owner_headers
+    )
     assert unknown_user.status_code == 404
 
 
-async def test_available_requires_executions_read(
+async def test_available_requires_authentication(
     client: AsyncClient, admin: dict[str, str]
 ) -> None:
-    role_name = unique_name("agentonly")
-    created = await client.post(
-        ROLES,
-        headers=admin,
-        json={"name": role_name, "permission_codes": ["agents:read"]},
-    )
-    assert created.status_code == 201, created.text
-    _, headers, _ = await create_user(client, admin, role=role_name)
-
-    response = await client.get(AVAILABLE, headers=headers)
-    assert response.status_code == 403, response.text
+    # Both supported roles hold executions:read, so gating is at authentication
+    # plus the fixed role catalogue rather than a selectable custom role.
+    assert (await client.get(AVAILABLE)).status_code == 401
+    _, member_headers, _ = await create_user(client, admin)
+    assert (await client.get(AVAILABLE, headers=member_headers)).status_code == 200
     assert (await client.get(AVAILABLE, headers=admin)).status_code == 200

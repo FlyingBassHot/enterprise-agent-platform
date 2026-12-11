@@ -37,7 +37,7 @@ class PromptVersionCreate(BaseModel):
     def _unique_variables(cls, value: list[PromptVariable]) -> list[PromptVariable]:
         names = [item.name for item in value]
         if len(names) != len(set(names)):
-            raise ValueError("Duplicate variable names are not allowed")
+            raise ValueError("不允许重复的变量名")
         return value
 
 

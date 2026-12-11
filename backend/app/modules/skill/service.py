@@ -310,10 +310,10 @@ class SkillService(SkillGateway):
             review_status=skill.review_status,
         )
         if not results:
-            raise ValidationError(f"Source no longer provides skill {skill.name}")
+            raise ValidationError(f"来源已不再提供技能 {skill.name}")
         for result in results:
             if result.skill.id != skill.id:
-                raise ValidationError("Skill source name resolved to a different skill")
+                raise ValidationError("技能来源名称解析到了另一个技能")
         await self.db.commit()
         refreshed = await self.repo.get(skill.id)
         assert refreshed is not None
@@ -327,10 +327,10 @@ class SkillService(SkillGateway):
         self._authorize_scope(skill.scope_id, actor)
         version = await self.repo.version_by_number(skill.id, int(version_number))
         if version is None:
-            raise NotFoundError(f"Skill version {version_number} not found")
+            raise NotFoundError(f"技能版本 {version_number} 不存在")
         if not version.package_path or not self.store.resolve(version.package_path).is_dir():
             raise ValidationError(
-                f"Skill version {version_number} has no reproducible package on disk"
+                f"技能版本 {version_number} 在磁盘上没有可复现的技能包"
             )
         snapshot = version.snapshot or {}
         skill.current_version = version.version
@@ -371,9 +371,9 @@ class SkillService(SkillGateway):
         else:
             version = await self.repo.version_by_number(skill.id, int(version_number))
         if version is None:
-            raise NotFoundError(f"Skill {skill.name} has no active version")
+            raise NotFoundError(f"技能 {skill.name} 没有已激活的版本")
         if not version.package_path:
-            raise ValidationError(f"Skill {skill.name} has no package on disk")
+            raise ValidationError(f"技能 {skill.name} 在磁盘上没有技能包")
         return skill, version, self.store.read_reference(version.package_path, path)
 
     # ------------------------------------------------------------------ enable
@@ -389,7 +389,7 @@ class SkillService(SkillGateway):
         value = (display_name or "").strip()
         if len(value) > SKILL_DISPLAY_NAME_MAX_LENGTH:
             raise ValidationError(
-                f"Skill display name must be at most {SKILL_DISPLAY_NAME_MAX_LENGTH} characters"
+                f"技能显示名称最多 {SKILL_DISPLAY_NAME_MAX_LENGTH} 个字符"
             )
         skill.display_name = value
         await self.db.commit()
@@ -432,11 +432,11 @@ class SkillService(SkillGateway):
             if isinstance(version, int) or str(version).isdigit():
                 version_row = await self.repo.version_by_number(skill.id, int(version))
                 if version_row is None:
-                    raise NotFoundError(f"Skill version {version} not found")
+                    raise NotFoundError(f"技能版本 {version} 不存在")
             else:
                 version_row = await self.repo.version_by_id(str(version))
                 if version_row is None or version_row.skill_id != skill.id:
-                    raise NotFoundError(f"Skill version {version} not found")
+                    raise NotFoundError(f"技能版本 {version} 不存在")
         else:
             version_row = await self.repo.active_version(skill)
         binding = await self.repo.get_binding(agent.id, skill.id)
@@ -482,7 +482,7 @@ class SkillService(SkillGateway):
         agent = await self._get_agent(agent_id_or_name)
         binding = await self.repo.get_binding(agent.id, skill.id)
         if binding is None:
-            raise NotFoundError("Skill is not bound to this Agent")
+            raise NotFoundError("该技能未绑定到此 Agent")
         await self.db.delete(binding)
         config = dict(agent.draft_config or {})
         config["skill_names"] = [
@@ -517,7 +517,7 @@ class SkillService(SkillGateway):
     async def binding_out(self, binding: AgentSkillBinding) -> dict[str, Any]:
         skill = await self.repo.get(binding.skill_id)
         if skill is None:
-            raise NotFoundError("Skill not found")
+            raise NotFoundError("技能不存在")
         return await self._binding_dict(binding, skill)
 
     async def _binding_dict(
@@ -579,8 +579,8 @@ class SkillService(SkillGateway):
         bindings = await self.repo.bindings_for_skill(skill.id)
         if bindings:
             raise ConflictError(
-                "Skill is still bound to Agents; unbind it first: "
-                + ", ".join(sorted(binding.agent_id for binding in bindings)),
+                "技能仍绑定到 Agent，请先解除绑定："
+                + "、".join(sorted(binding.agent_id for binding in bindings)),
                 details={"agent_ids": [binding.agent_id for binding in bindings]},
             )
         versions = await self.repo.list_versions(skill.id)
@@ -683,7 +683,7 @@ class SkillService(SkillGateway):
             missing = [name for name in requested if name not in name_map]
             if missing:
                 raise ValidationError(
-                    "Agent is not authorized for skills: " + ", ".join(missing),
+                    "Agent 未被授权使用技能：" + "、".join(missing),
                     details={"unbound_skills": missing},
                 )
             skills = [name_map[name] for name in requested]
@@ -699,12 +699,12 @@ class SkillService(SkillGateway):
         for skill, binding in zip(skills, bindings_for, strict=True):
             if not self._can_access(skill, user):
                 raise PermissionDeniedError(
-                    f"Skill {skill.name} is outside your security scope",
+                    f"技能 {skill.name} 超出你的安全范围",
                     details={"skill": skill.name, "scope_id": skill.scope_id},
                 )
             if not skill.enabled or (binding is not None and not binding.enabled):
                 raise ValidationError(
-                    f"Disabled skill: {skill.name}",
+                    f"技能已停用：{skill.name}",
                     details={"disabled_skills": [skill.name]},
                 )
             version = await self._pinned_version(skill, pinned.get(skill.name), binding)
@@ -715,7 +715,7 @@ class SkillService(SkillGateway):
             candidates.append((skill, version, binding))
         if missing_permissions:
             raise PermissionDeniedError(
-                "Missing required skill permissions: " + ", ".join(sorted(missing_permissions)),
+                "缺少必需的技能权限：" + "、".join(sorted(missing_permissions)),
                 details={"missing_permissions": sorted(missing_permissions)},
             )
 
@@ -773,8 +773,8 @@ class SkillService(SkillGateway):
                 missing_tools[context.name] = absent
         if missing_tools:
             raise SkillDependencyError(
-                "Skill required tools must be bound to the Agent: "
-                + ", ".join(f"{name} ({', '.join(tools)})" for name, tools in missing_tools.items()),
+                "技能所需的工具必须绑定到 Agent："
+                + "、".join(f"{name}（{'、'.join(tools)}）" for name, tools in missing_tools.items()),
                 details={"missing_tools": missing_tools},
             )
         return contexts
@@ -799,7 +799,7 @@ class SkillService(SkillGateway):
             skill = by_name[name]
             if not self._can_access(skill, actor):
                 raise PermissionDeniedError(
-                    f"Skill {name} is outside your security scope",
+                    f"技能 {name} 超出你的安全范围",
                     details={"skill": name, "scope_id": skill.scope_id},
                 )
             version = await self._pinned_version(skill, (pinned or {}).get(name), None)
@@ -822,7 +822,7 @@ class SkillService(SkillGateway):
             unknown = sorted(missing_permissions - known)
             if unknown:
                 raise SkillDependencyError(
-                    "Unknown skill permissions: " + ", ".join(unknown),
+                    "未知的技能权限：" + "、".join(unknown),
                     details={"unknown_permissions": unknown},
                 )
         return contexts
@@ -838,13 +838,13 @@ class SkillService(SkillGateway):
         missing = [name for name in requested if name not in skills]
         if missing:
             raise ValidationError(
-                "Unknown skills: " + ", ".join(missing),
+                "未知技能：" + "、".join(missing),
                 details={"missing_skills": missing},
             )
         disabled = [name for name in requested if not skills[name].enabled]
         if disabled:
             raise ValidationError(
-                "Disabled skills: " + ", ".join(disabled),
+                "已停用的技能：" + "、".join(disabled),
                 details={"disabled_skills": disabled},
             )
 
@@ -859,11 +859,11 @@ class SkillService(SkillGateway):
             version = await self.repo.version_by_id(candidate_id)
             if version is None:
                 raise ValidationError(
-                    f"Pinned skill version is missing for {skill.name}",
+                    f"{skill.name} 锁定的技能版本不存在",
                     details={"missing_version": candidate_id},
                 )
             if version.skill_id != skill.id:
-                raise ValidationError(f"Pinned version does not belong to {skill.name}")
+                raise ValidationError(f"锁定的版本不属于 {skill.name}")
             return version
         return await self.repo.active_version(skill)
 
@@ -895,7 +895,7 @@ class SkillService(SkillGateway):
                 if package.name == skill.name or package.name == Path(skill.source_path).parent.name
             ]
             if not matches:
-                raise ValidationError(f"Builtin source for skill {skill.name} is missing")
+                raise ValidationError(f"技能 {skill.name} 的内置来源不存在")
             return str(matches[0])
         if ref.startswith("local:"):
             return ref.removeprefix("local:")
@@ -905,7 +905,7 @@ class SkillService(SkillGateway):
             return str(default_builtin_dir() / ref.removeprefix("builtin:"))
         if Path(ref).exists():
             return ref
-        raise ValidationError(f"Skill {skill.name} has no updateable source: {ref!r}")
+        raise ValidationError(f"技能 {skill.name} 没有可更新的来源：{ref!r}")
 
     async def _get_accessible(
         self, skill_id_or_name: str, actor: UserContext | None
@@ -913,7 +913,7 @@ class SkillService(SkillGateway):
         skill = await self.repo.get(skill_id_or_name) if len(skill_id_or_name) == 36 else None
         if skill is not None:
             if actor is not None and not self._can_access(skill, actor):
-                raise NotFoundError(f"Skill {skill_id_or_name} not found")
+                raise NotFoundError(f"技能 {skill_id_or_name} 不存在")
             return skill
         rows = [
             row
@@ -921,7 +921,7 @@ class SkillService(SkillGateway):
             if actor is None or self._can_access(row, actor)
         ]
         if not rows:
-            raise NotFoundError(f"Skill {skill_id_or_name} not found")
+            raise NotFoundError(f"技能 {skill_id_or_name} 不存在")
         public = next((row for row in rows if row.scope_id == "public"), None)
         return public or rows[0]
 
@@ -946,22 +946,22 @@ class SkillService(SkillGateway):
 
     def _require(self, actor: UserContext, permission: str) -> None:
         if not actor.has(permission):
-            raise PermissionDeniedError(f"Missing permission: {permission}")
+            raise PermissionDeniedError(f"缺少权限：{permission}")
 
     def _authorize_scope(self, scope_id: str, actor: UserContext) -> None:
         if not actor.has("skills:write"):
-            raise PermissionDeniedError("Missing permission: skills:write")
+            raise PermissionDeniedError("缺少权限：skills:write")
         owner = _scope_owner(scope_id)
         if owner is None:
             if scope_id != "public" and not actor.is_superuser:
                 raise PermissionDeniedError(
-                    f"Only a superuser can manage the shared scope {scope_id}",
+                    f"只有超级管理员可以管理共享范围 {scope_id}",
                     details={"scope_id": scope_id},
                 )
             return
         if not self._scope_allows(scope_id, actor):
             raise PermissionDeniedError(
-                f"Cannot manage skills in scope {scope_id}",
+                f"无法管理范围 {scope_id} 中的技能",
                 details={"scope_id": scope_id},
             )
 
@@ -972,7 +972,7 @@ class SkillService(SkillGateway):
         if agent is None:
             agent = await self.db.scalar(select(Agent).where(Agent.name == agent_id_or_name))
         if agent is None:
-            raise NotFoundError(f"Agent {agent_id_or_name} not found")
+            raise NotFoundError(f"Agent {agent_id_or_name} 不存在")
         return agent
 
     def _event(

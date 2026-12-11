@@ -46,8 +46,7 @@ class WorkflowNode(BaseModel):
     def _valid_id(cls, value: str) -> str:
         if not _ID_RE.match(value):
             raise ValueError(
-                "node id must start with a letter/underscore and contain only "
-                "letters, digits, '_' or '-'"
+                "节点 id 必须以字母或下划线开头，且只能包含字母、数字、'_' 或 '-'"
             )
         return value
 
@@ -65,7 +64,7 @@ class WorkflowDefinition(BaseModel):
     def _unique_nodes(cls, value: list[WorkflowNode]) -> list[WorkflowNode]:
         ids = [node.id for node in value]
         if len(ids) != len(set(ids)):
-            raise ValueError("duplicate node ids")
+            raise ValueError("节点 id 重复")
         return value
 
 
@@ -144,77 +143,82 @@ def validate_definition(definition: WorkflowDefinition) -> WorkflowValidationRes
     starts = [node for node in definition.nodes if node.type == "start"]
     ends = [node for node in definition.nodes if node.type == "end"]
     if len(starts) != 1:
-        errors.append("workflow must contain exactly one start node")
+        errors.append("工作流必须且只能包含一个开始节点")
     if len(ends) < 1:
-        errors.append("workflow must contain at least one end node")
+        errors.append("工作流必须包含至少一个结束节点")
     if len(ends) > 20:
-        errors.append("workflow may contain at most 20 end nodes")
+        errors.append("工作流最多只能包含 20 个结束节点")
     if starts:
         if definition.start_node and definition.start_node != starts[0].id:
-            errors.append("start_node must reference the single start node")
+            errors.append("start_node 必须指向唯一的开始节点")
         start = starts[0]
         if start.next is None:
-            errors.append("start node requires next")
+            errors.append("开始节点需要配置 next")
     elif definition.start_node and definition.start_node not in nodes:
-        errors.append(f"start_node references unknown node {definition.start_node}")
+        errors.append(f"start_node 引用了不存在的节点 {definition.start_node}")
 
     for node in definition.nodes:
         if node.type == "end":
             if node.next or node.on_true or node.on_false:
-                errors.append(f"end node {node.id} must not have outgoing transitions")
+                errors.append(f"结束节点 {node.id} 不能有后续跳转")
             continue
         if node.type == "condition":
             if not node.on_true or not node.on_false:
-                errors.append(f"condition node {node.id} requires on_true and on_false")
+                errors.append(f"条件节点 {node.id} 需要配置 on_true 和 on_false")
             for target in (node.on_true, node.on_false):
                 if target and target not in nodes:
-                    errors.append(f"condition node {node.id} references unknown node {target}")
+                    errors.append(f"条件节点 {node.id} 引用了不存在的节点 {target}")
             if node.next:
-                warnings.append(f"condition node {node.id} ignores next")
+                warnings.append(f"条件节点 {node.id} 会忽略 next")
         else:
             if not node.next:
-                errors.append(f"node {node.id} requires next")
+                errors.append(f"节点 {node.id} 需要配置 next")
             elif node.next not in nodes:
-                errors.append(f"node {node.id} references unknown node {node.next}")
+                errors.append(f"节点 {node.id} 引用了不存在的节点 {node.next}")
             if node.on_true or node.on_false:
-                warnings.append(f"node {node.id} ignores on_true/on_false")
+                warnings.append(f"节点 {node.id} 会忽略 on_true/on_false")
 
         config = node.config
         if node.type == "llm":
             if not isinstance(config.get("prompt"), str) or not config["prompt"].strip():
-                errors.append(f"llm node {node.id} requires a non-empty prompt")
+                errors.append(f"llm 节点 {node.id} 需要非空的提示词")
             if _output_key(config, "llm_output") is None:
-                errors.append(f"llm node {node.id} has an invalid output_key")
+                errors.append(f"llm 节点 {node.id} 的 output_key 无效")
         elif node.type == "agent":
             if not isinstance(config.get("agent_id"), str) or not config["agent_id"].strip():
-                errors.append(f"agent node {node.id} requires agent_id")
+                errors.append(f"agent 节点 {node.id} 需要配置 agent_id")
             if _output_key(config, "agent_output") is None:
-                errors.append(f"agent node {node.id} has an invalid output_key")
+                errors.append(f"agent 节点 {node.id} 的 output_key 无效")
         elif node.type == "tool":
             if not isinstance(config.get("tool_name"), str) or not config["tool_name"].strip():
-                errors.append(f"tool node {node.id} requires tool_name")
+                errors.append(f"工具节点 {node.id} 需要配置 tool_name")
             if not isinstance(config.get("arguments", {}), dict):
-                errors.append(f"tool node {node.id} arguments must be an object")
+                errors.append(f"工具节点 {node.id} 的 arguments 必须是对象")
             if _output_key(config, "tool_output") is None:
-                errors.append(f"tool node {node.id} has an invalid output_key")
+                errors.append(f"工具节点 {node.id} 的 output_key 无效")
         elif node.type == "knowledge":
+            # Retrieval is switched on by the execution user's personal
+            # library; legacy ``knowledge_base_ids`` only remain accepted for
+            # old snapshots and are ignored by the runtime.
             bases = config.get("knowledge_base_ids")
-            if not isinstance(bases, list) or not bases:
-                errors.append(f"knowledge node {node.id} requires knowledge_base_ids")
+            if bases is not None and not isinstance(bases, list):
+                errors.append(
+                    f"知识检索节点 {node.id} 的 knowledge_base_ids 必须是列表"
+                )
             if not isinstance(config.get("query"), str) or not config["query"].strip():
-                errors.append(f"knowledge node {node.id} requires a query")
+                errors.append(f"知识检索节点 {node.id} 需要配置查询")
             if _output_key(config, "knowledge") is None:
-                errors.append(f"knowledge node {node.id} has an invalid output_key")
+                errors.append(f"知识检索节点 {node.id} 的 output_key 无效")
         elif node.type == "deep_research":
             question = config.get("question")
             if question is not None and (
                 not isinstance(question, str) or not question.strip()
             ):
                 errors.append(
-                    f"deep_research node {node.id} question must be a non-empty string"
+                    f"深度研究节点 {node.id} 的 question 必须是非空字符串"
                 )
             if _output_key(config, "research_report") is None:
-                errors.append(f"deep_research node {node.id} has an invalid output_key")
+                errors.append(f"深度研究节点 {node.id} 的 output_key 无效")
             for key, minimum, maximum in (
                 ("max_queries", 2, 4),
                 ("max_rounds", 1, 3),
@@ -232,19 +236,19 @@ def validate_definition(definition: WorkflowDefinition) -> WorkflowValidationRes
                     or not minimum <= value <= maximum
                 ):
                     errors.append(
-                        f"deep_research node {node.id} {key} must be an integer "
-                        f"in [{minimum}, {maximum}]"
+                        f"深度研究节点 {node.id} 的 {key} 必须是 "
+                        f"[{minimum}, {maximum}] 范围内的整数"
                     )
         elif node.type == "condition":
             if not isinstance(config.get("expression"), str) or not config["expression"].strip():
-                errors.append(f"condition node {node.id} requires an expression")
+                errors.append(f"条件节点 {node.id} 需要配置表达式")
         elif node.type == "approval":
             on_reject = config.get("on_reject", "fail")
             if on_reject not in {"fail", "continue"}:
-                errors.append(f"approval node {node.id} on_reject must be 'fail' or 'continue'")
+                errors.append(f"审批节点 {node.id} 的 on_reject 必须是 'fail' 或 'continue'")
         elif node.type == "start":
             if config:
-                warnings.append(f"start node {node.id} config is ignored")
+                warnings.append(f"开始节点 {node.id} 的 config 会被忽略")
 
     if errors:
         return WorkflowValidationResult(valid=False, errors=errors, warnings=warnings)
@@ -269,7 +273,7 @@ def validate_definition(definition: WorkflowDefinition) -> WorkflowValidationRes
                     queue.append(target)
         unreachable = sorted(set(nodes) - reachable)
         if unreachable:
-            errors.append("unreachable nodes: " + ", ".join(unreachable))
+            errors.append("无法从开始节点到达的节点：" + "、".join(unreachable))
 
     # Directed cycle detection.
     color: dict[str, int] = {}
@@ -297,7 +301,7 @@ def validate_definition(definition: WorkflowDefinition) -> WorkflowValidationRes
     if starts:
         cycle = visit(starts[0].id)
         if cycle:
-            errors.append(f"workflow contains a cycle involving node {cycle}")
+            errors.append(f"工作流存在环，涉及节点 {cycle}")
 
     return WorkflowValidationResult(valid=not errors, errors=errors, warnings=warnings)
 

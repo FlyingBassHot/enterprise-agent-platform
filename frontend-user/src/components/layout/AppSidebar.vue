@@ -7,6 +7,7 @@ import {
   Expand,
   Fold,
   FolderOpened,
+  Notebook,
   Plus,
   Search,
   User,
@@ -266,6 +267,17 @@ onBeforeUnmount(() => {
       />
 
       <div class="sidebar-foot" :class="{ 'is-rail': rail }">
+        <RouterLink
+          class="foot-button"
+          :to="{ name: 'knowledge' }"
+          title="个人知识库"
+          aria-label="个人知识库"
+          @click="emit('close-mobile')"
+        >
+          <el-icon aria-hidden="true"><Notebook /></el-icon>
+          <span v-if="!rail" class="foot-text">我的知识库</span>
+        </RouterLink>
+
         <RouterLink
           class="foot-button"
           :to="{ name: 'memory' }"

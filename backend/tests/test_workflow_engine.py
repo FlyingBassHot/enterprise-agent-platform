@@ -593,7 +593,7 @@ async def test_approval_node_reject_fails(checkpointer) -> None:
 
     assert resumed.status == "failed"
     assert resumed.error is not None
-    assert "rejected" in resumed.error
+    assert "已被拒绝" in resumed.error
     assert "workflow_node_failed" in sink.types()
 
 
@@ -761,7 +761,7 @@ async def test_agent_node_rejects_high_risk_tools(checkpointer) -> None:
 
     assert result.status == "failed"
     assert result.error is not None
-    assert "require approval" in result.error
+    assert "需要审批" in result.error
     assert tools.invocations == []
 
 
@@ -858,7 +858,7 @@ async def test_agent_node_enforces_agent_required_permissions(checkpointer) -> N
         user=USER,
     )
     assert result.status == "failed"
-    assert "requires permissions" in (result.error or "")
+    assert "需要以下权限" in (result.error or "")
 
 
 async def test_agent_node_denies_tools_that_are_not_bound(checkpointer) -> None:
@@ -1170,7 +1170,7 @@ async def test_deep_research_without_results_fails_clearly(checkpointer) -> None
     )
 
     assert result.status == "failed"
-    assert result.error is not None and "search failed" in result.error
+    assert result.error is not None and "检索失败" in result.error
     assert tools.fetches == []
     assert len(model.calls) == 1
     assert "deep_research_completed" not in sink.types()

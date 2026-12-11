@@ -34,11 +34,17 @@ client.interceptors.response.use(
               ? '当前状态不允许该操作，请刷新后重试'
               : status === 413
                 ? '文件或请求超过平台限制'
-                : status === 502
-                  ? '后端服务不可用（HTTP 502），请稍后重试'
-                  : status === 504
-                    ? '后端响应超时（HTTP 504），请稍后重试'
-                    : error.message || '请求失败')
+                  : status === 502
+                    ? '后端服务不可用（HTTP 502），请稍后重试'
+                    : status === 504
+                      ? '后端响应超时（HTTP 504），请稍后重试'
+                      : status === 500
+                        ? '服务器内部错误（HTTP 500），请稍后重试'
+                        : !error.response
+                          ? error.code === 'ECONNABORTED'
+                            ? '请求超时，请稍后重试'
+                            : '网络请求失败，请检查网络连接或后端服务'
+                          : '请求失败')
 
     if (status === 401) {
       localStorage.removeItem('access_token')
@@ -52,6 +58,14 @@ client.interceptors.response.use(
     return Promise.reject(error)
   },
 )
+
+/** Runtime-safe HTTP status read for axios-like errors. */
+export function httpStatus(value: unknown): number | null {
+  if (typeof value !== 'object' || value === null || !('response' in value)) return null
+  const response = value.response
+  if (typeof response !== 'object' || response === null || !('status' in response)) return null
+  return typeof response.status === 'number' ? response.status : null
+}
 
 export function describeError(value: unknown): string {
   if (typeof value === 'object' && value !== null && 'response' in value) {
@@ -86,7 +100,7 @@ export function describeError(value: unknown): string {
         break
     }
   }
-  return value instanceof Error ? value.message : '请求失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '请求失败'
 }
 
 export default client

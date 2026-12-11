@@ -26,7 +26,7 @@ async function load() {
     html.value = await blob.text()
   } catch (err) {
     if (current === token)
-      error.value = err instanceof Error ? err.message : '文件加载失败'
+      error.value = err instanceof Error && /[\u4e00-\u9fff]/.test(err.message) ? err.message : '文件加载失败'
   } finally {
     if (current === token) loading.value = false
   }

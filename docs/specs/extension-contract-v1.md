@@ -33,7 +33,6 @@ async def handler(arguments: dict[str, Any], ctx: ToolContext) -> Any: ...
 - 契约：`input_schema` 必须是 object schema；`risk_level` ∈ low/medium/high/critical；`timeout_seconds` ≥ 1；handler 必须是 async。
 - 失败：抛 `ToolError` 子类 → 记录为 failed + 结构化错误回给模型；不得抛出未捕获异常以外的控制流。
 - 权限：`permission_scope` 由平台策略判定；handler 不得自行决定用户权限。
-- 领域包示例：`app/domain_plugins/audit`（`register()` 返回 descriptors）。
 
 ### 2.2 Verifier
 
@@ -118,7 +117,7 @@ app/domain_plugins/<name>/
 | Environment | 范围外拒绝、跨用户拒绝、读上限、prompt 注入、暂停语义 |
 | Domain Pack | 注册幂等、manifest 校验、基座未改动的端到端执行 |
 
-现有测试映射：`test_builtin_tools.py`、`test_verification.py`、`test_environments.py`、`test_audit_tool_integration.py`、`test_fault_scenarios.py`。
+现有测试映射：`test_builtin_tools.py`、`test_verification.py`、`test_environments.py`、`test_fault_scenarios.py`。
 
 ---
 

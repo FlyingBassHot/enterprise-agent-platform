@@ -1,0 +1,3 @@
+backend old=sha256:0749a6398e467174148239cab7cb34b329de41a3cffc4adc7441cd9d84918cac rollback=enterprise-agent-platform-backend:rollback-20261210-100648
+frontend old=sha256:963d66518daba0ec3b296aa8ad5b74d76744ce9d6d0f9d75f99adfa4265c6e92 rollback=enterprise-agent-platform-frontend:rollback-20261210-100648
+frontend-user old=sha256:fc518d0e033de31f88e46c0e28fbc650d44fca45acf7a3a313d41842417931c9 rollback=enterprise-agent-platform-frontend-user:rollback-20261210-100648

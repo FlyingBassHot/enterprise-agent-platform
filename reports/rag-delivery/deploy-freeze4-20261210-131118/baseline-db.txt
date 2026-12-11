@@ -1,0 +1,5 @@
+user perms: ['approvals:read']
+admin perms: ['approvals:override', 'approvals:read', 'approvals:read_all', 'approvals:write']
+pending: [('c5eb1fdf-76b7-4af3-bd5a-620e66d8d269', 'pending', 'platform_run_code')]
+executions: (157,)
+audit approval rows: (0,)

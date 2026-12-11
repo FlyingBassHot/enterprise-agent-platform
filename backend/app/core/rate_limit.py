@@ -96,7 +96,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                     headers={"Retry-After": str(retry_after)},
                     content={
                         "code": "rate_limited",
-                        "message": "Too many requests; retry later",
+                        "message": "请求过于频繁，请稍后重试",
                         "details": {"retry_after": retry_after},
                     },
                 )

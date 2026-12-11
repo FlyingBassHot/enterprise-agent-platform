@@ -417,6 +417,7 @@ _CREATE_ARTIFACT_CONTENT: dict[str, Any] = {
 def _create_artifact_descriptor() -> ToolDescriptor:
     return ToolDescriptor(
         name="create_artifact",
+        display_name="生成成果文件",
         description=(
             "生成并持久化一个真实文件（md/html/docx/pdf/xlsx/csv/json），供用户在右侧工作台预览"
             "和下载。需要独立成果文件时必须调用本工具；普通回复不要生成 .md 文件。"
@@ -478,6 +479,7 @@ def build_descriptors() -> list[ToolDescriptor]:
     return [
         ToolDescriptor(
             name="platform_current_time",
+            display_name="当前时间",
             description=(
                 "返回平台当前时间。模型自身无法获知真实时间，需要日期、星期或时间戳时"
                 "必须调用本工具。支持 IANA 时区（例如 Asia/Shanghai），默认 UTC。"
@@ -504,6 +506,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         ),
         ToolDescriptor(
             name=PLAN_TOOL_NAME,
+            display_name="任务计划",
             description=(
                 "维护本次任务的计划清单（待办列表）。任务超过一步时，先调用本工具列出步骤；"
                 "开始某步前标为 in_progress，只有确认结果后才标为 done，阻塞时标为 blocked。"
@@ -560,6 +563,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         ),
         ToolDescriptor(
             name="platform_read_artifact",
+            display_name="读取附件",
             description=(
                 "读取用户上传的附件内容。文本类附件（txt/md/csv 等）返回正文摘录；"
                 "PDF 与 Office 文档（doc/docx/xls/xlsx/ppt/pptx/odt/ods/odp/rtf 等）"
@@ -599,6 +603,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         ),
         ToolDescriptor(
             name="platform_parse_artifact",
+            display_name="解析附件",
             description=(
                 "解析当前执行环境中的用户上传附件，支持 PDF、DOCX、XLSX、TXT、MD、CSV，"
                 "返回带页码、章节、工作表或幻灯片定位的文本片段。用 section_start "
@@ -648,6 +653,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         ),
         ToolDescriptor(
             name="platform_http_request",
+            display_name="HTTP 请求",
             description=(
                 "向管理员白名单内的 HTTPS/HTTP 服务发起 GET 或 POST 请求，用于查询"
                 "外部系统数据。白名单为空时禁止出网；内网与保留地址一律拒绝；"
@@ -693,6 +699,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         ),
         ToolDescriptor(
             name="platform_list_files",
+            display_name="列出文件",
             description=(
                 "列出当前工作区根目录下的文件与子目录，并返回 writable 表示当前工作区"
                 "是否可写。path 为工作区内相对路径，省略表示根目录。"
@@ -716,6 +723,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         ),
         ToolDescriptor(
             name="platform_read_file",
+            display_name="读取文件",
             description=(
                 "读取当前工作区内一个 UTF-8 文本文件。路径必须是相对路径；"
                 "二进制文件和超过 2 MB 的文件会被拒绝。"
@@ -745,6 +753,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         ),
         ToolDescriptor(
             name="platform_write_file",
+            display_name="写入文件",
             description=(
                 "在当前工作区内创建、覆盖或追写一个 UTF-8 文本文件。路径必须是相对路径；"
                 "大文件应拆成多个小块，首块 append=false，后续块 append=true，避免单次"
@@ -772,6 +781,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         ),
         ToolDescriptor(
             name="platform_replace_in_file",
+            display_name="文件内替换",
             description=(
                 "在当前工作区内对文本文件做精确字符串替换。默认只替换第一处；"
                 "count=0 表示全部替换。只能修改当前工作区，其他工作区或非工作区"
@@ -799,6 +809,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         ),
         ToolDescriptor(
             name="platform_delete_file",
+            display_name="删除文件",
             description=(
                 "删除当前工作区内的一个文件或目录。path 必须是工作区内相对路径；"
                 "目录会递归删除其子文件和子目录。只能删除当前工作区，其他工作区"
@@ -824,6 +835,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         ),
         ToolDescriptor(
             name="platform_calculator",
+            display_name="计算器",
             description=(
                 "执行确定性的算术计算。支持数字、括号以及 + - * / // % ** 运算符；"
                 "不接受变量、函数或代码。需要精确计算时使用本工具。"
@@ -852,6 +864,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         ),
         ToolDescriptor(
             name="platform_run_code",
+            display_name="运行代码",
             description=(
                 "在平台 Docker 沙箱中运行 Python（或已配置的 Node.js）代码，"
                 "返回 stdout、stderr 与退出码。容器无网络、只读根文件系统、非 root、"
@@ -894,6 +907,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         ),
         ToolDescriptor(
             name="platform_web_search",
+            display_name="网页搜索",
             description=(
                 "通过平台配置的搜索服务检索网页，返回标题、链接和摘要。"
                 "需要最新信息或外部资料时使用；没有搜索结果或服务未配置时如实说明。"
@@ -928,6 +942,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         ),
         ToolDescriptor(
             name="platform_web_fetch",
+            display_name="网页读取",
             description=(
                 "读取公开网页并抽取标题、正文和链接，用于搜索结果的后续阅读与引用。"
                 "只允许公网地址；遇到登录墙、二进制内容或私有地址会失败。"
@@ -962,6 +977,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         ),
         ToolDescriptor(
             name="platform_browser",
+            display_name="浏览器自动化",
             description=(
                 "使用无头 Chromium 打开 http/https 页面，并按顺序执行点击、输入、"
                 "等待元素和按键操作，返回页面标题、最终 URL 与可见文本。"
@@ -1029,6 +1045,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         ),
         ToolDescriptor(
             name=SEARCH_TOOL_NAME,
+            display_name="工具检索",
             description=(
                 "在平台已启用的扩展工具中检索。需要某项外部能力但工具列表里没有时，"
                 "先用本工具查找；命中工具会在下一轮自动加入可用工具列表。"
@@ -1065,6 +1082,7 @@ def build_descriptors() -> list[ToolDescriptor]:
         _create_artifact_descriptor(),
         ToolDescriptor(
             name=CAPABILITIES_TOOL_NAME,
+            display_name="平台能力查询",
             description=(
                 "查询当前执行真实可用的平台能力、状态和限制。仅当用户询问平台是否"
                 "支持某项能力，或执行前不确定时调用；不要凭记忆判断平台能力。"

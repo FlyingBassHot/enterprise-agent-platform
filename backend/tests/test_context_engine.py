@@ -187,7 +187,7 @@ def test_mandatory_over_hard_limit_warns_and_is_not_truncated() -> None:
     assert report.input_target == 500
     assert report.mandatory_tokens > report.hard_input_limit
     assert report.remaining < 0
-    assert any("hard input limit" in warning for warning in report.warnings)
+    assert any("输入硬性上限" in warning for warning in report.warnings)
     assert injected == []
 
     bundle = ContextEngine().build(request)
@@ -208,8 +208,8 @@ def test_pinned_item_exceeding_soft_limit_is_injected() -> None:
     assert [item.id for item in injected] == ["pinned-memory"]
     assert report.injected == {"memory": 20}
     assert report.dropped == {"memory": 2}
-    assert any("soft limit" in warning for warning in report.warnings)
-    assert any("pinned" in warning for warning in report.warnings)
+    assert any("软性上限" in warning for warning in report.warnings)
+    assert any("固定项" in warning for warning in report.warnings)
 
 
 def test_source_soft_limit_drops_low_priority_items() -> None:

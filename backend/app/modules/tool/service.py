@@ -5,7 +5,7 @@ import json
 import re
 import time
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from jsonschema import Draft202012Validator
@@ -30,8 +30,8 @@ from app.core.exceptions import (
 )
 from app.core.logging import get_logger
 from app.core.policy import (
+    PolicyDecision,
     PolicyEffect,
-    allow,
     decide_tool_access,
     decide_tool_call,
 )
@@ -59,13 +59,18 @@ from app.modules.tool.repository import ToolRepository
 from app.modules.tool.schemas import (
     HttpToolConfig,
     ToolCreate,
+    ToolDenialOut,
     ToolExecutionOut,
     ToolOut,
     ToolTestResult,
     ToolUpdate,
 )
 
-GRANT_ACTIONS = {"execute", "*", "tools:execute"}
+if TYPE_CHECKING:
+    from app.modules.workspace.service import WorkspaceFacts
+
+GRANT_ACTIONS = {"execute", "*"}
+DENY_ACTIONS = {"deny"}
 
 logger = get_logger(__name__)
 
@@ -140,9 +145,15 @@ class ToolService(ToolGateway):
     async def list_tools(self, actor: UserContext) -> list[ToolOut]:
         tools = await self.repo.list_tools()
         versions = await self.repo.latest_versions()
+        grants = await self.repo.grants_for_tools([tool.id for tool in tools])
         redact = not actor.is_superuser
         return [
-            self._out(tool, versions.get(tool.id, 0), redact_config=redact)
+            self._out(
+                tool,
+                versions.get(tool.id, 0),
+                redact_config=redact,
+                denied_user_ids=self._denied_user_ids(grants.get(tool.id, [])),
+            )
             for tool in tools
         ]
 
@@ -163,7 +174,7 @@ class ToolService(ToolGateway):
         missing = [name for name in requested if name not in rows or not rows[name].enabled]
         if missing:
             raise ValidationError(
-                "Unknown or disabled tools: " + ", ".join(missing),
+                "未知或已禁用的工具：" + ", ".join(missing),
                 details={"missing": missing},
             )
         grants = await self.repo.grants_for_tools([rows[name].id for name in requested])
@@ -187,7 +198,7 @@ class ToolService(ToolGateway):
             if existing is None:
                 tool = Tool(
                     name=descriptor.name,
-                    display_name=descriptor.name,
+                    display_name=descriptor.display_name or descriptor.name,
                     description=descriptor.description,
                     version=descriptor.version,
                     source_type=ToolSourceType.NATIVE.value,
@@ -238,7 +249,7 @@ class ToolService(ToolGateway):
 
     async def create_tool(self, payload: ToolCreate, actor: UserContext) -> ToolOut:
         if await self.repo.get_by_name(payload.name) is not None:
-            raise ConflictError(f"Tool {payload.name} already exists")
+            raise ConflictError(f"工具 {payload.name} 已存在")
         if payload.source_type == ToolSourceType.HTTP.value:
             tool = self._build_http_tool(payload, actor)
         else:
@@ -274,7 +285,7 @@ class ToolService(ToolGateway):
             blocked = sorted(protected.intersection(data))
             if blocked:
                 raise ToolDefinitionError(
-                    f"Native tool security fields are code-owned: {', '.join(blocked)}"
+                    f"原生工具的安全字段由代码管理：{', '.join(blocked)}"
                 )
         if tool.source_type == ToolSourceType.MCP.value:
             # MCP tools mirror the remote server. Schemas and the discovery
@@ -283,7 +294,7 @@ class ToolService(ToolGateway):
             blocked = sorted(protected.intersection(data))
             if blocked:
                 raise ToolDefinitionError(
-                    "MCP tool schemas and config are owned by server sync: "
+                    "MCP 工具的 schema 和配置由服务端同步管理："
                     + ", ".join(blocked)
                 )
         if "config" in data:
@@ -330,11 +341,11 @@ class ToolService(ToolGateway):
     async def delete_tool(self, tool_id: str, actor: UserContext | None = None) -> None:
         tool = await self._load(tool_id)
         if tool.source_type == ToolSourceType.NATIVE.value:
-            raise ToolDefinitionError("Native tools are managed by code and cannot be deleted")
+            raise ToolDefinitionError("原生工具由代码管理，不能删除")
         if tool.source_type == ToolSourceType.MCP.value:
             raise ToolDefinitionError(
-                "MCP tools are managed by server sync; remove the tool remotely or "
-                "delete/disable the MCP server instead"
+                "MCP 工具由服务端同步管理；请在远端移除该工具，或"
+                "删除/禁用对应的 MCP 服务端"
             )
         await self.db.delete(tool)
         await self.db.commit()
@@ -345,16 +356,74 @@ class ToolService(ToolGateway):
         await self.db.commit()
         return await self._to_out(tool)
 
+    # ------------------------------------------------------------------ denials
+
+    async def list_tool_denials(self, tool_id_or_name: str) -> list[ToolDenialOut]:
+        tool = await self._load(tool_id_or_name)
+        grants = await self.repo.grants_for_tool(tool.id)
+        users = await self.repo.users_by_ids(self._denied_user_ids(grants))
+        denials = [
+            ToolDenialOut(
+                user_id=user.id,
+                username=user.username,
+                display_name=user.display_name or "",
+            )
+            for user in users.values()
+        ]
+        denials.sort(key=lambda denial: (denial.username, denial.user_id))
+        return denials
+
+    async def set_tool_denials(
+        self, tool_id_or_name: str, user_ids: Sequence[str], actor: UserContext
+    ) -> list[ToolDenialOut]:
+        """Replace the per-user blacklist; allow actions on the same row survive."""
+
+        tool = await self._load(tool_id_or_name)
+        wanted = list(dict.fromkeys(user_id for user_id in user_ids if user_id))
+        users = await self.repo.users_by_ids(wanted)
+        missing = [user_id for user_id in wanted if user_id not in users]
+        if missing:
+            raise ValidationError(
+                "未知用户 ID：" + ", ".join(missing),
+                details={"missing": missing},
+            )
+        deny_subjects = set(wanted)
+        rows = {
+            grant.subject_id: grant
+            for grant in await self.repo.grants_for_tool(tool.id)
+            if grant.subject_type == "user"
+        }
+        for subject_id, grant in rows.items():
+            current = list(grant.actions or [])
+            actions = [action for action in current if action not in DENY_ACTIONS]
+            if subject_id in deny_subjects:
+                actions.append("deny")
+            if actions == current:
+                continue
+            if actions:
+                grant.actions = actions
+            else:
+                await self.db.delete(grant)
+        for subject_id in deny_subjects - set(rows):
+            self.db.add(
+                ToolPermission(
+                    tool_id=tool.id,
+                    subject_type="user",
+                    subject_id=subject_id,
+                    actions=["deny"],
+                )
+            )
+        await self.db.commit()
+        return await self.list_tool_denials(tool.id)
+
     # ------------------------------------------------------------------ execute
 
     async def execute(
         self, invocation: ToolInvocation, user: UserContext
     ) -> ToolExecutionResult:
-        if not user.has("tools:execute"):
-            raise PermissionDeniedError("Missing permission: tools:execute")
         tool = await self.repo.get_by_name(invocation.tool_name)
         if tool is None or not tool.enabled:
-            raise NotFoundError(f"Tool {invocation.tool_name} not found or disabled")
+            raise NotFoundError(f"工具 {invocation.tool_name} 不存在或已禁用")
         return await self._run(
             tool,
             invocation.arguments,
@@ -374,9 +443,8 @@ class ToolService(ToolGateway):
     async def test_tool(
         self, tool_id_or_name: str, arguments: dict[str, Any], actor: UserContext
     ) -> ToolTestResult:
-        missing = [code for code in ("tools:write", "tools:execute") if not actor.has(code)]
-        if missing:
-            raise PermissionDeniedError(f"Missing permission: {', '.join(missing)}")
+        if not actor.has("tools:write"):
+            raise PermissionDeniedError("缺少权限：tools:write")
         tool = await self._load(tool_id_or_name)
         masked = mask_arguments(arguments, tool.sensitive_fields or [])
         decision = decide_tool_call(self._descriptor(tool), bound=True, access_allowed=True)
@@ -437,7 +505,7 @@ class ToolService(ToolGateway):
                     status=ToolExecutionStatus.FAILED.value,
                     output=None,
                     error=(
-                        "tool_call_id reused with different tool or arguments: "
+                        "tool_call_id 被不同的工具或参数复用："
                         f"{tool_call_id}"
                     ),
                     duration_ms=0,
@@ -455,14 +523,23 @@ class ToolService(ToolGateway):
                     agent_id,
                     masked,
                     ToolExecutionStatus.DENIED,
-                    access.code,
+                    self._denial_text(access),
                     None,
                     started,
                     tool_call_id=tool_call_id,
                 )
 
+        workspace: WorkspaceFacts | None = None
+        personal_workspace = False
+        if tool.name in _WORKSPACE_TOOL_NAMES:
+            workspace = await self._workspace_context(execution_id, agent_id, user)
+            personal_workspace = workspace.personal
+
         approval = decide_tool_call(
-            self._descriptor(tool), bound=True, access_allowed=True
+            self._descriptor(tool),
+            bound=True,
+            access_allowed=True,
+            personal_workspace=personal_workspace,
         )
         if not approved and approval.effect is PolicyEffect.REQUIRE_APPROVAL:
             return await self._finish(
@@ -504,6 +581,7 @@ class ToolService(ToolGateway):
                     agent_id,
                     timeout_seconds,
                     tool_call_id,
+                    workspace,
                 ),
                 timeout=timeout_seconds,
             )
@@ -511,7 +589,7 @@ class ToolService(ToolGateway):
             error = (
                 str(exc)
                 if isinstance(exc, ToolTimeoutError)
-                else f"Tool execution timed out after {timeout_seconds}s"
+                else f"工具执行在 {timeout_seconds} 秒后超时"
             )
             return await self._finish(
                 tool,
@@ -570,15 +648,14 @@ class ToolService(ToolGateway):
 
     async def _workspace_context(
         self, execution_id: str | None, agent_id: str | None, user: UserContext
-    ) -> tuple[str | None, bool]:
-        if not execution_id:
-            return None, False
-        from app.modules.workspace.service import WorkspaceService
+    ) -> WorkspaceFacts:
+        from app.modules.workspace.service import WorkspaceFacts, WorkspaceService
 
-        facts = await WorkspaceService(self.db).resolve_execution_workspace(
+        if not execution_id:
+            return WorkspaceFacts()
+        return await WorkspaceService(self.db).resolve_execution_workspace(
             user, execution_id, agent_id=agent_id
         )
-        return facts.path, facts.writable
 
     async def _search_tools(
         self,
@@ -594,11 +671,11 @@ class ToolService(ToolGateway):
 
         query = str(arguments.get("query") or "").strip()
         if not query:
-            raise ToolExecutionError("query is required")
+            raise ToolExecutionError("query 不能为空")
         try:
             limit = int(arguments.get("limit") or 5)
         except (TypeError, ValueError) as exc:
-            raise ToolExecutionError("limit must be an integer") from exc
+            raise ToolExecutionError("limit 必须是整数") from exc
         limit = max(1, min(10, limit))
 
         all_tools = await self.repo.list_tools()
@@ -641,21 +718,22 @@ class ToolService(ToolGateway):
         agent_id: str | None,
         timeout_seconds: float,
         tool_call_id: str | None = None,
+        workspace: WorkspaceFacts | None = None,
     ) -> Any:
         if tool.name == SEARCH_TOOL_NAME:
             return await self._search_tools(arguments, user)
         if tool.name == CAPABILITIES_TOOL_NAME:
             from app.modules.capability.service import CapabilityService
 
-            workspace_path, workspace_writable = await self._workspace_context(
+            facts = workspace or await self._workspace_context(
                 execution_id, agent_id, user
             )
             return await CapabilityService(self.db).query(
                 user=user,
                 execution_id=execution_id,
                 agent_id=agent_id,
-                workspace_path=workspace_path,
-                workspace_writable=workspace_writable,
+                workspace_path=facts.path,
+                workspace_writable=facts.writable,
                 category=arguments.get("category"),
                 query=arguments.get("query"),
                 include_unavailable=bool(arguments.get("include_unavailable", True)),
@@ -665,12 +743,11 @@ class ToolService(ToolGateway):
             entry = native_registry.get(tool.name)
             if entry is None:
                 raise ToolExecutionError(
-                    f"Native handler for tool {tool.name} is not registered in this process"
+                    f"工具 {tool.name} 的原生 handler 未在此进程中注册"
                 )
-            workspace_path: str | None = None
-            workspace_writable = False
+            workspace_facts: WorkspaceFacts | None = None
             if tool.name in _WORKSPACE_TOOL_NAMES:
-                workspace_path, workspace_writable = await self._workspace_context(
+                workspace_facts = workspace or await self._workspace_context(
                     execution_id, agent_id, user
                 )
             context = ToolContext(
@@ -679,8 +756,15 @@ class ToolService(ToolGateway):
                 execution_id=execution_id,
                 agent_id=agent_id,
                 tool_call_id=tool_call_id,
-                workspace_path=workspace_path,
-                workspace_writable=workspace_writable,
+                workspace_path=workspace_facts.path if workspace_facts else None,
+                workspace_writable=workspace_facts.writable if workspace_facts else False,
+                workspace_id=workspace_facts.workspace_id if workspace_facts else None,
+                workspace_personal=(
+                    workspace_facts.personal if workspace_facts else False
+                ),
+                workspace_owner_id=(
+                    workspace_facts.owner_id if workspace_facts else None
+                ),
             )
             return await entry.handler(dict(arguments), context)
         if tool.source_type == ToolSourceType.HTTP.value:
@@ -695,20 +779,20 @@ class ToolService(ToolGateway):
             server_id = config.get("server_id")
             remote_name = config.get("remote_name")
             if not isinstance(server_id, str) or not server_id:
-                raise ToolExecutionError(f"MCP tool {tool.name} has no server binding")
+                raise ToolExecutionError(f"MCP 工具 {tool.name} 没有服务端绑定")
             if not isinstance(remote_name, str) or not remote_name:
-                raise ToolExecutionError(f"MCP tool {tool.name} has no remote tool name")
+                raise ToolExecutionError(f"MCP 工具 {tool.name} 没有远端工具名")
             server = await self.db.get(MCPServer, server_id)
             if server is None:
                 raise ToolExecutionError(
-                    f"MCP server for tool {tool.name} no longer exists"
+                    f"工具 {tool.name} 对应的 MCP 服务端已不存在"
                 )
             if not server.enabled:
-                raise ToolExecutionError(f"MCP server {server.name} is disabled")
+                raise ToolExecutionError(f"MCP 服务端 {server.name} 已禁用")
             return await call_mcp_tool(
                 server, remote_name, dict(arguments), timeout_seconds
             )
-        raise ToolExecutionError(f"Unsupported tool source type: {tool.source_type}")
+        raise ToolExecutionError(f"不支持的工具来源类型：{tool.source_type}")
 
     async def _finish(
         self,
@@ -754,12 +838,17 @@ class ToolService(ToolGateway):
     def _decide_access(
         self, tool: Tool, user: UserContext, grants: Sequence[ToolPermission]
     ):
-        if user.is_superuser:
-            return allow("superuser")
+        # Administrator status never widens a tool's scope or grants: an admin
+        # running a normal Agent is subject to the same tool access rules.
         scope = list(tool.permission_scope or [])
         granted = any(
             self._grant_matches(grant, user)
             and bool(set(grant.actions or []) & GRANT_ACTIONS)
+            for grant in grants
+        )
+        denied = any(
+            self._grant_matches(grant, user)
+            and bool(set(grant.actions or []) & DENY_ACTIONS)
             for grant in grants
         )
         return decide_tool_access(
@@ -767,7 +856,16 @@ class ToolService(ToolGateway):
             required_scopes=scope,
             has_all_scopes=all(user.has(code) for code in scope),
             granted=granted,
+            denied=denied,
         )
+
+    @staticmethod
+    def _denial_text(decision: PolicyDecision) -> str:
+        # Access codes stay machine-readable; an administrator blacklist carries
+        # only a reason, which is the sole thing the caller can act on.
+        if decision.code == "tool_denied":
+            return decision.reason or decision.code
+        return decision.code
 
     @staticmethod
     def _grant_matches(grant: ToolPermission, user: UserContext) -> bool:
@@ -777,9 +875,20 @@ class ToolService(ToolGateway):
             return grant.subject_id in user.roles
         return False
 
+    @staticmethod
+    def _denied_user_ids(grants: Sequence[ToolPermission]) -> list[str]:
+        return sorted(
+            {
+                grant.subject_id
+                for grant in grants
+                if grant.subject_type == "user"
+                and set(grant.actions or []) & DENY_ACTIONS
+            }
+        )
+
     def _validate_arguments(self, tool: Tool, arguments: dict[str, Any]) -> str | None:
         if not isinstance(arguments, dict):
-            return "Invalid arguments: expected a JSON object"
+            return "无效参数：需要 JSON 对象"
         if "_raw" in arguments:
             raw = str(arguments.get("_raw") or "")
             return (
@@ -798,7 +907,7 @@ class ToolService(ToolGateway):
             return None
         error = errors[0]
         location = ".".join(str(part) for part in error.absolute_path) or "<root>"
-        return f"Invalid arguments at {location}: {error.message}"
+        return f"参数无效（位置 {location}）：{error.message}"
 
     @staticmethod
     def _error_text(exc: Exception) -> str:
@@ -849,12 +958,12 @@ class ToolService(ToolGateway):
         entry = native_registry.get(payload.name)
         if entry is None:
             raise ToolDefinitionError(
-                f"Native tool '{payload.name}' is not registered in this process"
+                f"原生工具 '{payload.name}' 未在此进程中注册"
             )
         descriptor = entry.descriptor
         return Tool(
             name=descriptor.name,
-            display_name=payload.display_name or descriptor.name,
+            display_name=payload.display_name or descriptor.display_name or descriptor.name,
             description=payload.description or descriptor.description,
             version=descriptor.version,
             source_type=ToolSourceType.NATIVE.value,
@@ -884,7 +993,7 @@ class ToolService(ToolGateway):
 
     def _build_http_tool(self, payload: ToolCreate, actor: UserContext) -> Tool:
         if payload.config is None:  # pragma: no cover - schema guarantees this
-            raise ToolDefinitionError("HTTP tools require a config")
+            raise ToolDefinitionError("HTTP 工具需要配置")
         return Tool(
             name=payload.name,
             display_name=payload.display_name or payload.name,
@@ -915,8 +1024,11 @@ class ToolService(ToolGateway):
         tool.permission_scope = list(descriptor.permission_scope)
         tool.requires_approval = descriptor.requires_approval
         tool.version = descriptor.version
-        if not tool.display_name:
-            tool.display_name = descriptor.name
+        # Backfill rows synced before descriptors carried a display name; an
+        # operator-customized label (different from both name and old default)
+        # is preserved.
+        if not tool.display_name or tool.display_name == tool.name:
+            tool.display_name = descriptor.display_name or tool.name
 
     @staticmethod
     def _row_snapshot(tool: Tool) -> dict[str, Any]:
@@ -956,16 +1068,26 @@ class ToolService(ToolGateway):
         if tool is None:
             tool = await self.repo.get_by_name(tool_id_or_name)
         if tool is None:
-            raise NotFoundError(f"Tool {tool_id_or_name} not found")
+            raise NotFoundError(f"工具 {tool_id_or_name} 不存在")
         return tool
 
     async def _to_out(self, tool: Tool, *, redact_config: bool = False) -> ToolOut:
         latest = await self.repo.latest_version(tool.id)
-        return self._out(tool, latest.version if latest else 0, redact_config=redact_config)
+        grants = await self.repo.grants_for_tool(tool.id)
+        return self._out(
+            tool,
+            latest.version if latest else 0,
+            redact_config=redact_config,
+            denied_user_ids=self._denied_user_ids(grants),
+        )
 
     @staticmethod
     def _out(
-        tool: Tool, current_version: int, *, redact_config: bool = False
+        tool: Tool,
+        current_version: int,
+        *,
+        redact_config: bool = False,
+        denied_user_ids: Sequence[str] = (),
     ) -> ToolOut:
         return ToolOut(
             id=tool.id,
@@ -988,6 +1110,7 @@ class ToolService(ToolGateway):
             created_by=tool.created_by,
             created_at=tool.created_at,
             updated_at=tool.updated_at,
+            denied_user_ids=list(denied_user_ids),
         )
 
     @staticmethod

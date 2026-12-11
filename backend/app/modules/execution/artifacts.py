@@ -1,13 +1,12 @@
 """Artifact upload/read service.
 
 Uploads are validated and stored through the local storage backend; access is
-owner/superuser/resource-grant based so tools can fetch files on behalf of the
-executing user.
+owner/resource-grant based so tools can fetch files on behalf of the
+executing user; administrator status never bypasses the owner.
 """
 
 from __future__ import annotations
 
-import hashlib
 import mimetypes
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +26,8 @@ from app.core.exceptions import (
 from app.core.ids import new_id
 from app.infrastructure.database.session import get_session_factory
 from app.infrastructure.storage.local import LocalFileStorage, get_storage
+from app.infrastructure.storage.validation import validate_upload
+from app.modules.execution.artifact_ingestion_models import ArtifactIngestion
 from app.modules.execution.artifact_manager import (
     download_url,
     preview_url,
@@ -36,6 +37,13 @@ from app.modules.execution.artifact_manager import (
 from app.modules.execution.models import Artifact
 from app.modules.execution.repository import ExecutionRepository
 from app.modules.execution.schemas import ArtifactOut
+from app.modules.knowledge.ingestion_artifacts import (
+    ArtifactKnowledgeIngestor,
+    artifact_ingestion_summary,
+    auto_ingest_for_user,
+    ingestion_payload,
+)
+from app.modules.knowledge.storage_service import UserObjectStore
 from app.modules.permission.service import PermissionService
 
 ALLOWED_EXTENSIONS = {
@@ -67,11 +75,20 @@ _CHUNK_SIZE = 1024 * 1024
 
 
 class ArtifactService:
-    def __init__(self, db: AsyncSession, storage: LocalFileStorage | None = None) -> None:
+    def __init__(
+        self,
+        db: AsyncSession,
+        storage: LocalFileStorage | None = None,
+        *,
+        embeddings: object | None = None,
+        vision: object | None = None,
+    ) -> None:
         self.db = db
         self.repo = ExecutionRepository(db)
         self.storage = storage or get_storage()
         self.permissions = PermissionService(db)
+        self.embeddings = embeddings
+        self.vision = vision
 
     async def save(
         self,
@@ -79,15 +96,17 @@ class ArtifactService:
         upload: UploadFile,
         *,
         conversation_id: str | None = None,
+        ingest: bool | None = None,
+        knowledge_base_id: str | None = None,
     ) -> ArtifactOut:
         filename = (upload.filename or "").strip()
         if not filename:
-            raise ValidationError("A file name is required")
+            raise ValidationError("文件名不能为空")
         extension = Path(filename).suffix.lower()
         if extension not in ALLOWED_EXTENSIONS:
             raise ValidationError(
-                f"Unsupported file type '{extension or 'unknown'}'; "
-                f"allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}"
+                f"不支持的文件类型 '{extension or '未知'}'；"
+                f"允许的类型：{', '.join(sorted(ALLOWED_EXTENSIONS))}"
             )
         settings = get_settings()
         max_bytes = settings.max_upload_mb * 1024 * 1024
@@ -99,7 +118,7 @@ class ArtifactService:
                 break
             total += len(chunk)
             if total > max_bytes:
-                raise ValidationError(f"File exceeds the {settings.max_upload_mb} MB limit")
+                raise ValidationError(f"文件超过 {settings.max_upload_mb} MB 限制")
             chunks.append(chunk)
         current_usage = await self.repo.sum_artifact_size(actor.user_id)
         quota_bytes = await storage_limit_bytes(
@@ -107,41 +126,67 @@ class ArtifactService:
         )
         if quota_bytes and current_usage + total > quota_bytes:
             raise PayloadTooLargeError(
-                "Artifact storage quota exceeded "
-                f"({quota_mb_label(quota_bytes)} MB)"
+                f"产物存储配额已超出（{quota_mb_label(quota_bytes)} MB）"
             )
         data = b"".join(chunks)
+        validated = validate_upload(
+            filename,
+            data,
+            upload.content_type,
+            max_bytes=max_bytes,
+        )
 
         if conversation_id:
             conversation = await self.repo.get_conversation(conversation_id)
             if conversation is None:
-                raise NotFoundError("Conversation not found")
-            if not actor.is_superuser and conversation.user_id != actor.user_id:
-                raise PermissionDeniedError("No access to this conversation")
+                raise NotFoundError("会话不存在")
+            if conversation.user_id != actor.user_id:
+                await self.permissions.require_resource_access(
+                    actor,
+                    resource_type="conversation",
+                    resource_id=conversation.id,
+                    action="write",
+                    owner_id=conversation.user_id,
+                )
 
         artifact_id = new_id()
-        storage_key = f"artifacts/{artifact_id}{extension}"
-        content_type = (
+        content_type = validated.content_type or (
             mimetypes.guess_type(filename)[0] or "application/octet-stream"
         )
-        stored = await self.storage.put(storage_key, data, content_type)
+        blob = await UserObjectStore(self.db, self.storage).store(
+            owner_id=actor.user_id,
+            data=data,
+            filename=filename,
+            content_type=content_type,
+        )
         artifact = Artifact(
             id=artifact_id,
             owner_id=actor.user_id,
-            filename=filename,
+            filename=validated.filename,
             content_type=content_type,
-            size=stored.size,
-            storage_key=storage_key,
+            size=blob.object.size,
+            storage_key=blob.object.storage_key,
             conversation_id=conversation_id,
             format=extension.lstrip("."),
             status="ready",
             version=1,
-            checksum=hashlib.sha256(data).hexdigest(),
+            checksum=blob.object.sha256,
             tenant_id=actor.tenant_id or "default",
         )
         await self.repo.create_artifact(artifact)
+        should_ingest = (
+            ingest if ingest is not None else await auto_ingest_for_user(self.db, actor.user_id)
+        )
+        link: ArtifactIngestion | None = None
+        if should_ingest:
+            link = await ArtifactKnowledgeIngestor(
+                self.db,
+                storage=self.storage,
+                embeddings=self.embeddings,
+                vision=self.vision,
+            ).ingest_artifact(actor, artifact, knowledge_base_id=knowledge_base_id)
         await self.db.commit()
-        return to_out(artifact)
+        return self._out(artifact, link)
 
     async def create_version(
         self, actor: UserContext, artifact_id: str, content: str
@@ -155,34 +200,37 @@ class ArtifactService:
         editable = {"html", "md", "markdown", "txt", "svg", "json", "xml", "yaml", "yml", "csv"}
         if artifact_format not in editable:
             raise ValidationError(
-                f"{artifact_format or 'this format'} artifacts cannot be edited inline"
+                f"{artifact_format or '该格式'} 产物不支持内联编辑"
             )
         data = content.encode("utf-8")
         settings = get_settings()
         if len(data) > settings.max_upload_mb * 1024 * 1024:
-            raise PayloadTooLargeError("Edited content exceeds the upload limit")
+            raise PayloadTooLargeError("编辑后的内容超过上传限制")
         current_usage = await self.repo.sum_artifact_size(previous.owner_id)
         quota_bytes = await storage_limit_bytes(self.db, previous.owner_id, settings=settings)
         if quota_bytes and current_usage + len(data) > quota_bytes:
-            raise PayloadTooLargeError("Artifact storage quota exceeded")
+            raise PayloadTooLargeError("产物存储配额已超出")
         new_artifact_id = new_id()
-        extension = Path(previous.storage_key).suffix or Path(previous.filename).suffix
-        storage_key = f"artifacts/{new_artifact_id}{extension}"
-        stored = await self.storage.put(storage_key, data, previous.content_type)
+        blob = await UserObjectStore(self.db, self.storage).store(
+            owner_id=previous.owner_id,
+            data=data,
+            filename=previous.filename,
+            content_type=previous.content_type,
+        )
         artifact = Artifact(
             id=new_artifact_id,
             owner_id=previous.owner_id,
             filename=previous.filename,
             content_type=previous.content_type,
-            size=stored.size,
-            storage_key=storage_key,
+            size=blob.object.size,
+            storage_key=blob.object.storage_key,
             conversation_id=previous.conversation_id,
             format=previous.format,
             status="ready",
             version=previous.version + 1,
             execution_id=previous.execution_id,
             message_id=previous.message_id,
-            checksum=hashlib.sha256(data).hexdigest(),
+            checksum=blob.object.sha256,
             tenant_id=previous.tenant_id,
             agent_id=previous.agent_id,
         )
@@ -190,8 +238,43 @@ class ArtifactService:
         await self.db.commit()
         return to_out(artifact)
 
+    def _out(self, artifact: Artifact, link: ArtifactIngestion | None) -> ArtifactOut:
+        return to_out(artifact).model_copy(update=ingestion_payload(link))
+
+    async def ingest_existing(
+        self,
+        actor: UserContext,
+        artifact_id: str,
+        *,
+        knowledge_base_id: str | None = None,
+    ) -> ArtifactOut:
+        """Add an already-saved attachment to the personal library (idempotent)."""
+
+        artifact = await self._load(actor, artifact_id)
+        if artifact.owner_id != actor.user_id:
+            raise PermissionDeniedError("仅附件所有者可执行入库")
+        self._require_ready(artifact)
+        link = await ArtifactKnowledgeIngestor(
+            self.db,
+            storage=self.storage,
+            embeddings=self.embeddings,
+            vision=self.vision,
+        ).ingest_artifact(actor, artifact, knowledge_base_id=knowledge_base_id)
+        await self.db.commit()
+        return self._out(artifact, link)
+
+    async def ingestion_status(self, actor: UserContext, artifact_id: str) -> ArtifactOut:
+        artifact = await self._load(actor, artifact_id)
+        link = await artifact_ingestion_summary(self.db, artifact.id)
+        if link is not None and link.status in {"pending", "parsing", "indexing"}:
+            link = await ArtifactKnowledgeIngestor(
+                self.db, storage=self.storage
+            ).refresh_status(link)
+            await self.db.commit()
+        return self._out(artifact, link)
+
     async def _require_write(self, actor: UserContext, artifact: Artifact) -> None:
-        if actor.is_superuser or artifact.owner_id == actor.user_id:
+        if artifact.owner_id == actor.user_id:
             return
         await self.permissions.require_resource_access(
             actor,
@@ -204,12 +287,12 @@ class ArtifactService:
     async def _load(self, actor: UserContext, artifact_id: str) -> Artifact:
         artifact = await self.repo.get_artifact(artifact_id)
         if artifact is None:
-            raise NotFoundError(f"Artifact {artifact_id} not found")
+            raise NotFoundError(f"产物 {artifact_id} 不存在")
         await self._require_read(actor, artifact)
         return artifact
 
     async def _require_read(self, actor: UserContext, artifact: Artifact) -> None:
-        if actor.is_superuser or artifact.owner_id == actor.user_id:
+        if artifact.owner_id == actor.user_id:
             return
         try:
             await self.permissions.require_resource_access(
@@ -221,28 +304,35 @@ class ArtifactService:
             )
         except PermissionDeniedError:
             raise PermissionDeniedError(
-                f"No read access to artifact {artifact.id}"
+                f"没有产物 {artifact.id} 的读取权限"
             ) from None
 
     @staticmethod
     def _require_ready(artifact: Artifact) -> None:
         if artifact.status != "ready":
             raise ConflictError(
-                f"Artifact {artifact.id} is {artifact.status}; content is not available"
+                f"产物 {artifact.id} 处于 {artifact.status} 状态；内容不可用"
             )
 
     async def get_meta(self, actor: UserContext, artifact_id: str) -> ArtifactOut:
         artifact = await self._load(actor, artifact_id)
-        return to_out(artifact)
+        link = await artifact_ingestion_summary(self.db, artifact.id)
+        return self._out(artifact, link)
 
     async def list_for_conversation(
         self, actor: UserContext, conversation_id: str
     ) -> list[ArtifactOut]:
         conversation = await self.repo.get_conversation(conversation_id)
         if conversation is None:
-            raise NotFoundError("Conversation not found")
-        if not actor.is_superuser and conversation.user_id != actor.user_id:
-            raise PermissionDeniedError("No access to this conversation")
+            raise NotFoundError("会话不存在")
+        if conversation.user_id != actor.user_id:
+            await self.permissions.require_resource_access(
+                actor,
+                resource_type="conversation",
+                resource_id=conversation.id,
+                action="read",
+                owner_id=conversation.user_id,
+            )
         rows = await self.repo.list_conversation_artifacts(conversation_id)
         return [to_out(row) for row in rows]
 
@@ -260,9 +350,9 @@ class ArtifactService:
         try:
             path.relative_to(root)
         except ValueError:
-            raise NotFoundError(f"Artifact {artifact_id} content is missing") from None
+            raise NotFoundError(f"产物 {artifact_id} 的内容缺失") from None
         if not path.is_file():
-            raise NotFoundError(f"Artifact {artifact_id} content is missing")
+            raise NotFoundError(f"产物 {artifact_id} 的内容缺失")
         return to_out(artifact), path
 
     async def info_for_tool(self, artifact_id: str, actor: UserContext) -> ArtifactInfo:

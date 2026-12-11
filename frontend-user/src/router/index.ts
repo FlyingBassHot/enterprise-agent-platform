@@ -28,6 +28,12 @@ const router = createRouter({
           meta: { title: '文件' },
         },
         {
+          path: 'knowledge',
+          name: 'knowledge',
+          component: () => import('@own/views/KnowledgeView.vue'),
+          meta: { title: '我的知识库' },
+        },
+        {
           path: 'memory',
           name: 'memory',
           component: () => import('@own/views/MemoryView.vue'),

@@ -1,0 +1,3 @@
+# rollback-20261210-131634 alias -> nearest existing image (current running image not present in store)
+enterprise-agent-platform-backend:rollback-20261210-131634	a429800ac29f	2026-12-10 10:13:42 +0800 CST
+enterprise-agent-platform-frontend-user:rollback-20261210-131634	fc518d0e033d	2026-12-09 11:46:30 +0800 CST

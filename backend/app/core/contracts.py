@@ -207,15 +207,17 @@ class UserContext(BaseModel):
     username: str
     display_name: str = ""
     is_superuser: bool = False
+    # Exactly one of "admin" or "user"; kept as a list for consumers that
+    # still read the role collection.
     roles: list[str] = Field(default_factory=list)
     permissions: set[str] = Field(default_factory=set)
-    role: str = "user"
+    role: Literal["admin", "user"] = "user"
     storage_quota_bytes: int | None = None
     department_id: str | None = None
     tenant_id: str = "default"
 
     def has(self, permission: str) -> bool:
-        return self.is_superuser or permission in self.permissions or "*" in self.permissions
+        return permission in self.permissions or "*" in self.permissions
 
 
 # ---------------------------------------------------------------------------
@@ -284,6 +286,24 @@ class AgentLoader(Protocol):
     async def load_published(self, agent_id: str) -> AgentSnapshot: ...
 
 
+def apply_model_override(
+    snapshot: AgentSnapshot, model_config_id: object
+) -> AgentSnapshot:
+    """Return a runtime copy with this execution's model binding applied.
+
+    The published AgentVersion snapshot is immutable; only the in-memory copy
+    handed to the runtime (and capabilities resolved for that execution) uses
+    the per-execution model selection.
+    """
+
+    if not isinstance(model_config_id, str) or not model_config_id:
+        return snapshot
+    if snapshot.model.config_id == model_config_id:
+        return snapshot
+    model = snapshot.model.model_copy(update={"config_id": model_config_id})
+    return snapshot.model_copy(update={"model": model})
+
+
 # ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
@@ -291,6 +311,9 @@ class AgentLoader(Protocol):
 
 class ToolDescriptor(BaseModel):
     name: str
+    # Human-facing label (usually Chinese). ``name`` stays the machine identifier
+    # that the model emits in tool calls, so it is never translated.
+    display_name: str = ""
     description: str = ""
     input_schema: dict[str, Any] = Field(default_factory=dict)
     output_schema: dict[str, Any] = Field(default_factory=dict)
@@ -327,6 +350,9 @@ class ToolContext(BaseModel):
     tool_call_id: str | None = None
     workspace_path: str | None = None
     workspace_writable: bool = False
+    workspace_id: str | None = None
+    workspace_personal: bool = False
+    workspace_owner_id: str | None = None
 
 
 class ArtifactInfo(BaseModel):

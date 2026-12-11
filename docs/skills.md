@@ -5,9 +5,7 @@
 ## 目录结构
 
 ```
-builtin_skills/                              # 随代码发布的种子包（只读）
-└── bank_transaction_audit/SKILL.md
-
+builtin_skills/                              # 可选：随代码发布的种子包（只读）
 <skill_root>/                                # 唯一运行时管理根；Docker 内 /data/skills
 ├── builtin/<scope>/<skill-id>/v<version>/   # 内置种子，启动时幂等注册
 ├── imported/<scope>/<skill-id>/v<version>/  # 本地/压缩包/GitHub 导入

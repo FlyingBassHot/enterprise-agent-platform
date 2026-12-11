@@ -1,0 +1,5 @@
+c23cb687c17bd1bdab3c4f31c01fbbdd0c4e44491026e39d7fadd9fc5e51bea2  backend/app/modules/execution/service.py
+35509f12478e71df6d659a661016e32db7a905c0b5dbf94bd72da734a463663f  backend/app/modules/permission/service.py
+db8f479247ee6d2c31441c54d60093eb603a432bf5dfc4d2d231ae8883712dfb  backend/tests/test_approvals.py
+9688c3601a9a4e653578970d8e539b32e314d54b7639487c59bcc28e8ae89df2  frontend-user/src/views/ChatView.vue
+098afa3d4cb50d2052a88a488238cad68fb57feb2941874fe41ae050ee85be13  frontend-user/src/api/approvals.ts

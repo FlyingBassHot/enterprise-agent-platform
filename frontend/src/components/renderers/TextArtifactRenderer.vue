@@ -21,7 +21,7 @@ async function load() {
     if (controller === current) text.value = await blob.text()
   } catch (err) {
     if (controller === current && !current.signal.aborted) {
-      error.value = err instanceof Error ? err.message : String(err)
+      error.value = err instanceof Error && /[\u4e00-\u9fff]/.test(err.message) ? err.message : '文本加载失败'
     }
   } finally {
     if (controller === current) loading.value = false

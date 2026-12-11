@@ -32,7 +32,7 @@ function describeError(value: unknown): string {
     const response = (value as { response?: { data?: { message?: string } } }).response
     if (response?.data?.message) return response.data.message
   }
-  return value instanceof Error ? value.message : '运行失败'
+  return value instanceof Error && /[\u4e00-\u9fff]/.test(value.message) ? value.message : '运行失败'
 }
 
 async function run() {
@@ -59,10 +59,10 @@ async function run() {
     <div class="canvas-head">
       <div class="canvas-title">
         <span class="canvas-mark">C</span>
-        <span>Canvas</span>
+        <span>画布</span>
         <span class="canvas-sub">代码画布</span>
       </div>
-      <el-button link :icon="Close" title="关闭 Canvas" @click="emit('close')" />
+      <el-button link :icon="Close" title="关闭画布" @click="emit('close')" />
     </div>
 
     <div class="canvas-tabs">
@@ -72,7 +72,7 @@ async function run() {
         :class="{ active: activeTab === 'code' }"
         @click="activeTab = 'code'"
       >
-        Code
+        代码
       </button>
       <button
         type="button"
@@ -80,7 +80,7 @@ async function run() {
         :class="{ active: activeTab === 'preview' }"
         @click="activeTab = 'preview'"
       >
-        Preview
+        预览
       </button>
     </div>
 
@@ -98,7 +98,7 @@ async function run() {
           :disabled="!canRun"
           @click="run"
         >
-          Run
+          运行
         </el-button>
       </div>
 
@@ -113,7 +113,7 @@ async function run() {
 
       <div class="output-card">
         <div class="output-head">
-          <span>Output</span>
+          <span>输出</span>
           <span v-if="result" class="output-meta">
             exit {{ result.exit_code }} · {{ result.duration_ms }}ms
           </span>
@@ -124,9 +124,9 @@ async function run() {
           <pre v-if="result.stderr" class="output-stderr">{{ result.stderr }}</pre>
           <div v-if="!result.stdout && !result.stderr" class="output-empty">（无输出）</div>
           <div v-if="result.timed_out || result.truncated" class="output-flags">
-            <el-tag v-if="result.timed_out" type="warning" size="small">Timed out</el-tag>
+            <el-tag v-if="result.timed_out" type="warning" size="small">已超时</el-tag>
             <el-tag v-if="result.truncated" type="info" size="small">
-              Output truncated
+              输出已截断
             </el-tag>
           </div>
         </template>
@@ -136,11 +136,11 @@ async function run() {
 
     <div v-if="activeTab === 'preview'" class="canvas-body preview-body">
       <div class="preview-note">
-        Code 中的内容作为 HTML 在隔离 iframe 中渲染（sandbox="allow-scripts"，不启用同源权限）。
+        代码中的内容作为 HTML 在隔离 iframe 中渲染（sandbox="allow-scripts"，不启用同源权限）。
       </div>
       <iframe
         class="preview-frame"
-        title="Canvas HTML preview"
+        title="画布 HTML 预览"
         sandbox="allow-scripts"
         :srcdoc="code"
       />

@@ -114,13 +114,13 @@ class AgentMetricsService:
         if actor.is_superuser:
             agent = await AgentRepository(self.db).get_agent(agent_id)
             if agent is None:
-                raise NotFoundError("Agent not found")
+                raise NotFoundError("Agent 不存在")
             return agent
         try:
             agent, _ = await AgentService(self.db).load_usable_agent(agent_id, actor)
         except Exception as exc:  # noqa: BLE001 - do not leak unpublished/invalid agents
             # Do not leak whether an agent exists but is unpublished.
-            raise NotFoundError("Agent not found") from exc
+            raise NotFoundError("Agent 不存在") from exc
         return agent
 
 
