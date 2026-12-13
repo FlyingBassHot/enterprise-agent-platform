@@ -7,6 +7,7 @@ export interface UserProfile {
   avatar?: string | null
   role?: string | null
   roles?: string[] | null
+  permissions?: string[] | null
   status?: string | null
   storage_quota_bytes?: number | null
   storage_quota?: number | null

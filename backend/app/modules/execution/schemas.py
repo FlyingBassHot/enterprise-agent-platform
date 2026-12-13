@@ -177,6 +177,7 @@ class ApprovalOut(_ORMModel):
     tool_call_id: str | None = None
     tool_name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
+    payload: dict[str, Any] = Field(default_factory=dict)
     status: str
     requested_at: datetime
     resolved_at: datetime | None = None
