@@ -406,6 +406,11 @@ def to_out(artifact: Artifact) -> ArtifactOut:
             "mime_type": artifact.content_type,
             "preview_url": preview_url(artifact.id),
             "download_url": download_url(artifact.id),
+            "origin": (
+                "generated"
+                if artifact.tool_call_id or artifact.agent_id
+                else "uploaded"
+            ),
         }
     )
 

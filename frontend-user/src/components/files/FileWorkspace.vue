@@ -6,6 +6,7 @@ import { Menu } from '@element-plus/icons-vue'
 import { describeError } from '@own/api/client'
 import { directoriesApi, storageApi } from '@own/api/user'
 import { useFilesStore } from '@own/stores/files'
+import type { PreviewSibling } from '@shared/components/preview/types'
 import QuotaBar from '@own/components/QuotaBar.vue'
 import FileBreadcrumb from './FileBreadcrumb.vue'
 import FileContextMenu from './FileContextMenu.vue'
@@ -219,10 +220,22 @@ function goUp() {
   navigate(parent || base)
 }
 
+const previewSiblings = computed<PreviewSibling[]>(() =>
+  visibleEntries.value
+    .filter((entry) => entry.type === 'file')
+    .map((entry) => ({ id: entry.path, label: entry.name })),
+)
+
 function openPreview(entry: UserFileEntry) {
   selectedPath.value = entry.path
   previewFile.value = entry
   previewOwnerId.value = activeSpace.value.ownerId
+}
+
+function selectPreview(id: string) {
+  const entry = visibleEntries.value.find((item) => item.type === 'file' && item.path === id)
+  if (!entry) return
+  openPreview(entry)
 }
 
 function openEntry(entry: UserFileEntry) {
@@ -505,7 +518,15 @@ onMounted(async () => {
             />
 
             <aside v-if="previewFile && !shareGap" class="ws-preview">
-              <FilePreview :file="previewFile" :owner-id="previewOwnerId" fill>
+              <FilePreview
+                :file="previewFile"
+                :owner-id="previewOwnerId"
+                :siblings="previewSiblings"
+                :active-id="previewFile.path"
+                fill
+                @select="selectPreview"
+                @close="previewFile = null"
+              >
                 <template #actions>
                   <el-button size="small" text @click="previewFile = null">返回文件</el-button>
                 </template>

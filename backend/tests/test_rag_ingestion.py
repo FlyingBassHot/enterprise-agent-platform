@@ -748,6 +748,9 @@ async def test_vision_falls_back_to_ocr(monkeypatch) -> None:
     )
     assert parsed.text == "ocr text"
     assert parsed.metadata["parser"] == "png"
+    assert parsed.metadata["parser_fallback"] == "ocr"
+    assert parsed.metadata["vision_failed"] is True
+    assert "vision provider down" in parsed.metadata["vision_error"]
 
 
 async def test_worker_ingestor_uses_explicit_vision_role(

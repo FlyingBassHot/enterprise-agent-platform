@@ -234,7 +234,7 @@ function getManagerTarget() {
   return { ownerId: target.value.ownerId, path: target.value.path }
 }
 
-defineExpose({ getManagerTarget })
+defineExpose({ getManagerTarget, refresh })
 
 onMounted(() => {
   void loadShared()

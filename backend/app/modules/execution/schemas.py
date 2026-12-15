@@ -270,6 +270,8 @@ class ArtifactOut(_ORMModel):
     knowledge_document_id: str | None = None
     knowledge_base_id: str | None = None
     ingestion_error: str = ""
+    # "generated" for tool-generated artifacts, "uploaded" for user attachments.
+    origin: str = "uploaded"
     created_at: datetime
 
 

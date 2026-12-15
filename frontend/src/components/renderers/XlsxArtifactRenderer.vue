@@ -1,12 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as XLSX from 'xlsx'
-import { artifactsApi } from '@/api/platform'
-import type { ArtifactInfo } from '@/types/api'
+import type { PreviewRenderProps } from '../preview/types'
 
-const props = defineProps<{ artifact: ArtifactInfo }>()
-const loading = ref(false)
+const props = defineProps<PreviewRenderProps>()
 const error = ref('')
+const loaded = ref(false)
 const sheetNames = ref<string[]>([])
 const activeSheet = ref('')
 const rows = ref<unknown[][]>([])
@@ -16,7 +15,6 @@ const truncated = ref(false)
 const scrollBox = ref<HTMLElement | null>(null)
 let workbook: XLSX.WorkBook | null = null
 let token = 0
-let controller: AbortController | null = null
 let observer: ResizeObserver | null = null
 
 const ROW_HEIGHT = 26
@@ -53,6 +51,14 @@ function cellText(value: unknown): string {
   return String(value)
 }
 
+function isCsv(): boolean {
+  const format = (props.format || '').toLowerCase()
+  const raw = (props.rawFormat || '').trim().toLowerCase()
+  if (format === 'csv' || raw === 'csv') return true
+  const name = (props.filename || '').trim().toLowerCase()
+  return name.endsWith('.csv')
+}
+
 function activateSheet(name: string) {
   activeSheet.value = name
   scrollTop.value = 0
@@ -85,12 +91,10 @@ function onScroll() {
   scrollTop.value = scrollBox.value?.scrollTop || 0
 }
 
-async function load() {
+async function parse(blob: Blob) {
   const current = ++token
-  controller?.abort()
-  controller = new AbortController()
-  loading.value = true
   error.value = ''
+  loaded.value = false
   rows.value = []
   sheetNames.value = []
   activeSheet.value = ''
@@ -98,20 +102,29 @@ async function load() {
   scrollTop.value = 0
   workbook = null
   try {
-    const blob = await artifactsApi.preview(props.artifact.id, controller.signal)
-    if (current !== token) return
     const buffer = await blob.arrayBuffer()
-    workbook = XLSX.read(buffer, { type: 'array', cellDates: true, dense: false })
     if (current !== token) return
-    sheetNames.value = workbook.SheetNames
+    let parsed: XLSX.WorkBook
+    if (isCsv()) {
+      // Decode explicitly so non-ASCII sheet text (e.g. Chinese) is not garbled.
+      const text = new TextDecoder('utf-8').decode(buffer)
+      parsed = XLSX.read(text, { type: 'string', cellDates: true, dense: false })
+    } else {
+      parsed = XLSX.read(buffer, { type: 'array', cellDates: true, dense: false })
+    }
+    if (current !== token) return
+    workbook = parsed
+    sheetNames.value = parsed.SheetNames
     if (sheetNames.value.length) activateSheet(sheetNames.value[0] as string)
+    loaded.value = true
     await nextTick()
     if (current === token) measure()
   } catch (err) {
-    if (current === token)
-      error.value = err instanceof Error && /[\u4e00-\u9fff]/.test(err.message) ? err.message : '表格加载失败'
-  } finally {
-    if (current === token) loading.value = false
+    if (current === token) {
+      error.value = err instanceof Error && /[\u4e00-\u9fff]/.test(err.message)
+        ? err.message
+        : '表格加载失败'
+    }
   }
 }
 
@@ -119,11 +132,7 @@ function measure() {
   viewportHeight.value = scrollBox.value?.clientHeight || 500
 }
 
-watch(
-  () => [props.artifact.id, props.artifact.version] as const,
-  () => void load(),
-  { immediate: true },
-)
+watch(() => props.blob, (blob) => void parse(blob), { immediate: true })
 
 onMounted(() => {
   measure()
@@ -136,8 +145,6 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   token += 1
-  controller?.abort()
-  controller = null
   workbook = null
   observer?.disconnect()
   observer = null
@@ -162,7 +169,7 @@ onBeforeUnmount(() => {
       仅预览前 {{ MAX_ROWS }} 行 / {{ MAX_COLUMNS }} 列，完整内容请下载原文件。
     </div>
     <div v-if="error" class="renderer-error">{{ error }}</div>
-    <div v-loading="loading" class="sheet-scroll" ref="scrollBox" @scroll="onScroll">
+    <div v-else class="sheet-scroll" ref="scrollBox" @scroll="onScroll">
       <table v-if="rows.length" class="sheet-table">
         <colgroup>
           <col v-for="index in columns" :key="index" />
@@ -185,7 +192,7 @@ onBeforeUnmount(() => {
           </tr>
         </tbody>
       </table>
-      <div v-else-if="!loading && !error" class="empty-sheet">工作表为空</div>
+      <div v-else-if="loaded" class="empty-sheet">工作表为空</div>
     </div>
   </div>
 </template>
@@ -196,7 +203,8 @@ onBeforeUnmount(() => {
   flex-direction: column;
   height: 100%;
   min-height: 200px;
-  background: #fff;
+  background: var(--app-surface, #fff);
+  color: var(--app-text, #152436);
 }
 
 .sheet-tabs {
@@ -204,8 +212,8 @@ onBeforeUnmount(() => {
   gap: 3px;
   overflow-x: auto;
   padding: 5px 8px;
-  border-bottom: 1px solid var(--app-border);
-  background: #f7f9fc;
+  border-bottom: 1px solid var(--app-border, #e1e9f1);
+  background: var(--app-bg, #f7f9fc);
   flex: 0 0 auto;
 }
 
@@ -213,7 +221,7 @@ onBeforeUnmount(() => {
   border: 1px solid transparent;
   border-radius: 5px;
   background: transparent;
-  color: var(--app-muted);
+  color: var(--app-muted, #63788d);
   font-size: 11px;
   padding: 3px 9px;
   white-space: nowrap;
@@ -221,18 +229,18 @@ onBeforeUnmount(() => {
 }
 
 .sheet-tabs button.active {
-  background: #fff;
-  border-color: var(--app-border);
-  color: var(--app-fg);
+  background: var(--app-surface, #fff);
+  border-color: var(--app-border, #e1e9f1);
+  color: var(--app-text, #152436);
   font-weight: 600;
 }
 
 .sheet-note {
   flex: 0 0 auto;
   padding: 4px 9px;
-  border-bottom: 1px solid var(--app-border);
-  background: #fff8e6;
-  color: #8a6414;
+  border-bottom: 1px solid var(--app-border, #e1e9f1);
+  background: var(--el-color-warning-light-9, #fff8e6);
+  color: var(--el-color-warning-dark-2, #8a6414);
   font-size: 10.5px;
 }
 
@@ -250,7 +258,7 @@ onBeforeUnmount(() => {
 }
 
 .sheet-table td {
-  border: 1px solid #e3e8ef;
+  border: 1px solid var(--app-border, #e3e8ef);
   padding: 3px 7px;
   min-width: 64px;
   max-width: 320px;
@@ -262,12 +270,12 @@ onBeforeUnmount(() => {
 }
 
 .sheet-table tr.header-row td {
-  background: #f3f6fb;
+  background: var(--app-bg, #f3f6fb);
   font-weight: 600;
 }
 
 .renderer-error {
-  color: var(--el-color-danger);
+  color: var(--el-color-danger, #c45656);
   font-size: 12px;
   padding: 12px;
 }
@@ -275,7 +283,7 @@ onBeforeUnmount(() => {
 .empty-sheet {
   padding: 30px;
   text-align: center;
-  color: var(--app-muted);
+  color: var(--app-muted, #63788d);
   font-size: 12px;
 }
 </style>

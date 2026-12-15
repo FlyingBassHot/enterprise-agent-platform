@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { ArrowLeft, Link, Promotion, Refresh, Upload } from '@element-plus/icons-vue'
+import { ArrowLeft, ArrowRight, Link, Promotion, Refresh, Upload } from '@element-plus/icons-vue'
 import MessageBubble from '@/components/MessageBubble.vue'
 import ArtifactCard from '@/components/artifacts/ArtifactCard.vue'
 import ArtifactViewer from '@/components/artifacts/ArtifactViewer.vue'
@@ -17,6 +17,7 @@ import {
 } from '@/components/thinking'
 import ApprovalDialog from '@/components/ApprovalDialog.vue'
 import KnowledgeCitations from '@/components/KnowledgeCitations.vue'
+import MemoryReferences from '@/components/MemoryReferences.vue'
 import WebCitations from '@/components/WebCitations.vue'
 import CanvasPanel from '@/components/CanvasPanel.vue'
 import WorkspaceRootSidebar from '@/components/WorkspaceRootSidebar.vue'
@@ -67,6 +68,24 @@ interface ChatMessage {
   artifacts?: ArtifactInfo[]
 }
 
+interface MemoryReportItem {
+  id: string
+  scope?: string
+  kind?: string
+  content: string
+  tokens?: number
+}
+
+interface MemoryReport {
+  candidates: number
+  accepted: number
+  tokens: number
+  max_tokens?: number
+  tokens_by_scope?: Record<string, number>
+  dropped?: Array<{ id?: string; reason?: string }>
+  items?: MemoryReportItem[]
+}
+
 interface LiveApproval {
   id: string
   toolName: string
@@ -86,6 +105,7 @@ const TRACE_EVENT_TYPES = new Set([
   'model_thinking_completed',
   'tool_call_started',
   'tool_call_completed',
+  'context_budget_report',
   'llm_call_completed',
   'knowledge_retrieved',
   'web_citations_updated',
@@ -149,6 +169,8 @@ const liveUsage = ref<Record<string, number>>({})
 const liveApprovals = ref<LiveApproval[]>([])
 const knowledgeCitations = ref<KnowledgeCitation[]>([])
 const webCitations = ref<WebCitation[]>([])
+const citationsOpen = ref(false)
+const memoryReport = ref<MemoryReport | null>(null)
 const approvalDialogVisible = ref(false)
 const decisionLoading = ref(false)
 const cancelLoading = ref(false)
@@ -682,6 +704,45 @@ async function restoreConversationExecution(conversationId: string) {
   }
 }
 
+function parseMemoryReport(value: unknown): MemoryReport | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const record = value as Record<string, unknown>
+  const accepted = Number(record.accepted)
+  if (!Number.isFinite(accepted)) return null
+  const candidates = Number(record.candidates)
+  const tokens = Number(record.tokens)
+  const maxTokens = Number(record.max_tokens)
+  return {
+    candidates: Number.isFinite(candidates) ? candidates : accepted,
+    accepted,
+    tokens: Number.isFinite(tokens) ? tokens : 0,
+    max_tokens: Number.isFinite(maxTokens) ? maxTokens : undefined,
+    tokens_by_scope:
+      record.tokens_by_scope && typeof record.tokens_by_scope === 'object'
+        ? (record.tokens_by_scope as Record<string, number>)
+        : undefined,
+    dropped: Array.isArray(record.dropped)
+      ? (record.dropped as Array<{ id?: string; reason?: string }>)
+      : undefined,
+    items: Array.isArray(record.items)
+      ? record.items.flatMap((raw) => {
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return []
+          const item = raw as Record<string, unknown>
+          const content = String(item.content ?? '')
+          if (!content.trim()) return []
+          const tokens = Number(item.tokens)
+          return [{
+            id: String(item.id ?? ''),
+            scope: item.scope ? String(item.scope) : undefined,
+            kind: item.kind ? String(item.kind) : undefined,
+            content,
+            tokens: Number.isFinite(tokens) ? tokens : undefined,
+          }]
+        })
+      : undefined,
+  }
+}
+
 function resetLiveState() {
   appliedSeq = 0
   thinkingSteps.value = []
@@ -692,6 +753,8 @@ function resetLiveState() {
   liveApprovals.value = []
   knowledgeCitations.value = []
   webCitations.value = []
+  citationsOpen.value = false
+  memoryReport.value = null
   approvalDialogVisible.value = false
   assistantDraftId.value = ''
   streamSeq.value = 0
@@ -951,6 +1014,17 @@ async function finalizeExecution(nextStatus: string) {
       knowledgeCitations.value,
       parseKnowledgeCitations(detail.output_payload?.knowledge_citations),
     )
+    const payloadRecord =
+      detail.output_payload && typeof detail.output_payload === 'object'
+        ? (detail.output_payload as Record<string, unknown>)
+        : null
+    const contextReport =
+      payloadRecord?.context_budget_report &&
+      typeof payloadRecord.context_budget_report === 'object'
+        ? (payloadRecord.context_budget_report as Record<string, unknown>)
+        : null
+    const memory = parseMemoryReport(payloadRecord?.memory_report ?? contextReport?.memory)
+    if (memory) memoryReport.value = memory
     webCitations.value = mergeWebCitations(
       webCitations.value,
       parseWebCitations(detail.output_payload?.web_citations),
@@ -1255,6 +1329,16 @@ function handleStreamEvent(event: ExecutionEventDto) {
       liveStatus.value = 'running'
       resolveApproval(payload)
       break
+    case 'context_budget_report': {
+      const record = payload as Record<string, unknown>
+      const nested =
+        record.report && typeof record.report === 'object'
+          ? (record.report as Record<string, unknown>)
+          : null
+      const memory = parseMemoryReport(payload.memory ?? nested?.memory)
+      if (memory) memoryReport.value = memory
+      break
+    }
     case 'knowledge_retrieved': {
       const incoming = parseKnowledgeCitations(payload.citations)
       if (incoming.length) {
@@ -1987,11 +2071,32 @@ onMounted(async () => {
               :answering="answering"
             />
 
+            <div
+              v-if="knowledgeCitations.length || memoryReport"
+              class="context-summary"
+            >
+              <button
+                v-if="knowledgeCitations.length"
+                type="button"
+                class="context-toggle"
+                :aria-expanded="citationsOpen"
+                @click="citationsOpen = !citationsOpen"
+              >
+                <span class="context-title">知识引用</span>
+                <span class="context-count">{{ knowledgeCitations.length }}</span>
+                <el-icon class="context-arrow" :class="{ open: citationsOpen }">
+                  <ArrowRight />
+                </el-icon>
+              </button>
+              <MemoryReferences v-if="memoryReport" :report="memoryReport" />
+            </div>
+
             <KnowledgeCitations
-              v-if="knowledgeCitations.length"
+              v-if="knowledgeCitations.length && citationsOpen"
               :citations="knowledgeCitations"
               title="知识引用"
               compact
+              hide-header
             />
 
             <WebCitations
@@ -3066,6 +3171,60 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.context-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.context-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--app-border);
+  border-radius: 999px;
+  background: var(--app-surface);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.context-toggle:hover {
+  border-color: var(--app-accent, #1f6fa8);
+}
+
+.context-title {
+  font-weight: 600;
+}
+
+.context-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: rgba(13, 148, 136, 0.12);
+  color: #0f766e;
+  font-size: 10.5px;
+  font-weight: 650;
+}
+
+.context-arrow {
+  font-size: 11px;
+  color: var(--app-muted);
+  transition: transform 0.15s ease;
+}
+
+.context-arrow.open {
+  transform: rotate(90deg);
 }
 
 .artifact-panel {

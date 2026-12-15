@@ -1,52 +1,43 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { artifactsApi } from '@/api/platform'
-import type { ArtifactInfo } from '@/types/api'
-import { sanitizeHtmlArtifact } from '@/components/renderers/sanitizeHtmlArtifact'
+import { sanitizeHtmlArtifact } from './sanitizeHtmlArtifact'
+import type { PreviewRenderProps } from '../preview/types'
 
-const props = defineProps<{ artifact: ArtifactInfo }>()
-const loading = ref(false)
+const props = defineProps<PreviewRenderProps>()
+const source = ref('')
 const error = ref('')
-const html = ref('')
+const loaded = ref(false)
 let token = 0
-let controller: AbortController | null = null
 
-const srcDoc = computed(() => sanitizeHtmlArtifact(html.value))
+const srcDoc = computed(() => sanitizeHtmlArtifact(source.value))
 
-async function load() {
+async function decode(blob: Blob) {
   const current = ++token
-  controller?.abort()
-  controller = new AbortController()
-  loading.value = true
   error.value = ''
-  html.value = ''
+  source.value = ''
+  loaded.value = false
   try {
-    const blob = await artifactsApi.preview(props.artifact.id, controller.signal)
+    const value = await blob.text()
     if (current !== token) return
-    html.value = await blob.text()
+    source.value = value
+    loaded.value = true
   } catch (err) {
-    if (current === token)
-      error.value = err instanceof Error && /[\u4e00-\u9fff]/.test(err.message) ? err.message : '文件加载失败'
-  } finally {
-    if (current === token) loading.value = false
+    if (current === token) {
+      error.value = err instanceof Error && /[\u4e00-\u9fff]/.test(err.message)
+        ? err.message
+        : '文件加载失败'
+    }
   }
 }
 
-watch(
-  () => [props.artifact.id, props.artifact.version] as const,
-  () => void load(),
-  { immediate: true },
-)
-
+watch(() => props.blob, (blob) => void decode(blob), { immediate: true })
 onBeforeUnmount(() => {
   token += 1
-  controller?.abort()
-  controller = null
 })
 </script>
 
 <template>
-  <div v-loading="loading" class="artifact-html">
+  <div class="artifact-html">
     <div v-if="error" class="renderer-error">{{ error }}</div>
     <iframe
       v-else-if="srcDoc"
@@ -56,27 +47,29 @@ onBeforeUnmount(() => {
       referrerpolicy="no-referrer"
       :srcdoc="srcDoc"
     />
-    <div v-else-if="!loading" class="renderer-empty">文件内容为空</div>
+    <div v-else-if="loaded" class="renderer-empty">文件内容为空</div>
   </div>
 </template>
 
 <style scoped>
 .artifact-html {
+  width: 100%;
   height: 100%;
   min-height: 160px;
-  background: #fff;
+  background: var(--app-surface, #fff);
 }
 
 .html-frame {
+  display: block;
   width: 100%;
   height: 100%;
   min-height: 320px;
   border: 0;
-  background: #fff;
+  background: var(--app-surface, #fff);
 }
 
 .renderer-error {
-  color: var(--el-color-danger);
+  color: var(--el-color-danger, #c45656);
   font-size: 12px;
   padding: 12px;
 }
@@ -84,7 +77,7 @@ onBeforeUnmount(() => {
 .renderer-empty {
   padding: 20px;
   text-align: center;
-  color: var(--app-muted);
+  color: var(--app-muted, #63788d);
   font-size: 12px;
 }
 </style>

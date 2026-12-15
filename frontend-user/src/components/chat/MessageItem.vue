@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { Check, CopyDocument } from '@element-plus/icons-vue'
+import { ArrowRight, Check, CopyDocument } from '@element-plus/icons-vue'
 import MessageBubble from '@shared/components/MessageBubble.vue'
 import ArtifactCard from '@shared/components/artifacts/ArtifactCard.vue'
 import KnowledgeCitations from '@shared/components/KnowledgeCitations.vue'
+import MemoryReferences from '@shared/components/MemoryReferences.vue'
 import AttachmentPreview from './AttachmentPreview.vue'
 import type { ArtifactInfo, ChatMessage } from '@own/types'
 
@@ -31,6 +32,7 @@ const displayContent = computed(() => {
 })
 
 const copied = ref(false)
+const citationsOpen = ref(false)
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
 function openArtifact(artifact: ArtifactInfo) {
@@ -102,13 +104,34 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
     </MessageBubble>
 
     <div
-      v-if="tone === 'agent' && message.citations?.length"
+      v-if="tone === 'agent' && (message.citations?.length || message.memory)"
+      class="message-context"
+    >
+      <button
+        v-if="message.citations?.length"
+        type="button"
+        class="context-toggle"
+        :aria-expanded="citationsOpen"
+        @click="citationsOpen = !citationsOpen"
+      >
+        <span class="context-title">知识引用</span>
+        <span class="context-count">{{ message.citations.length }}</span>
+        <el-icon class="context-arrow" :class="{ open: citationsOpen }">
+          <ArrowRight />
+        </el-icon>
+      </button>
+      <MemoryReferences v-if="message.memory" :report="message.memory" />
+    </div>
+
+    <div
+      v-if="tone === 'agent' && message.citations?.length && citationsOpen"
       class="message-citations"
     >
       <KnowledgeCitations
         :citations="message.citations"
         compact
         selectable
+        hide-header
         title="知识引用"
         @select="(citation) => citation.document_id && emit('open-citation', citation.document_id)"
       />
@@ -252,6 +275,72 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
 
 .message-artifacts :deep(.artifact-card) {
   margin-top: 0;
+}
+
+.message-context {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.context-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition:
+    border-color 0.12s ease,
+    background 0.12s ease;
+}
+
+.context-toggle:hover {
+  border-color: var(--accent);
+}
+
+.context-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.context-title {
+  font-weight: 600;
+}
+
+.context-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: rgba(13, 148, 136, 0.12);
+  color: #0f766e;
+  font-size: 10.5px;
+  font-weight: 650;
+}
+
+.context-arrow {
+  font-size: 11px;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+
+.context-arrow.open {
+  transform: rotate(90deg);
+}
+
+.message-citations {
+  margin-top: 8px;
 }
 
 .hover-actions {

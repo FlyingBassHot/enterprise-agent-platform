@@ -2,16 +2,14 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import * as pdfjsLib from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
-import { artifactsApi } from '@/api/platform'
-import type { ArtifactInfo } from '@/types/api'
+import type { PreviewRenderProps } from '../preview/types'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = `${workerUrl}${workerUrl.includes('?') ? '&' : '?'}v=2`
 
-const props = defineProps<{ artifact: ArtifactInfo }>()
+const props = defineProps<PreviewRenderProps>()
 const canvas = ref<HTMLCanvasElement | null>(null)
 const textLayer = ref<HTMLElement | null>(null)
 const pageBox = ref<HTMLElement | null>(null)
-const loading = ref(false)
 const error = ref('')
 const page = ref(1)
 const pages = ref(0)
@@ -20,7 +18,6 @@ let documentProxy: pdfjsLib.PDFDocumentProxy | null = null
 let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null
 let renderTask: pdfjsLib.RenderTask | null = null
 let textLayerRender: pdfjsLib.TextLayer | null = null
-let controller: AbortController | null = null
 let token = 0
 let renderSeq = 0
 
@@ -30,8 +27,48 @@ function describe(errorValue: unknown): string {
   return errorValue instanceof Error ? errorValue.message : 'PDF 加载失败'
 }
 
+async function cancelRender() {
+  renderSeq += 1
+  const previous = renderTask
+  renderTask = null
+  if (previous) {
+    previous.cancel()
+    try {
+      await previous.promise
+    } catch {
+      // Superseded renders reject with RenderingCancelledException.
+    }
+  }
+  const layer = textLayerRender
+  textLayerRender = null
+  layer?.cancel()
+}
+
+async function disposeDocument() {
+  const doc = documentProxy
+  const task = loadingTask
+  documentProxy = null
+  loadingTask = null
+  if (task) {
+    try {
+      // Destroying the loading task terminates the worker and releases the
+      // document/transport resources it owns.
+      await task.destroy()
+    } catch {
+      // Ignore teardown of an already terminated loading task.
+    }
+  } else if (doc) {
+    try {
+      await doc.cleanup()
+    } catch {
+      // Ignore cleanup of an already released document.
+    }
+  }
+}
+
 async function renderPage() {
-  if (!documentProxy || !canvas.value || !pageBox.value || !textLayer.value) return
+  const doc = documentProxy
+  if (!doc || !canvas.value || !pageBox.value || !textLayer.value) return
   const current = ++renderSeq
   error.value = ''
   const canvasElement = canvas.value
@@ -53,11 +90,12 @@ async function renderPage() {
       // Superseded renders reject with RenderingCancelledException.
     }
   }
-  textLayerRender?.cancel()
+  const previousLayer = textLayerRender
   textLayerRender = null
+  previousLayer?.cancel()
   if (current !== renderSeq || !documentProxy) return
   try {
-    const pdfPage = await documentProxy.getPage(page.value)
+    const pdfPage = await doc.getPage(page.value)
     if (current !== renderSeq) return
     const viewport = pdfPage.getViewport({ scale: scale.value })
     const ratio = Math.min(window.devicePixelRatio || 1, 2)
@@ -105,46 +143,41 @@ async function renderPage() {
   }
 }
 
-async function load() {
+async function load(blob: Blob) {
   const current = ++token
-  controller?.abort()
-  controller = new AbortController()
-  loading.value = true
   error.value = ''
   pages.value = 0
   page.value = 1
-  renderSeq += 1
-  renderTask?.cancel()
-  renderTask = null
-  textLayerRender?.cancel()
-  textLayerRender = null
+  await cancelRender()
+  await disposeDocument()
+  if (current !== token) return
   try {
-    await loadingTask?.destroy()
-    loadingTask = null
-    documentProxy = null
-    const blob = await artifactsApi.preview(props.artifact.id, controller.signal)
-    if (current !== token) return
     const data = new Uint8Array(await blob.arrayBuffer())
-    loadingTask = pdfjsLib.getDocument({
+    if (current !== token) return
+    const task = pdfjsLib.getDocument({
       data,
       useWorkerFetch: false,
       disableAutoFetch: true,
       disableStream: true,
     })
-    const loaded = await loadingTask.promise
+    loadingTask = task
+    const loaded = await task.promise
     if (current !== token) {
-      await loadingTask.destroy()
-      loadingTask = null
+      if (loadingTask === task) loadingTask = null
+      await task.destroy().catch(() => undefined)
       return
     }
     documentProxy = loaded
     pages.value = loaded.numPages
     await nextTick()
-    await renderPage()
+    if (current === token) await renderPage()
   } catch (err) {
-    if (current === token) error.value = describe(err)
-  } finally {
-    if (current === token) loading.value = false
+    if (current !== token) return
+    error.value = describe(err)
+    const task = loadingTask
+    loadingTask = null
+    documentProxy = null
+    if (task) void task.destroy().catch(() => undefined)
   }
 }
 
@@ -165,24 +198,23 @@ function zoom(delta: number) {
   void renderPage()
 }
 
-watch(
-  () => [props.artifact.id, props.artifact.version] as const,
-  () => void load(),
-  { immediate: true },
-)
+watch(() => props.blob, (blob) => void load(blob), { immediate: true })
 
 onBeforeUnmount(() => {
   token += 1
   renderSeq += 1
-  controller?.abort()
-  controller = null
-  renderTask?.cancel()
+  const task = renderTask
   renderTask = null
-  textLayerRender?.cancel()
+  task?.cancel()
+  const layer = textLayerRender
   textLayerRender = null
-  void loadingTask?.destroy()
-  loadingTask = null
+  layer?.cancel()
+  const doc = documentProxy
   documentProxy = null
+  const loading = loadingTask
+  loadingTask = null
+  if (loading) void loading.destroy().catch(() => undefined)
+  else if (doc) void doc.cleanup().catch(() => undefined)
 })
 </script>
 
@@ -198,7 +230,7 @@ onBeforeUnmount(() => {
       <button type="button" @click="zoom(0.15)">+</button>
     </div>
     <div v-if="error" class="renderer-error">{{ error }}</div>
-    <div v-loading="loading" class="pdf-scroll">
+    <div class="pdf-scroll">
       <div ref="pageBox" class="pdf-page">
         <canvas ref="canvas" />
         <div ref="textLayer" class="textLayer pdf-text-layer" />
@@ -213,7 +245,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   height: 100%;
   min-height: 200px;
-  background: #eef1f5;
+  background: var(--app-bg, #eef1f5);
 }
 
 .pdf-toolbar {
@@ -221,16 +253,16 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   padding: 7px 9px;
-  border-bottom: 1px solid var(--app-border);
-  background: #fff;
+  border-bottom: 1px solid var(--app-border, #e1e9f1);
+  background: var(--app-surface, #fff);
   flex: 0 0 auto;
 }
 
 .pdf-toolbar button {
-  border: 1px solid var(--app-border);
+  border: 1px solid var(--app-border, #e1e9f1);
   border-radius: 5px;
-  background: #fff;
-  color: var(--app-fg);
+  background: var(--app-surface, #fff);
+  color: var(--app-text, #152436);
   font-size: 11px;
   padding: 3px 8px;
   cursor: pointer;
@@ -243,7 +275,7 @@ onBeforeUnmount(() => {
 
 .pdf-page-label {
   font-size: 11px;
-  color: var(--app-muted);
+  color: var(--app-muted, #63788d);
   min-width: 44px;
   text-align: center;
 }
@@ -251,7 +283,7 @@ onBeforeUnmount(() => {
 .pdf-divider {
   width: 1px;
   height: 16px;
-  background: var(--app-border);
+  background: var(--app-border, #e1e9f1);
   margin: 0 3px;
 }
 
@@ -266,8 +298,8 @@ onBeforeUnmount(() => {
   position: relative;
   margin: 0 auto;
   width: fit-content;
-  background: #fff;
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.14);
+  background: var(--app-surface, #fff);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--app-text, #152436) 14%, transparent);
 }
 
 .pdf-page canvas {
@@ -295,11 +327,11 @@ onBeforeUnmount(() => {
 }
 
 .pdf-text-layer :deep(span::selection) {
-  background: rgba(47, 107, 255, 0.28);
+  background: color-mix(in srgb, var(--el-color-primary, #1f6fa8) 28%, transparent);
 }
 
 .renderer-error {
-  color: var(--el-color-danger);
+  color: var(--el-color-danger, #c45656);
   font-size: 12px;
   padding: 12px;
 }

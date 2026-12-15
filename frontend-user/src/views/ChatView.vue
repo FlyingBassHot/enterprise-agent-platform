@@ -44,6 +44,7 @@ import type {
   ConversationInfo,
   ExecutionInfo,
   KnowledgeChunk,
+  MemoryReport,
   MessageInfo,
   SessionItem,
   SessionWorkspace,
@@ -258,6 +259,7 @@ const artifacts = ref<ArtifactInfo[]>([])
 const activeArtifact = ref<ArtifactInfo | null>(null)
 const rightVisible = ref(false)
 const queuePosition = ref<number | null>(null)
+const pendingMemoryReport = ref<MemoryReport | null>(null)
 
 const sidebarCollapsed = ref(localStorage.getItem(SIDEBAR_STORAGE_KEY) === '1')
 const mobileOpen = ref(false)
@@ -272,6 +274,15 @@ const previewVisible = ref(false)
 const previewFile = ref<UserFileEntry | null>(null)
 const previewOwnerId = ref('')
 const explorerRef = ref<InstanceType<typeof FileExplorer> | null>(null)
+const FILE_MUTATING_TOOLS = new Set([
+  'platform_write_file',
+  'platform_replace_in_file',
+  'platform_delete_file',
+])
+
+function refreshFileTree() {
+  void explorerRef.value?.refresh()
+}
 
 const PANEL_WIDTH_KEY = 'files.panel.width'
 const PANEL_MIN_WIDTH = 280
@@ -339,6 +350,24 @@ const panelArtifacts = computed(() => {
     merged.push(item)
   }
   return merged
+})
+
+function isUploadedArtifact(artifact: ArtifactInfo): boolean {
+  if (artifact.origin) return artifact.origin === 'uploaded'
+  return attachments.value.some((item) => item.id === artifact.id)
+}
+
+const artifactGroups = computed(() => {
+  const uploaded: ArtifactInfo[] = []
+  const generated: ArtifactInfo[] = []
+  for (const artifact of panelArtifacts.value) {
+    if (isUploadedArtifact(artifact)) uploaded.push(artifact)
+    else generated.push(artifact)
+  }
+  return [
+    { key: 'uploaded', title: '我上传的', items: uploaded },
+    { key: 'generated', title: '生成的内容', items: generated },
+  ]
 })
 
 const queueLabel = computed(() =>
@@ -533,6 +562,7 @@ function resetLiveState() {
   answering.value = false
   liveUsage.value = {}
   assistantDraftId.value = ''
+  pendingMemoryReport.value = null
   liveStatus.value = ''
   clearQueuePolling()
   queuePosition.value = null
@@ -818,6 +848,7 @@ async function hydrateCitations(loaded: ChatMessage[], token: number) {
     .slice(-30)
   const unique = Array.from(new Set(targets.map((message) => message.execution_id as string)))
   const citationsByExecution = new Map<string, ReturnType<typeof parseKnowledgeCitations>>()
+  const memoryByExecution = new Map<string, MemoryReport>()
   for (let start = 0; start < unique.length; start += 4) {
     const batch = unique.slice(start, start + 4)
     const results = await Promise.allSettled(
@@ -827,19 +858,29 @@ async function hydrateCitations(loaded: ChatMessage[], token: number) {
       const result = results[index]
       if (result.status !== 'fulfilled') continue
       const payload = result.value.output_payload
-      const citations = parseKnowledgeCitations(
-        payload && typeof payload === 'object' ? payload.knowledge_citations : null,
-      )
+      const record =
+        payload && typeof payload === 'object'
+          ? (payload as Record<string, unknown>)
+          : null
+      const contextReport =
+        record?.context_budget_report && typeof record.context_budget_report === 'object'
+          ? (record.context_budget_report as Record<string, unknown>)
+          : null
+      const memory = parseMemoryReport(record?.memory_report ?? contextReport?.memory)
+      if (memory) memoryByExecution.set(batch[index], memory)
+      const citations = parseKnowledgeCitations(record?.knowledge_citations)
       if (citations.length) {
         citationsByExecution.set(batch[index], await enrichCitationLocations(citations))
       }
     }
   }
-  if (token !== messagesToken || !citationsByExecution.size) return
+  if (token !== messagesToken) return
   for (const message of messages.value) {
     if (message.role !== 'assistant' || !message.execution_id) continue
     const citations = citationsByExecution.get(message.execution_id)
     if (citations) message.citations = mergeKnowledgeCitations(citations)
+    const memory = memoryByExecution.get(message.execution_id)
+    if (memory) message.memory = memory
   }
 }
 
@@ -1148,6 +1189,7 @@ function closeArtifact() {
 function switchTab(tab: 'files' | 'artifacts') {
   fileTab.value = tab
   activeArtifact.value = null
+  if (tab === 'files') refreshFileTree()
 }
 
 function findArtifact(id: string): ArtifactInfo | null {
@@ -1292,6 +1334,54 @@ function applyArtifactEvent(payload: Record<string, unknown>) {
   attachArtifactToMessage(artifact)
 }
 
+function parseMemoryReport(value: unknown): MemoryReport | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const record = value as Record<string, unknown>
+  const accepted = Number(record.accepted)
+  if (!Number.isFinite(accepted)) return null
+  const candidates = Number(record.candidates)
+  const tokens = Number(record.tokens)
+  const maxTokens = Number(record.max_tokens)
+  return {
+    candidates: Number.isFinite(candidates) ? candidates : accepted,
+    accepted,
+    tokens: Number.isFinite(tokens) ? tokens : 0,
+    max_tokens: Number.isFinite(maxTokens) ? maxTokens : undefined,
+    tokens_by_scope:
+      record.tokens_by_scope && typeof record.tokens_by_scope === 'object'
+        ? (record.tokens_by_scope as Record<string, number>)
+        : undefined,
+    dropped: Array.isArray(record.dropped)
+      ? (record.dropped as Array<{ id?: string; reason?: string }>)
+      : undefined,
+    items: Array.isArray(record.items)
+      ? record.items.flatMap((raw) => {
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return []
+          const item = raw as Record<string, unknown>
+          const content = String(item.content ?? '')
+          if (!content.trim()) return []
+          const tokens = Number(item.tokens)
+          return [{
+            id: String(item.id ?? ''),
+            scope: item.scope ? String(item.scope) : undefined,
+            kind: item.kind ? String(item.kind) : undefined,
+            content,
+            tokens: Number.isFinite(tokens) ? tokens : undefined,
+          }]
+        })
+      : undefined,
+  }
+}
+
+function applyMemoryReport(report: MemoryReport | null) {
+  if (!report) return
+  pendingMemoryReport.value = report
+  const draft = assistantDraftId.value
+    ? messages.value.find((item) => item.id === assistantDraftId.value)
+    : null
+  if (draft) draft.memory = report
+}
+
 function ensureDraft(): ChatMessage {
   const existing = messages.value.find((item) => item.id === assistantDraftId.value)
   if (existing) return existing
@@ -1301,6 +1391,7 @@ function ensureDraft(): ChatMessage {
     content: '',
     created_at: new Date().toISOString(),
     streaming: true,
+    memory: pendingMemoryReport.value || undefined,
   }
   assistantDraftId.value = message.id
   messages.value.push(message)
@@ -1329,6 +1420,7 @@ function finalizeAssistant(payload: Record<string, unknown>) {
       role: 'assistant',
       content,
       created_at: new Date().toISOString(),
+      memory: pendingMemoryReport.value || undefined,
     })
   }
 }
@@ -1419,6 +1511,8 @@ async function finalizeRun(nextStatus: string) {
     }
   }
   await Promise.all([loadConversations(false), conversationId ? loadMessages(conversationId) : null])
+  // Agent runs write into the personal workspace behind the file store's cache.
+  refreshFileTree()
   scheduleStatusPolling()
 }
 
@@ -1486,6 +1580,15 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'artifact_failed':
       applyArtifactEvent(payload)
       break
+    case 'context_budget_report': {
+      const record = payload as Record<string, unknown>
+      const nested =
+        record.report && typeof record.report === 'object'
+          ? (record.report as Record<string, unknown>)
+          : null
+      applyMemoryReport(parseMemoryReport(payload.memory ?? nested?.memory))
+      break
+    }
     case 'knowledge_retrieved': {
       const citations = parseKnowledgeCitations(payload.citations ?? payload)
       if (citations.length) {
@@ -1508,6 +1611,9 @@ function handleStreamEvent(event: ExecutionEventDto) {
     case 'tool_call_completed':
       thinkingHint.value = '正在整理工具结果…'
       upsertTool(payload, true)
+      if (payload.ok !== false && FILE_MUTATING_TOOLS.has(String(payload.tool_name || ''))) {
+        refreshFileTree()
+      }
       break
     case 'llm_call_completed': {
       const tokens = usageFrom(payload)
@@ -1553,6 +1659,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
           role: 'assistant',
           content: output,
           created_at: new Date().toISOString(),
+          memory: pendingMemoryReport.value || undefined,
         })
       }
       void finalizeRun('completed')
@@ -1573,6 +1680,7 @@ function handleStreamEvent(event: ExecutionEventDto) {
           role: 'assistant',
           content: output,
           created_at: new Date().toISOString(),
+          memory: pendingMemoryReport.value || undefined,
         })
       }
       if (!chatError.value) {
@@ -1888,7 +1996,7 @@ function handleViewportChange(event: MediaQueryListEvent) {
 function handleGlobalKeydown(event: KeyboardEvent) {
   if (event.key !== 'Escape' || event.defaultPrevented) return
   if (accountOpen.value || agentsOpen.value || previewVisible.value) return
-  if (document.querySelector('.artifact-panel.is-fullscreen')) return
+  if (document.querySelector('.preview-container.is-fullscreen')) return
   if (mobileOpen.value) {
     mobileOpen.value = false
     return
@@ -2172,26 +2280,37 @@ onBeforeUnmount(() => {
 
               <div v-if="fileTab === 'artifacts' && !activeArtifact" class="preview-body">
                 <div v-if="panelArtifacts.length" class="artifact-list">
-                  <button
-                    v-for="artifact in panelArtifacts"
-                    :key="artifact.id"
-                    type="button"
-                    class="artifact-row"
-                    @click="openArtifact(artifact)"
+                  <section
+                    v-for="group in artifactGroups"
+                    v-show="group.items.length"
+                    :key="group.key"
+                    class="artifact-group"
                   >
-                    <span class="artifact-icon" aria-hidden="true">
-                      <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M12 2.5H6a1.5 1.5 0 0 0-1.5 1.5v12A1.5 1.5 0 0 0 6 17.5h8a1.5 1.5 0 0 0 1.5-1.5V6z" />
-                        <path d="M12 2.5V6h3.5" />
-                      </svg>
-                    </span>
-                    <span class="artifact-text">
-                      <span class="artifact-name" :title="artifact.filename">{{ artifact.filename }}</span>
-                      <span class="artifact-meta">
-                        {{ artifactStatusLabel(artifact.status) }} · {{ formatBytes(artifact.size) }}
+                    <div class="artifact-group-head">
+                      <span class="artifact-group-title">{{ group.title }}</span>
+                      <span class="artifact-group-count">{{ group.items.length }}</span>
+                    </div>
+                    <button
+                      v-for="artifact in group.items"
+                      :key="artifact.id"
+                      type="button"
+                      class="artifact-row"
+                      @click="openArtifact(artifact)"
+                    >
+                      <span class="artifact-icon" aria-hidden="true">
+                        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M12 2.5H6a1.5 1.5 0 0 0-1.5 1.5v12A1.5 1.5 0 0 0 6 17.5h8a1.5 1.5 0 0 0 1.5-1.5V6z" />
+                          <path d="M12 2.5V6h3.5" />
+                        </svg>
                       </span>
-                    </span>
-                  </button>
+                      <span class="artifact-text">
+                        <span class="artifact-name" :title="artifact.filename">{{ artifact.filename }}</span>
+                        <span class="artifact-meta">
+                          {{ artifactStatusLabel(artifact.status) }} · {{ formatBytes(artifact.size) }}
+                        </span>
+                      </span>
+                    </button>
+                  </section>
                 </div>
                 <div v-else class="preview-empty">
                   执行生成的产物与上传的附件会出现在这里，点击后在右侧预览。
@@ -2575,9 +2694,31 @@ onBeforeUnmount(() => {
 .artifact-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 12px;
   padding: 10px;
   overflow-y: auto;
+}
+
+.artifact-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.artifact-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 4px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.artifact-group-count {
+  color: var(--placeholder);
+  font-weight: 500;
 }
 
 .artifact-row {

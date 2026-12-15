@@ -904,6 +904,9 @@ class KnowledgeService(KnowledgeGateway):
 
     async def _build_preview(self, document: Document) -> DocumentPreviewOut:
         warnings: list[str] = []
+        doc_metadata = document.doc_metadata or {}
+        if doc_metadata.get("vision_failed") or doc_metadata.get("parser_fallback") == "ocr":
+            warnings.append("vision_model_unavailable_ocr_fallback")
         text = ""
         chunks: list[DocumentChunk] = []
         if document.parsed_storage_key:

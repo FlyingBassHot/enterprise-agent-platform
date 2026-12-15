@@ -2,22 +2,8 @@
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
 import DOMPurify from 'dompurify'
-import hljs from 'highlight.js/lib/core'
-import bash from 'highlight.js/lib/languages/bash'
-import css from 'highlight.js/lib/languages/css'
-import go from 'highlight.js/lib/languages/go'
-import java from 'highlight.js/lib/languages/java'
-import javascript from 'highlight.js/lib/languages/javascript'
-import json from 'highlight.js/lib/languages/json'
-import markdown from 'highlight.js/lib/languages/markdown'
-import python from 'highlight.js/lib/languages/python'
-import rust from 'highlight.js/lib/languages/rust'
-import sql from 'highlight.js/lib/languages/sql'
-import typescript from 'highlight.js/lib/languages/typescript'
-import xml from 'highlight.js/lib/languages/xml'
-import yaml from 'highlight.js/lib/languages/yaml'
 import katex from 'katex'
-import 'highlight.js/styles/github.css'
+import { escapeHtml, hljs } from './highlight'
 import 'katex/dist/katex.min.css'
 
 const props = withDefaults(
@@ -38,34 +24,6 @@ let mermaidChain: Promise<unknown> = Promise.resolve()
 const mermaidCache = new Map<string, string>()
 const MERMAID_CACHE_LIMIT = 60
 
-hljs.registerLanguage('bash', bash)
-hljs.registerLanguage('shell', bash)
-hljs.registerLanguage('css', css)
-hljs.registerLanguage('go', go)
-hljs.registerLanguage('java', java)
-hljs.registerLanguage('javascript', javascript)
-hljs.registerLanguage('js', javascript)
-hljs.registerLanguage('json', json)
-hljs.registerLanguage('markdown', markdown)
-hljs.registerLanguage('md', markdown)
-hljs.registerLanguage('python', python)
-hljs.registerLanguage('py', python)
-hljs.registerLanguage('rust', rust)
-hljs.registerLanguage('sql', sql)
-hljs.registerLanguage('typescript', typescript)
-hljs.registerLanguage('ts', typescript)
-hljs.registerLanguage('html', xml)
-hljs.registerLanguage('xml', xml)
-hljs.registerLanguage('yaml', yaml)
-hljs.registerLanguage('yml', yaml)
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-}
 
 function mathInline(state: any, silent: boolean): boolean {
   const start = state.pos
@@ -431,7 +389,7 @@ onBeforeUnmount(() => {
   padding: 0.1em 0.85em;
   border-left: 3px solid var(--app-border);
   color: var(--app-muted);
-  background: rgba(47, 107, 255, 0.04);
+  background: var(--app-bg, #f3f7fb);
 }
 
 .markdown-body :deep(a) {
@@ -448,7 +406,7 @@ onBeforeUnmount(() => {
   font-size: 0.88em;
   padding: 0.12em 0.34em;
   border-radius: 4px;
-  background: rgba(15, 23, 42, 0.065);
+  background: var(--app-bg, #f3f7fb);
 }
 
 .markdown-body :deep(.code-block) {
@@ -457,7 +415,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--app-border);
   border-radius: 9px;
   overflow: hidden;
-  background: #f8fafc;
+  background: var(--app-bg, #f8fafc);
 }
 
 .markdown-body :deep(.code-block pre) {
@@ -481,7 +439,7 @@ onBeforeUnmount(() => {
   z-index: 1;
   border: 1px solid var(--app-border);
   border-radius: 5px;
-  background: #fff;
+  background: var(--app-surface, #fff);
   color: var(--app-muted);
   font-size: 10.5px;
   padding: 2px 7px;
@@ -508,7 +466,7 @@ onBeforeUnmount(() => {
 }
 
 .markdown-body :deep(th) {
-  background: #f3f6fb;
+  background: var(--app-bg, #f3f6fb);
   font-weight: 650;
 }
 
@@ -531,7 +489,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--app-border);
   border-radius: 9px;
   overflow-x: auto;
-  background: #fff;
+  background: var(--app-surface, #fff);
   text-align: center;
 }
 
@@ -558,7 +516,7 @@ onBeforeUnmount(() => {
   text-align: left;
   font-size: 12px;
   white-space: pre-wrap;
-  background: #f8fafc;
+  background: var(--app-bg, #f8fafc);
   border-radius: 6px;
 }
 

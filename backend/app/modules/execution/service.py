@@ -939,6 +939,67 @@ class ExecutionService:
         detail.llm_calls = [LLMCallOut.model_validate(row) for row in llm_calls]
         detail.input_payload = execution.input_payload or {}
         detail.output_payload = execution.output_payload
+        # Older runs persisted the memory report only in the initial
+        # context_budget_report event (and without item contents); surface
+        # both count and content for history hydration.
+        payload = dict(detail.output_payload or {})
+        current_report = payload.get("memory_report")
+        if not isinstance(current_report, dict) or not current_report.get("items"):
+            events = await self.repo.list_events(execution_id, limit=100)
+            for event in events:
+                if event.type != "context_budget_report":
+                    continue
+                event_payload = event.payload or {}
+                event_memory = event_payload.get("memory")
+                if not isinstance(event_memory, dict):
+                    continue
+                report = dict(
+                    current_report if isinstance(current_report, dict) else event_memory
+                )
+                if not report.get("items"):
+                    raw_items = (event_payload.get("report") or {}).get("items")
+                    memory_ids: list[str] = []
+                    if isinstance(raw_items, list):
+                        for entry in raw_items:
+                            if not isinstance(entry, dict) or entry.get("source") != "memory":
+                                continue
+                            if entry.get("injected") is False:
+                                continue
+                            raw_id = str(entry.get("id") or "")
+                            if raw_id.startswith("memory:"):
+                                memory_id = raw_id.split(":", 1)[1]
+                                if memory_id and memory_id not in memory_ids:
+                                    memory_ids.append(memory_id)
+                    if memory_ids:
+                        from app.modules.memory.models import UserMemory
+
+                        rows = (
+                            await self.db.execute(
+                                select(UserMemory).where(
+                                    UserMemory.id.in_(memory_ids),
+                                    UserMemory.user_id == execution.user_id,
+                                )
+                            )
+                        ).scalars().all()
+                        by_id = {row.id: row for row in rows}
+                        resolved: list[dict[str, Any]] = []
+                        for memory_id in memory_ids:
+                            row = by_id.get(memory_id)
+                            if row is None:
+                                continue
+                            resolved.append(
+                                {
+                                    "id": row.id,
+                                    "scope": row.scope or "agent",
+                                    "kind": row.kind or "fact",
+                                    "content": row.content,
+                                }
+                            )
+                        if resolved:
+                            report["items"] = resolved
+                payload["memory_report"] = report
+                detail.output_payload = payload
+                break
         if execution.task_id:
             from app.modules.execution.schemas import TaskStepOut
 
