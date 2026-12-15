@@ -31,6 +31,8 @@ services:
       APP_LLM_BASE_URL: ${APP_LLM_BASE_URL:-http://host.docker.internal:8000/v1}
       APP_LLM_API_KEY: ${APP_LLM_API_KEY:-not-needed}
       APP_LLM_MODEL: ${APP_LLM_MODEL:-local-model}
+      # SearXNG-compatible JSON endpoint for platform_web_search.
+      APP_SEARCH_URL: ${APP_SEARCH_URL:-http://searxng:8080/search}
       APP_HTTP_TOOL_ALLOWED_HOSTS: ${APP_HTTP_TOOL_ALLOWED_HOSTS:-}
       APP_HTTP_TOOL_MAX_RESPONSE_KB: ${APP_HTTP_TOOL_MAX_RESPONSE_KB:-256}
       # Semantic embeddings are required in prod; the hash provider is blocked

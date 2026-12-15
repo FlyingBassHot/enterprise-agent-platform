@@ -162,6 +162,37 @@ def _anthropic_tool_calls(raw_message: dict[str, Any]) -> list[ToolCall]:
     return calls
 
 
+def _normalize_system_messages(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Fold every system message into one leading system message.
+
+    Qwen/llama.cpp Jinja chat templates reject any system message that is not
+    ``messages[0]`` with HTTP 500 ("System message must be at the beginning").
+    The runtime injects transient platform/plan/memory blocks as trailing
+    system messages, so merge them here at the wire boundary.
+    """
+
+    system_parts: list[str] = []
+    rest: list[dict[str, Any]] = []
+    for message in messages:
+        if message.get("role") != "system":
+            rest.append(message)
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            text = content
+        elif content is None:
+            text = ""
+        else:
+            text = json.dumps(content, ensure_ascii=False, default=str)
+        if text.strip():
+            system_parts.append(text)
+    if not system_parts:
+        return rest
+    return [{"role": "system", "content": "\n\n".join(system_parts)}, *rest]
+
+
 def _split_think_tags(text: str) -> tuple[str, str]:
     """Return (visible content, reasoning) for inline think-tag dialects.
 
@@ -262,7 +293,9 @@ class OpenAICompatibleProvider(BaseModelProvider):
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.resolved.model,
-            "messages": [message.to_provider() for message in messages],
+            "messages": _normalize_system_messages(
+                [message.to_provider() for message in messages]
+            ),
             "temperature": (
                 self.resolved.temperature if temperature is None else temperature
             ),

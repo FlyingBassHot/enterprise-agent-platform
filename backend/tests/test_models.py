@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from httpx import AsyncClient
 
+from app.core.contracts import ChatMessage, ModelConfigResolver
+from app.infrastructure.model_gateway.openai_compatible import OpenAICompatibleProvider
+
 
 async def test_mock_provider_and_config_lifecycle(
     client: AsyncClient, admin: dict[str, str]
@@ -230,6 +233,34 @@ async def test_auto_output_limit_uses_context_fallback(
     assert fixed.status_code == 201, fixed.text
     resolved_fixed = await ModelService(db).resolve(fixed.json()["id"])
     assert resolved_fixed.max_tokens == 16384
+
+
+def test_openai_payload_merges_system_messages_to_leading() -> None:
+    provider = OpenAICompatibleProvider(
+        ModelConfigResolver(
+            provider_type="local",
+            model="qwen/qwen3.8-27b",
+            base_url="http://127.0.0.1:1234/v1",
+        )
+    )
+    payload = provider._payload(
+        [
+            ChatMessage(role="system", content="base system"),
+            ChatMessage(role="user", content="hi"),
+            ChatMessage(role="assistant", content="hello"),
+            ChatMessage(role="system", content="platform context"),
+            ChatMessage(role="user", content="next"),
+        ],
+        (),
+        None,
+        None,
+        True,
+    )
+
+    messages = payload["messages"]
+    assert [message["role"] for message in messages] == ["system", "user", "assistant", "user"]
+    assert messages[0]["content"] == "base system\n\nplatform context"
+    assert messages[1]["content"] == "hi"
 
 
 async def test_local_provider_probe_discovers_models(
