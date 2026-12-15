@@ -226,15 +226,42 @@ async def parse_image_document(
     *,
     vision: VisionMarkdownExtractor | None = None,
 ) -> ParsedDocument:
-    """Prefer vision Markdown; fall back to OCR when vision is unavailable."""
+    """Prefer vision Markdown; fall back to OCR when vision is unavailable.
+
+    A vision failure never aborts ingestion: OCR still yields text and the
+    document becomes ready. The failure is recorded in the parsed metadata so
+    the preview can warn the reader that the model is unavailable and needs an
+    administrator to check the Vision role/provider configuration.
+    """
 
     if vision is not None:
         try:
             return await vision.extract(filename, data, content_type)
         except Exception as exc:  # noqa: BLE001 - OCR remains the documented fallback
+            reason = (str(exc).strip() or exc.__class__.__name__)[:500]
             logger.warning(
-                "vision image parse failed; falling back to OCR",
-                extra={"source_filename": filename, "error": str(exc)},
+                "vision image parse failed; falling back to OCR: %s",
+                reason,
+                extra={"source_filename": filename},
+            )
+            try:
+                fallback = await asyncio.to_thread(
+                    parse_document, filename, data, content_type, source="ocr"
+                )
+            except Exception as ocr_exc:  # noqa: BLE001 - both parsers failed
+                raise DocumentParseError(
+                    f"视觉解析失败（{reason}），OCR 降级也失败：{ocr_exc}"
+                ) from ocr_exc
+            metadata = {
+                **fallback.metadata,
+                "parser_fallback": "ocr",
+                "vision_failed": True,
+                "vision_error": reason,
+            }
+            return ParsedDocument(
+                text=fallback.text,
+                sections=fallback.sections,
+                metadata=metadata,
             )
     return await asyncio.to_thread(parse_document, filename, data, content_type, source="ocr")
 

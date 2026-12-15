@@ -1,15 +1,15 @@
 :root {
   color-scheme: light;
 
-  /* Base palette: neutral light workspace, low-saturation indigo accent. */
+  /* Base palette: cool light workspace, ice-blue accent matching the logo. */
   --bg: #ffffff;
-  --sidebar: #f7f8fa;
-  --surface: #f3f4f6;
-  --text: #20242c;
-  --muted: #667085;
-  --border: #e5e7eb;
-  --accent: #4f46e5;
-  --accent-hover: #4338ca;
+  --sidebar: #f6f9fc;
+  --surface: #eef3f8;
+  --text: #18222e;
+  --muted: #61778c;
+  --border: #e2e9f0;
+  --accent: #1f6fa8;
+  --accent-hover: #185a8a;
   --success: #15803d;
   --warning: #b45309;
   --danger: #b91c1c;
@@ -20,8 +20,8 @@
   --shadow-composer: 0 4px 20px rgba(15, 23, 42, 0.06);
 
   /* Extra neutrals for hover/soft fills without introducing new hues. */
-  --hover: #eef1f5;
-  --placeholder: #98a2b3;
+  --hover: #eaf1f7;
+  --placeholder: #94a9bb;
 
   --font-sans:
     'Inter', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
@@ -39,11 +39,11 @@
   /* Element Plus light theme, tuned to the accent above. */
   --el-color-primary: var(--accent);
   --el-color-primary-dark-2: var(--accent-hover);
-  --el-color-primary-light-3: #847eed;
-  --el-color-primary-light-5: #a7a3f2;
-  --el-color-primary-light-7: #cac8f7;
-  --el-color-primary-light-8: #dcdafa;
-  --el-color-primary-light-9: #edecfc;
+  --el-color-primary-light-3: #5a94c0;
+  --el-color-primary-light-5: #8fb9d4;
+  --el-color-primary-light-7: #c2d9e8;
+  --el-color-primary-light-8: #d6e6f1;
+  --el-color-primary-light-9: #ebf3f9;
 
   --el-color-success: var(--success);
   --el-color-success-light-9: #e8f2ec;

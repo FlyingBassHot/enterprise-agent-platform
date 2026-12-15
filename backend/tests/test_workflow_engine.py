@@ -849,18 +849,6 @@ async def test_cancellation_propagates(checkpointer) -> None:
         )
 
 
-async def test_agent_node_enforces_agent_required_permissions(checkpointer) -> None:
-    loader = FakeLoader(make_agent(required_permissions=["restricted:read"]))
-    runtime = make_runtime(loader=loader, sink=FakeSink(), checkpointer=checkpointer)
-    result = await runtime.run(
-        execution_id="exec-agent-denied",
-        snapshot=make_snapshot(_agent_definition()),
-        user=USER,
-    )
-    assert result.status == "failed"
-    assert "需要以下权限" in (result.error or "")
-
-
 async def test_agent_node_denies_tools_that_are_not_bound(checkpointer) -> None:
     sink = FakeSink()
     tools = FakeTools([make_tool("echo", "low"), make_tool("dangerous", "low")])

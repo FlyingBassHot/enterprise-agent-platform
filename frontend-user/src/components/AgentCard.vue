@@ -33,10 +33,10 @@ const utilizationText = computed(() =>
 
 const utilizationTone = computed(() => {
   const value = props.agent.utilization
-  if (value === null) return '#2f6bff'
+  if (value === null) return '#1f6fa8'
   if (value >= 85) return '#dc4446'
   if (value >= 60) return '#e6a23c'
-  return '#2f6bff'
+  return '#1f6fa8'
 })
 
 const initials = computed(() => (props.agent.displayName || 'A').slice(0, 1).toUpperCase())

@@ -301,7 +301,7 @@ onMounted(load)
   height: 34px;
   border-radius: 10px;
   background: rgba(47, 107, 255, 0.1);
-  color: #2f6bff;
+  color: var(--el-color-primary);
   display: flex;
   align-items: center;
   justify-content: center;

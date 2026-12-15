@@ -177,6 +177,7 @@ class ApprovalOut(_ORMModel):
     tool_call_id: str | None = None
     tool_name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
+    payload: dict[str, Any] = Field(default_factory=dict)
     status: str
     requested_at: datetime
     resolved_at: datetime | None = None
@@ -269,6 +270,8 @@ class ArtifactOut(_ORMModel):
     knowledge_document_id: str | None = None
     knowledge_base_id: str | None = None
     ingestion_error: str = ""
+    # "generated" for tool-generated artifacts, "uploaded" for user attachments.
+    origin: str = "uploaded"
     created_at: datetime
 
 

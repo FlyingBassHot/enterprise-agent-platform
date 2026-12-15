@@ -184,7 +184,7 @@ async function run() {
   font-size: 11px;
   font-weight: 700;
   color: #fff;
-  background: linear-gradient(135deg, #6d28d9, #7c3aed);
+  background: linear-gradient(135deg, #1f6fa8, #5fa8d3);
 }
 
 .canvas-sub {

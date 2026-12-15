@@ -472,21 +472,6 @@ async def test_non_owner_cannot_read_execution(
     assert events.status_code == 403
 
 
-async def test_permission_checks_are_enforced(
-    client: AsyncClient, admin: dict[str, str]
-) -> None:
-    # A published agent requiring a permission the user role lacks is rejected
-    # for a plain user, even though the user holds executions:write.
-    agent_id = await published_agent_id(client, admin)
-    member = await _create_member(client, admin)
-    response = await client.post(
-        f"{API}/executions",
-        headers=member,
-        json={"agent_id": agent_id, "input": "nope"},
-    )
-    assert response.status_code == 403, response.text
-
-
 async def test_conversation_messages_return_newest_window(
     client: AsyncClient, admin: dict[str, str], db: AsyncSession
 ) -> None:

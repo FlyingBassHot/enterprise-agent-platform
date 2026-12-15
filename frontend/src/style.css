@@ -1,10 +1,16 @@
 :root {
-  --app-bg: #f4f6fb;
+  --app-bg: #f3f7fb;
   --app-surface: #ffffff;
-  --app-border: #e4e9f2;
-  --app-text: #172033;
-  --app-muted: #6b778c;
-  --el-color-primary: #2f6bff;
+  --app-border: #e1e9f1;
+  --app-text: #152436;
+  --app-muted: #63788d;
+  --el-color-primary: #1f6fa8;
+  --el-color-primary-dark-2: #185a8a;
+  --el-color-primary-light-3: #5a94c0;
+  --el-color-primary-light-5: #8fb9d4;
+  --el-color-primary-light-7: #c2d9e8;
+  --el-color-primary-light-8: #d6e6f1;
+  --el-color-primary-light-9: #ebf3f9;
   --el-border-radius-base: 8px;
   --el-font-size-base: 13px;
 }

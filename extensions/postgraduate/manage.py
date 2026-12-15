@@ -240,9 +240,6 @@ async def install(
                 "skill_names": spec["skills"],
                 "retrieval": {"enabled": False},
                 "execution": {"max_iterations": 24, "timeout_seconds": 600},
-                "permissions": {
-                    "required_permissions": ["tools:execute"] if bound_tools else []
-                },
                 "metadata": {
                     "extension": "postgraduate",
                     "extension_version": "1.0.0",

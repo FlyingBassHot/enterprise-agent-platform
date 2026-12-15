@@ -25,6 +25,8 @@ const PREVIEW_WARNING_LABELS: Record<string, string> = {
   parsed_preview_missing: '未找到已解析的预览内容，请重新解析文档。',
   preview_generated_from_chunks: '解析 Markdown 缺失，当前预览由切片拼接生成。',
   preview_unavailable: '预览暂不可用，请稍后重试。',
+  vision_model_unavailable_ocr_fallback:
+    '视觉模型调用失败，已自动降级为 OCR 解析，内容可能不准确。请联系管理员/运维确认视觉模型配置。',
 }
 
 function previewWarningLabel(warning: string): string {

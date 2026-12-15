@@ -1,0 +1,56 @@
+use_default_settings: true
+
+general:
+  instance_name: "Enterprise Search (SearXNG)"
+  contact_url: "http://127.0.0.1:8888/"
+
+server:
+  # No Redis/valkey: the limiter is disabled for this private sidecar.
+  limiter: false
+  public_instance: false
+  image_proxy: false
+
+search:
+  safe_search: 0
+  default_lang: "zh-CN"
+  # The platform calls /search?q=...&format=json, so JSON must be enabled.
+  formats:
+    - html
+    - json
+
+ui:
+  default_locale: "zh-Hans-CN"
+
+# Only engines reachable from this host. Google/DuckDuckGo/Brave are blocked
+# here and would otherwise stall every search until their timeouts expire.
+engines:
+  - name: google
+    disabled: true
+  - name: duckduckgo
+    disabled: true
+  - name: baidu
+    # Baidu currently answers with an anti-bot page instead of JSON.
+    disabled: true
+  - name: bing
+    disabled: false
+    base_url: https://cn.bing.com
+  - name: 360search
+    disabled: false
+  - name: google cse
+    disabled: true
+  - name: quark
+    disabled: true
+  - name: sogou
+    disabled: true
+  - name: wikipedia
+    disabled: true
+  - name: wikidata
+    disabled: true
+  - name: currency
+    disabled: true
+  - name: lingva
+    disabled: true
+  - name: dictzone
+    disabled: true
+  - name: mymemory translated
+    disabled: true

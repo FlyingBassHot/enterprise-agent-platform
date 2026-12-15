@@ -63,6 +63,29 @@ _PENDING_KEYS = (
     "pending_parsed_key",
 )
 
+# Parser-owned metadata keys are replaced on every (re)parse. Keeping old
+# values would leave a vision-parsed document claiming ``vision: true`` after
+# it fell back to OCR, or vice versa.
+_PARSER_METADATA_KEYS = frozenset(
+    {
+        "parser",
+        "parser_version",
+        "parser_fallback",
+        "vision",
+        "vision_model",
+        "vision_failed",
+        "vision_error",
+        "inferred",
+        "ocr_assist",
+        "ocr",
+        "languages",
+        "width",
+        "height",
+        "source_sha256",
+        "source",
+    }
+)
+
 
 @dataclass(frozen=True)
 class IngestionOutcome:
@@ -268,8 +291,13 @@ class DocumentIngestor:
             document.parsed_storage_key = parsed_key
             document.parser_version = str(parsed.metadata.get("parser_version", "1"))
             document.source = original.source
+            previous_metadata = {
+                key: value
+                for key, value in (document.doc_metadata or {}).items()
+                if key not in _PARSER_METADATA_KEYS
+            }
             metadata = {
-                **(document.doc_metadata or {}),
+                **previous_metadata,
                 **parsed.metadata,
                 "original_id": original.id,
                 "original_sha256": original.sha256,

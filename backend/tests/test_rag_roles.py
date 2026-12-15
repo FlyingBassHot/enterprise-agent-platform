@@ -384,3 +384,77 @@ async def test_provider_secret_is_stored_encrypted(
     assert secret not in listing.text
     masked = next(row for row in listing.json() if row["id"] == provider_id)
     assert masked["masked_api_key"] == "********"
+
+
+async def test_embedding_role_validates_batch_against_provider_limit(
+    client: AsyncClient, admin: dict[str, str]
+) -> None:
+    provider_id = await _provider(
+        client,
+        admin,
+        provider_type="openai_compatible",
+        base_url="https://ws-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        api_key=f"sk-batch-{time.time_ns()}",
+    )
+    config_id = await _config(
+        client,
+        admin,
+        provider_id,
+        model_name="qwen3.7-text-embedding-flash",
+        extra={"embedding_dimensions": 1024},
+        roles=["embedding"],
+    )
+
+    rejected = await client.put(
+        f"{ROLES_API}/{ROLE_EMBEDDING}",
+        headers=admin,
+        json={"config_id": config_id, "embedding_dimensions": 1024, "batch_size": 25},
+    )
+    assert rejected.status_code == 422, rejected.text
+    assert "20" in rejected.text
+
+    accepted = await client.put(
+        f"{ROLES_API}/{ROLE_EMBEDDING}",
+        headers=admin,
+        json={"config_id": config_id, "embedding_dimensions": 1024, "batch_size": 20},
+    )
+    assert accepted.status_code == 200, accepted.text
+
+    defaulted = await client.put(
+        f"{ROLES_API}/{ROLE_EMBEDDING}",
+        headers=admin,
+        json={"config_id": config_id, "embedding_dimensions": 1024},
+    )
+    assert defaulted.status_code == 200, defaulted.text
+    assert defaulted.json()["batch_size"] == 20
+
+    declared_config = await _config(
+        client,
+        admin,
+        provider_id,
+        model_name="qwen3.7-text-embedding-flash",
+        extra={"embedding_dimensions": 1024, "embedding_max_batch_size": 10},
+        roles=["embedding"],
+    )
+    too_big = await client.put(
+        f"{ROLES_API}/{ROLE_EMBEDDING}",
+        headers=admin,
+        json={
+            "config_id": declared_config,
+            "embedding_dimensions": 1024,
+            "batch_size": 15,
+        },
+    )
+    assert too_big.status_code == 422, too_big.text
+    assert "10" in too_big.text
+
+    declared_ok = await client.put(
+        f"{ROLES_API}/{ROLE_EMBEDDING}",
+        headers=admin,
+        json={
+            "config_id": declared_config,
+            "embedding_dimensions": 1024,
+            "batch_size": 10,
+        },
+    )
+    assert declared_ok.status_code == 200, declared_ok.text

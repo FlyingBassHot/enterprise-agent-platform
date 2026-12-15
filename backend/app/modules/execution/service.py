@@ -437,12 +437,6 @@ class ExecutionService:
             owner_id=conversation.user_id,
         )
 
-    @staticmethod
-    def _check_agent_access(actor: UserContext, snapshot: AgentSnapshot) -> None:
-        from app.modules.agent.service import AgentService
-
-        AgentService.require_snapshot_access(actor, snapshot)
-
     async def _require_target_access(
         self, actor: UserContext, execution: AgentExecution
     ) -> None:
@@ -464,19 +458,17 @@ class ExecutionService:
         if not execution.agent_id:
             raise ValidationError("执行没有 Agent 或工作流目标")
         loader = self._agent_loader or _agent_service(self.db)
-        snapshot = await loader.load_published(execution.agent_id)
-        self._check_agent_access(actor, snapshot)
+        await loader.load_published(execution.agent_id)
 
     async def _revalidate_agent_access(
         self, execution: AgentExecution, actor: UserContext
     ) -> None:
-        """Published + grant + snapshot checks right before a worker runs."""
+        """Published + grant checks right before a worker runs."""
 
         if execution.workflow_id or not execution.agent_id:
             return
         if self._agent_loader is not None:
-            snapshot = await self._agent_loader.load_published(execution.agent_id)
-            self._check_agent_access(actor, snapshot)
+            await self._agent_loader.load_published(execution.agent_id)
             return
         from app.modules.agent.service import AgentService
 
@@ -693,8 +685,8 @@ class ExecutionService:
         workflow_snapshot = None
         if payload.agent_id:
             if self._agent_loader is None:
-                # Published + grant + snapshot permission checks in one place,
-                # and the Agent row carries the runtime limits.
+                # Published + grant checks in one place, and the Agent row
+                # carries the runtime limits.
                 from app.modules.agent.service import AgentService
 
                 agent_row, snapshot = await AgentService(self.db).load_usable_agent(
@@ -702,7 +694,6 @@ class ExecutionService:
                 )
             else:
                 snapshot = await self._agent_loader.load_published(payload.agent_id)
-                self._check_agent_access(actor, snapshot)
                 from app.modules.agent.repository import AgentRepository
 
                 agent_row = await AgentRepository(self.db).get_agent(snapshot.agent_id)
@@ -930,6 +921,12 @@ class ExecutionService:
         )
         return [ExecutionOut.model_validate(row) for row in rows]
 
+    async def require_read_access(self, actor: UserContext, execution_id: str) -> None:
+        """Authorize read access to one execution without loading its detail."""
+        self._require(actor, "executions:read")
+        execution = await self._load_execution(execution_id)
+        await self._require_execution_read(actor, execution)
+
     async def get_execution(self, actor: UserContext, execution_id: str) -> ExecutionDetailOut:
         self._require(actor, "executions:read")
         execution = await self._load_execution(execution_id)
@@ -942,6 +939,67 @@ class ExecutionService:
         detail.llm_calls = [LLMCallOut.model_validate(row) for row in llm_calls]
         detail.input_payload = execution.input_payload or {}
         detail.output_payload = execution.output_payload
+        # Older runs persisted the memory report only in the initial
+        # context_budget_report event (and without item contents); surface
+        # both count and content for history hydration.
+        payload = dict(detail.output_payload or {})
+        current_report = payload.get("memory_report")
+        if not isinstance(current_report, dict) or not current_report.get("items"):
+            events = await self.repo.list_events(execution_id, limit=100)
+            for event in events:
+                if event.type != "context_budget_report":
+                    continue
+                event_payload = event.payload or {}
+                event_memory = event_payload.get("memory")
+                if not isinstance(event_memory, dict):
+                    continue
+                report = dict(
+                    current_report if isinstance(current_report, dict) else event_memory
+                )
+                if not report.get("items"):
+                    raw_items = (event_payload.get("report") or {}).get("items")
+                    memory_ids: list[str] = []
+                    if isinstance(raw_items, list):
+                        for entry in raw_items:
+                            if not isinstance(entry, dict) or entry.get("source") != "memory":
+                                continue
+                            if entry.get("injected") is False:
+                                continue
+                            raw_id = str(entry.get("id") or "")
+                            if raw_id.startswith("memory:"):
+                                memory_id = raw_id.split(":", 1)[1]
+                                if memory_id and memory_id not in memory_ids:
+                                    memory_ids.append(memory_id)
+                    if memory_ids:
+                        from app.modules.memory.models import UserMemory
+
+                        rows = (
+                            await self.db.execute(
+                                select(UserMemory).where(
+                                    UserMemory.id.in_(memory_ids),
+                                    UserMemory.user_id == execution.user_id,
+                                )
+                            )
+                        ).scalars().all()
+                        by_id = {row.id: row for row in rows}
+                        resolved: list[dict[str, Any]] = []
+                        for memory_id in memory_ids:
+                            row = by_id.get(memory_id)
+                            if row is None:
+                                continue
+                            resolved.append(
+                                {
+                                    "id": row.id,
+                                    "scope": row.scope or "agent",
+                                    "kind": row.kind or "fact",
+                                    "content": row.content,
+                                }
+                            )
+                        if resolved:
+                            report["items"] = resolved
+                payload["memory_report"] = report
+                detail.output_payload = payload
+                break
         if execution.task_id:
             from app.modules.execution.schemas import TaskStepOut
 

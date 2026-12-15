@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { AgentView } from '@own/types'
+import FlurryLogo from '@shared/components/FlurryLogo.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -12,8 +13,9 @@ const props = withDefaults(
     rightOpen: boolean
     conversationTitle?: string
     loading?: boolean
+    mode?: 'idle' | 'thinking' | 'output'
   }>(),
-  { conversationTitle: '', loading: false },
+  { conversationTitle: '', loading: false, mode: 'idle' },
 )
 
 const emit = defineEmits<{
@@ -57,6 +59,7 @@ function openAgents() {
 <template>
   <header class="agent-header">
     <div class="left">
+      <FlurryLogo class="header-logo" :mode="mode" :size="26" tone="deep" />
       <div class="agent-block">
         <button
           class="agent-trigger"
@@ -141,8 +144,13 @@ function openAgents() {
 .left {
   display: flex;
   align-items: center;
+  gap: 10px;
   min-width: 0;
   flex: 1 1 auto;
+}
+
+.header-logo {
+  flex: 0 0 auto;
 }
 
 .agent-block {

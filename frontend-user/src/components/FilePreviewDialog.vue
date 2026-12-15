@@ -22,7 +22,12 @@ const emit = defineEmits<{
     class="file-preview-dialog"
     @update:model-value="emit('update:modelValue', $event)"
   >
-    <FilePreview v-if="modelValue" :file="file" :owner-id="ownerId" />
+    <FilePreview
+      v-if="modelValue"
+      :file="file"
+      :owner-id="ownerId"
+      @close="emit('update:modelValue', false)"
+    />
     <template #footer>
       <el-button size="small" @click="emit('update:modelValue', false)">关闭</el-button>
     </template>

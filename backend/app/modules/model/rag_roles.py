@@ -73,6 +73,29 @@ ROLE_LABELS = {
 
 DEFAULT_EMBEDDING_DIM = 1024
 
+# Aliyun DashScope compatible-mode embeddings reject requests with more than
+# 20 inputs. A model config may override this via ``extra`` or ``capabilities``
+# (``embedding_max_batch_size``); role saves refuse a larger batch.
+_DASHSCOPE_BATCH_LIMIT = 20
+
+
+def _embedding_batch_limit(
+    config: ModelConfig | None, provider: ModelProvider | None
+) -> int | None:
+    if config is not None:
+        for source in (config.extra or {}, config.capabilities or {}):
+            raw = source.get("embedding_max_batch_size")
+            try:
+                value = int(raw or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                return value
+    base_url = ((provider.base_url if provider else "") or "").lower()
+    if "aliyuncs.com" in base_url or "dashscope" in base_url:
+        return _DASHSCOPE_BATCH_LIMIT
+    return None
+
 
 class RagModelRole(UUIDMixin, Base):
     """One admin binding per RAG role; NULL ``config_id`` means inherit/off."""
@@ -268,6 +291,18 @@ class RagRoleService:
                     "必须提供 embedding_dimensions（角色字段或 config.extra）"
                 )
             embedding_dimensions = dimensions
+            limit = _embedding_batch_limit(config, provider)
+            if limit is not None:
+                if batch_size is None:
+                    # Materialize the provider limit so the role does not fall
+                    # back to the larger platform default.
+                    batch_size = limit
+                elif batch_size > limit:
+                    raise ValidationError(
+                        f"该 embedding 模型单次最多 {limit} 条文本，"
+                        f"当前批大小为 {batch_size}；请设为 ≤{limit}"
+                        "（可在模型配置 extra.embedding_max_batch_size 覆盖上限）"
+                    )
 
         if embedding_dimensions is not None and embedding_dimensions <= 0:
             raise ValidationError("embedding_dimensions 必须为正数")

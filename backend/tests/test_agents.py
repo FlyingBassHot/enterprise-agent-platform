@@ -121,8 +121,6 @@ def agent_config(
     strategy: str = "direct",
     plan_max_steps: int = 3,
     approval_risk_levels: list[str] | None = None,
-    required_permissions: list[str] | None = None,
-    allowed_roles: list[str] | None = None,
 ) -> dict:
     return {
         "model": {
@@ -149,13 +147,6 @@ def agent_config(
             "timeout_seconds": 300,
             "approval_risk_levels": approval_risk_levels or ["high", "critical"],
             "streaming": True,
-        },
-        "permissions": {
-            "required_permissions": ["agents:read"]
-            if required_permissions is None
-            else required_permissions,
-            # Only the two supported platform roles are valid audiences.
-            "allowed_roles": [] if allowed_roles is None else allowed_roles,
         },
         "metadata": {"team": "audit"},
     }
@@ -398,24 +389,6 @@ async def test_agent_validation_rejects_invalid_configuration(
     validation = await client.post(f"{AGENTS}/{unknown_model['id']}/validate", headers=admin)
     assert validation.json()["valid"] is False
     assert any("模型配置" in e for e in validation.json()["errors"])
-
-    legacy_roles = await create_agent(
-        client, admin, config_id=config_id, prompt_id=prompt_id,
-        allowed_roles=["developer"],
-    )
-    validation = await client.post(
-        f"{AGENTS}/{legacy_roles['id']}/validate", headers=admin
-    )
-    assert validation.status_code == 200, validation.text
-    assert validation.json()["valid"] is False
-    assert any(
-        "allowed_roles 仅支持 admin/user" in error
-        for error in validation.json()["errors"]
-    )
-    publish = await client.post(
-        f"{AGENTS}/{legacy_roles['id']}/publish", headers=admin
-    )
-    assert publish.status_code == 422, publish.text
 
 
 async def test_agent_permissions_and_ownership(

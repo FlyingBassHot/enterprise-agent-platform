@@ -17,7 +17,6 @@ import type {
   ModelHealth,
   ModelProvider,
   ProviderProbe,
-  PermissionInfo,
   PromptInfo,
   PromptVariable,
   PromptVersion,
@@ -199,7 +198,6 @@ export const usersApi = {
   update: (id: string, payload: UserUpdate) =>
     client.patch<UserInfo>(`/users/${id}`, payload).then((r) => r.data),
   roles: () => client.get<RoleInfo[]>('/roles').then((r) => r.data),
-  permissions: () => client.get<PermissionInfo[]>('/permissions').then((r) => r.data),
 }
 
 export const toolsApi = {
@@ -813,6 +811,7 @@ export const capabilitiesApi = {
     category?: CapabilityCategory | ''
     query?: string
     agent_id?: string
+    execution_id?: string
     include_unavailable?: boolean
     limit?: number
   }) => client.get<CapabilityResponse>('/capabilities', { params }).then((r) => r.data),

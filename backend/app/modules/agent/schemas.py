@@ -45,11 +45,6 @@ class ExecutionSettings(BaseModel):
     streaming: bool = True
 
 
-class PermissionSettings(BaseModel):
-    required_permissions: list[str] = Field(default_factory=list)
-    allowed_roles: list[str] = Field(default_factory=list)
-
-
 class RetrievalSettings(BaseModel):
     enabled: bool = True
     top_k: int = Field(default=5, ge=1, le=20)
@@ -65,7 +60,6 @@ class AgentConfig(BaseModel):
     skill_names: list[str] = Field(default_factory=list)
     retrieval: RetrievalSettings = Field(default_factory=RetrievalSettings)
     execution: ExecutionSettings = Field(default_factory=ExecutionSettings)
-    permissions: PermissionSettings = Field(default_factory=PermissionSettings)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("tools", "knowledge_base_ids", "skill_names")

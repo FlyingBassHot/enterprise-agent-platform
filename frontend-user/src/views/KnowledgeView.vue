@@ -153,13 +153,15 @@ const PREVIEW_WARNING_LABELS: Record<string, string> = {
   parsed_preview_missing: '未找到已解析的预览内容，请重新解析文档。',
   preview_generated_from_chunks: '解析 Markdown 缺失，当前预览由切片拼接生成。',
   preview_unavailable: '预览暂不可用，请稍后重试。',
+  vision_model_unavailable_ocr_fallback:
+    '视觉模型调用失败，已自动降级为 OCR 解析，内容可能不准确。请联系管理员/运维确认视觉模型配置。',
 }
 
-const previewWarning = computed(() => {
-  const warning = preview.value?.warnings[0]
-  if (!warning) return ''
-  return PREVIEW_WARNING_LABELS[warning] || '预览存在异常。'
-})
+const previewWarnings = computed(() =>
+  (preview.value?.warnings || []).map(
+    (warning) => PREVIEW_WARNING_LABELS[warning] || '预览存在异常。',
+  ),
+)
 
 const tags = computed(() => {
   const values = new Set<string>()
@@ -945,11 +947,13 @@ onBeforeUnmount(() => {
         <el-tab-pane label="Markdown" name="markdown">
           <div v-loading="previewLoading" class="preview-body">
             <el-alert
-              v-if="previewWarning"
+              v-for="warning in previewWarnings"
+              :key="warning"
+              class="preview-warning"
               type="warning"
               :closable="false"
               show-icon
-              :title="previewWarning"
+              :title="warning"
             />
             <markdown-renderer
               v-if="preview?.markdown"

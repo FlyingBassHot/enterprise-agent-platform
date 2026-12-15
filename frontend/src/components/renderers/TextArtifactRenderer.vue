@@ -1,42 +1,42 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
-import { artifactsApi } from '@/api/platform'
-import type { ArtifactInfo } from '@/types/api'
+import type { PreviewRenderProps } from '../preview/types'
 
-const props = defineProps<{ artifact: ArtifactInfo }>()
+const props = defineProps<PreviewRenderProps>()
 const text = ref('')
 const error = ref('')
-const loading = ref(false)
-let controller: AbortController | null = null
+const loaded = ref(false)
+let token = 0
 
-async function load() {
-  controller?.abort()
-  controller = new AbortController()
-  const current = controller
+async function decode(blob: Blob) {
+  const current = ++token
   text.value = ''
   error.value = ''
-  loading.value = true
+  loaded.value = false
   try {
-    const blob = await artifactsApi.preview(props.artifact.id, current.signal)
-    if (controller === current) text.value = await blob.text()
+    const value = await blob.text()
+    if (current !== token) return
+    text.value = value
+    loaded.value = true
   } catch (err) {
-    if (controller === current && !current.signal.aborted) {
-      error.value = err instanceof Error && /[\u4e00-\u9fff]/.test(err.message) ? err.message : '文本加载失败'
+    if (current === token) {
+      error.value = err instanceof Error && /[\u4e00-\u9fff]/.test(err.message)
+        ? err.message
+        : '文本加载失败'
     }
-  } finally {
-    if (controller === current) loading.value = false
   }
 }
 
-watch(() => [props.artifact.id, props.artifact.version], load, { immediate: true })
-onBeforeUnmount(() => controller?.abort())
+watch(() => props.blob, (blob) => void decode(blob), { immediate: true })
+onBeforeUnmount(() => {
+  token += 1
+})
 </script>
 
 <template>
   <div class="text-artifact">
-    <div v-if="loading" class="text-state">加载中…</div>
-    <div v-else-if="error" class="text-state error">{{ error }}</div>
-    <pre v-else class="text-body">{{ text }}</pre>
+    <div v-if="error" class="renderer-error">{{ error }}</div>
+    <pre v-else-if="loaded" class="text-body">{{ text }}</pre>
   </div>
 </template>
 
@@ -45,22 +45,22 @@ onBeforeUnmount(() => controller?.abort())
   height: 100%;
   min-height: 0;
   overflow: auto;
-  background: #fbfcfe;
+  background: var(--app-surface, #fff);
+  color: var(--app-text, #263244);
 }
+
 .text-body {
   margin: 0;
   padding: 16px 18px;
-  color: #263244;
+  color: inherit;
   font: 12.5px/1.65 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.text-state {
-  padding: 24px;
-  color: var(--app-muted);
+
+.renderer-error {
+  color: var(--el-color-danger, #c45656);
   font-size: 12px;
-}
-.text-state.error {
-  color: #c45656;
+  padding: 12px;
 }
 </style>

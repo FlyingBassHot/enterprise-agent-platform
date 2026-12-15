@@ -7,6 +7,7 @@ export interface UserProfile {
   avatar?: string | null
   role?: string | null
   roles?: string[] | null
+  permissions?: string[] | null
   status?: string | null
   storage_quota_bytes?: number | null
   storage_quota?: number | null
@@ -151,6 +152,7 @@ export interface ArtifactInfo {
   knowledge_document_id?: string | null
   knowledge_base_id?: string | null
   ingestion_error?: string | null
+  origin?: 'uploaded' | 'generated'
   created_at: string
 }
 
@@ -196,6 +198,24 @@ export interface AuthorizedDirectory {
   raw: Record<string, unknown>
 }
 
+export interface MemoryReportItem {
+  id: string
+  scope?: string
+  kind?: string
+  content: string
+  tokens?: number
+}
+
+export interface MemoryReport {
+  candidates: number
+  accepted: number
+  tokens: number
+  max_tokens?: number
+  tokens_by_scope?: Record<string, number>
+  dropped?: Array<{ id?: string; reason?: string }>
+  items?: MemoryReportItem[]
+}
+
 export interface ChatMessage {
   id: string
   role: string
@@ -206,6 +226,7 @@ export interface ChatMessage {
   pending?: boolean
   artifacts?: ArtifactInfo[]
   citations?: KnowledgeCitation[]
+  memory?: MemoryReport | null
   error?: string | null
 }
 

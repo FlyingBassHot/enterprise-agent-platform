@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import JsonBlock from '@/components/JsonBlock.vue'
+import ApprovalDetails from '@/components/ApprovalDetails.vue'
 import StatusTag from '@/components/StatusTag.vue'
+import { toolLabel } from '@/utils/approvalView'
 
 interface ApprovalPayload {
   approval_id: string
@@ -61,20 +62,14 @@ function decide(approved: boolean) {
       <div class="approval-body">
         <div class="row">
           <span class="label">工具</span>
-          <span class="value mono">{{ approval.tool_name }}</span>
+          <span class="value">{{ toolLabel(approval.tool_name) }}</span>
+          <span class="tool-raw mono">{{ approval.tool_name }}</span>
         </div>
         <div class="row">
           <span class="label">风险等级</span>
           <StatusTag :status="approval.risk_level || 'medium'" />
         </div>
-        <div v-if="approval.tool_call_id" class="row">
-          <span class="label">调用 ID</span>
-          <span class="value mono">{{ approval.tool_call_id }}</span>
-        </div>
-        <div class="args">
-          <div class="label">参数</div>
-          <JsonBlock :value="approval.arguments" max-height="240px" />
-        </div>
+        <ApprovalDetails :tool-name="approval.tool_name" :arguments="approval.arguments" />
         <div class="comment">
           <div class="label">审批备注（可选）</div>
           <el-input
@@ -126,7 +121,11 @@ function decide(approved: boolean) {
   word-break: break-all;
 }
 
-.args,
+.tool-raw {
+  color: var(--app-muted);
+  font-size: 11px;
+}
+
 .comment {
   display: flex;
   flex-direction: column;

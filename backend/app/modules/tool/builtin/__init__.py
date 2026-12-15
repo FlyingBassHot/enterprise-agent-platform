@@ -73,6 +73,22 @@ BASELINE_TOOL_NAMES = (
     CAPABILITIES_TOOL_NAME,
 )
 
+# Workspace file tools are exposed by the runtime only when the execution is
+# bound to a file root: a read-only root gets the read tools, a writable root
+# additionally gets the write tools. Binding an Agent is not required.
+WORKSPACE_READ_TOOL_NAMES = (
+    "platform_list_files",
+    "platform_read_file",
+)
+
+WORKSPACE_WRITE_TOOL_NAMES = (
+    "platform_write_file",
+    "platform_replace_in_file",
+    "platform_delete_file",
+)
+
+WORKSPACE_TOOL_NAMES = (*WORKSPACE_READ_TOOL_NAMES, *WORKSPACE_WRITE_TOOL_NAMES)
+
 _CALLABLE = Callable[[dict[str, Any], Any], Awaitable[Any]]
 
 _CURRENT_TIME_OUTPUT: dict[str, Any] = {
@@ -1166,6 +1182,28 @@ def with_baseline_tools(snapshot: AgentSnapshot) -> AgentSnapshot:
     return snapshot.model_copy(update={"tool_names": names})
 
 
+def with_workspace_tools(
+    snapshot: AgentSnapshot,
+    *,
+    workspace_path: str | None,
+    workspace_writable: bool,
+) -> AgentSnapshot:
+    """Expose workspace file tools only for an execution bound to a root.
+
+    Without a bound root the handlers have nowhere to write, so the tools stay
+    hidden. Read tools cover a read-only root; write tools additionally require
+    the resolved workspace to be writable for this execution.
+    """
+
+    if not workspace_path:
+        return snapshot
+    extra = WORKSPACE_WRITE_TOOL_NAMES if workspace_writable else WORKSPACE_READ_TOOL_NAMES
+    names = list(dict.fromkeys([*snapshot.tool_names, *extra]))
+    if names == list(snapshot.tool_names):
+        return snapshot
+    return snapshot.model_copy(update={"tool_names": names})
+
+
 def register_builtin_tools(registry: _ToolRegistry) -> list[ToolDescriptor]:
     """Register the baseline tools; safe to call repeatedly."""
 
@@ -1192,10 +1230,14 @@ __all__ = [
     "BASELINE_TOOL_NAMES",
     "CAPABILITIES_TOOL_NAME",
     "TOOL_NAMES",
+    "WORKSPACE_READ_TOOL_NAMES",
+    "WORKSPACE_TOOL_NAMES",
+    "WORKSPACE_WRITE_TOOL_NAMES",
     "build_descriptors",
     "effective_tool_names",
     "register",
     "register_builtin_tools",
     "tool_handlers",
     "with_baseline_tools",
+    "with_workspace_tools",
 ]

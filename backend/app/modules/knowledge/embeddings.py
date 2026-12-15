@@ -13,11 +13,20 @@ import httpx
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import ValidationError
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 _TOKEN = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]", re.IGNORECASE)
 _HASH_PROVIDERS = {"hash", "local", "deterministic"}
 _HTTP_PROVIDERS = {"openai", "openai_compatible", "http"}
 _RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
+# Providers state their own per-request input limit in some 400 responses, e.g.
+# DashScope: "batch size is invalid, it should not be larger than 20".
+_BATCH_LIMIT_HINT = re.compile(
+    r"batch\s*size[^.]*?larger than\s*(\d+)", re.IGNORECASE | re.DOTALL
+)
+_BATCH_ERROR_HINT = re.compile(r"batch\s*size", re.IGNORECASE)
 
 
 class EmbeddingProvider(Protocol):
@@ -124,6 +133,7 @@ class OpenAICompatibleEmbeddingProvider:
         retry_backoff: float = 0.5,
         max_concurrency: int = 4,
         enforce_dimension: bool = True,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         if not base_url:
             raise ValidationError(
@@ -143,6 +153,7 @@ class OpenAICompatibleEmbeddingProvider:
         self.retry_backoff = max(0.0, float(retry_backoff))
         self.max_concurrency = max(1, int(max_concurrency))
         self.enforce_dimension = enforce_dimension
+        self._transport = transport
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -156,6 +167,33 @@ class OpenAICompatibleEmbeddingProvider:
             clipped[offset : offset + self.batch_size]
             for offset in range(0, len(clipped), self.batch_size)
         ]
+
+    def _split_rejected_batch(
+        self, batch: Sequence[str], response: httpx.Response
+    ) -> list[list[str]] | None:
+        """Split a batch the provider rejected for exceeding its input limit.
+
+        Batching is transport-only: embedding each input separately yields the
+        same vectors, so adapting the request size never changes semantics.
+        The provider's stated limit is adopted for subsequent batches.
+        """
+
+        if response.status_code != 400 or len(batch) < 2:
+            return None
+        text = response.text or ""
+        if not _BATCH_ERROR_HINT.search(text):
+            return None
+        match = _BATCH_LIMIT_HINT.search(text)
+        limit = int(match.group(1)) if match else max(1, len(batch) // 2)
+        limit = max(1, min(limit, len(batch) - 1))
+        if limit < self.batch_size:
+            self.batch_size = limit
+        logger.warning(
+            "embedding provider rejected batch of %s inputs; splitting into batches of %s",
+            len(batch),
+            limit,
+        )
+        return [list(batch[offset : offset + limit]) for offset in range(0, len(batch), limit)]
 
     async def _embed_batch(
         self, client: httpx.AsyncClient, batch: Sequence[str]
@@ -183,6 +221,12 @@ class OpenAICompatibleEmbeddingProvider:
                 last_error = f"HTTP {response.status_code}"
                 continue
             if response.status_code >= 400:
+                pieces = self._split_rejected_batch(batch, response)
+                if pieces is not None:
+                    results: list[list[float]] = []
+                    for piece in pieces:
+                        results.extend(await self._embed_batch(client, piece))
+                    return results
                 raise ValidationError(
                     f"嵌入服务商返回 {response.status_code}："
                     f"{response.text[:300]}"
@@ -206,7 +250,7 @@ class OpenAICompatibleEmbeddingProvider:
                 ):
                     raise ValidationError(
                         "嵌入维度不匹配：服务商返回 "
-                        f"{len(vector)} 个值，但 default_embedding_dim={self.dimension}；"
+                        f"{len(vector)} 个值，但配置维度={self.dimension}；"
                         "请让配置维度与模型保持一致并重建索引",
                         details={
                             "returned_dimension": len(vector),
@@ -232,7 +276,9 @@ class OpenAICompatibleEmbeddingProvider:
             async with semaphore:
                 return await self._embed_batch(client, batch)
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(
+            timeout=self.timeout, transport=self._transport
+        ) as client:
             results = await asyncio.gather(*(run(batch) for batch in batches))
         return [vector for batch in results for vector in batch]
 

@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { ArrowLeft, Link, Promotion, Refresh, Upload } from '@element-plus/icons-vue'
+import { ArrowLeft, ArrowRight, Link, Promotion, Refresh, Upload } from '@element-plus/icons-vue'
 import MessageBubble from '@/components/MessageBubble.vue'
 import ArtifactCard from '@/components/artifacts/ArtifactCard.vue'
 import ArtifactViewer from '@/components/artifacts/ArtifactViewer.vue'
@@ -17,12 +17,14 @@ import {
 } from '@/components/thinking'
 import ApprovalDialog from '@/components/ApprovalDialog.vue'
 import KnowledgeCitations from '@/components/KnowledgeCitations.vue'
+import MemoryReferences from '@/components/MemoryReferences.vue'
 import WebCitations from '@/components/WebCitations.vue'
 import CanvasPanel from '@/components/CanvasPanel.vue'
 import WorkspaceRootSidebar from '@/components/WorkspaceRootSidebar.vue'
 import WorkspaceFilePreview from '@/components/WorkspaceFilePreview.vue'
 import WorkspaceFileTree from '@/components/WorkspaceFileTree.vue'
 import StatusTag from '@/components/StatusTag.vue'
+import { toolLabel } from '@/utils/approvalView'
 import {
   approvalsApi,
   artifactsApi,
@@ -66,6 +68,24 @@ interface ChatMessage {
   artifacts?: ArtifactInfo[]
 }
 
+interface MemoryReportItem {
+  id: string
+  scope?: string
+  kind?: string
+  content: string
+  tokens?: number
+}
+
+interface MemoryReport {
+  candidates: number
+  accepted: number
+  tokens: number
+  max_tokens?: number
+  tokens_by_scope?: Record<string, number>
+  dropped?: Array<{ id?: string; reason?: string }>
+  items?: MemoryReportItem[]
+}
+
 interface LiveApproval {
   id: string
   toolName: string
@@ -77,6 +97,19 @@ interface LiveApproval {
 }
 
 const ACTIVE_STATUSES = ['pending', 'running', 'waiting_approval']
+
+/** Persisted event types that rebuild the live thinking/tool panel for history. */
+const TRACE_EVENT_TYPES = new Set([
+  'execution_started',
+  'model_thinking_delta',
+  'model_thinking_completed',
+  'tool_call_started',
+  'tool_call_completed',
+  'context_budget_report',
+  'llm_call_completed',
+  'knowledge_retrieved',
+  'web_citations_updated',
+])
 
 const route = useRoute()
 const router = useRouter()
@@ -136,6 +169,8 @@ const liveUsage = ref<Record<string, number>>({})
 const liveApprovals = ref<LiveApproval[]>([])
 const knowledgeCitations = ref<KnowledgeCitation[]>([])
 const webCitations = ref<WebCitation[]>([])
+const citationsOpen = ref(false)
+const memoryReport = ref<MemoryReport | null>(null)
 const approvalDialogVisible = ref(false)
 const decisionLoading = ref(false)
 const cancelLoading = ref(false)
@@ -333,6 +368,41 @@ function availableModelLabel(model: AvailableModel): string {
   return `${provider} · ${model.model_name}`
 }
 
+const MODEL_SELECTION_KEY = 'workspace_model_id'
+
+function modelSelectionKey(): string {
+  return `${MODEL_SELECTION_KEY}:${auth.user?.id || 'anon'}`
+}
+
+function readStoredModel(): string {
+  try {
+    return localStorage.getItem(modelSelectionKey()) || ''
+  } catch {
+    return ''
+  }
+}
+
+function rememberModel(id: string) {
+  try {
+    if (id) localStorage.setItem(modelSelectionKey(), id)
+    else localStorage.removeItem(modelSelectionKey())
+  } catch {
+    // Storage may be unavailable; the selection still works for this session.
+  }
+}
+
+function restoreModelSelection(models: AvailableModel[]) {
+  const available = new Set(models.map((item) => item.id))
+  if (selectedModelId.value && available.has(selectedModelId.value)) return
+  // The stored choice wins over the Agent default, so switching Agents or
+  // reloading never silently falls back to another model.
+  selectedModelId.value = ''
+  const stored = readStoredModel()
+  if (stored && available.has(stored)) selectedModelId.value = stored
+}
+
+watch(selectedModelId, (id) => rememberModel(id))
+
 async function loadAvailableModels() {
   try {
     availableModels.value = await modelsApi.available()
@@ -340,6 +410,7 @@ async function loadAvailableModels() {
     // The selector is optional; an Agent-specific model remains the default.
     availableModels.value = []
   }
+  restoreModelSelection(availableModels.value)
 }
 
 async function loadAgents() {
@@ -569,6 +640,36 @@ function stopResize() {
   resizing = false
 }
 
+async function replayExecutionTrace(executionId: string, conversationId: string) {
+  try {
+    const events = await executionsApi.events(executionId, 0, 2000)
+    if (
+      execution.value?.id !== executionId ||
+      selectedConversationId.value !== conversationId
+    ) {
+      return
+    }
+    for (const event of events) {
+      if (!TRACE_EVENT_TYPES.has(event.type)) continue
+      handleStreamEvent(event)
+    }
+    const status = execution.value?.status
+    if (status === 'completed') {
+      markThinkingSteps('success')
+      finishReasoningSegment(reasoning)
+      reasoning.stopped = false
+    } else {
+      markThinkingSteps('failed')
+      stopReasoning(reasoning)
+    }
+    answering.value = false
+    thinkingHint.value = ''
+    if (status) liveStatus.value = status
+  } catch {
+    // Messages stay readable when the trace endpoint is unavailable.
+  }
+}
+
 async function restoreConversationExecution(conversationId: string) {
   if (!conversationId) return
   const currentAgentId = agentId.value
@@ -582,16 +683,63 @@ async function restoreConversationExecution(conversationId: string) {
     }
     const latest = list.find((item) => item.conversation_id === conversationId)
     if (!latest) return
+    if (latest.error) chatError.value = latest.error
+    if (ACTIVE_STATUSES.includes(latest.status)) {
+      execution.value = latest
+      liveStatus.value = latest.status
+      // The browser may have left this conversation while it was still running.
+      // Reconnect from seq 0 and rebuild the draft/tool cards from persisted events.
+      resetLiveState()
+      startStream(latest.id, 0)
+      return
+    }
+    // A finished run keeps its trace: replay the persisted thinking/tool events
+    // so reopening the conversation does not lose the panel.
+    resetLiveState()
     execution.value = latest
     liveStatus.value = latest.status
-    if (latest.error) chatError.value = latest.error
-    if (!ACTIVE_STATUSES.includes(latest.status)) return
-    // The browser may have left this conversation while it was still running.
-    // Reconnect from seq 0 and rebuild the draft/tool cards from persisted events.
-    resetLiveState()
-    startStream(latest.id, 0)
+    await replayExecutionTrace(latest.id, conversationId)
   } catch {
     // A failed execution lookup must not prevent reading the conversation.
+  }
+}
+
+function parseMemoryReport(value: unknown): MemoryReport | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const record = value as Record<string, unknown>
+  const accepted = Number(record.accepted)
+  if (!Number.isFinite(accepted)) return null
+  const candidates = Number(record.candidates)
+  const tokens = Number(record.tokens)
+  const maxTokens = Number(record.max_tokens)
+  return {
+    candidates: Number.isFinite(candidates) ? candidates : accepted,
+    accepted,
+    tokens: Number.isFinite(tokens) ? tokens : 0,
+    max_tokens: Number.isFinite(maxTokens) ? maxTokens : undefined,
+    tokens_by_scope:
+      record.tokens_by_scope && typeof record.tokens_by_scope === 'object'
+        ? (record.tokens_by_scope as Record<string, number>)
+        : undefined,
+    dropped: Array.isArray(record.dropped)
+      ? (record.dropped as Array<{ id?: string; reason?: string }>)
+      : undefined,
+    items: Array.isArray(record.items)
+      ? record.items.flatMap((raw) => {
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return []
+          const item = raw as Record<string, unknown>
+          const content = String(item.content ?? '')
+          if (!content.trim()) return []
+          const tokens = Number(item.tokens)
+          return [{
+            id: String(item.id ?? ''),
+            scope: item.scope ? String(item.scope) : undefined,
+            kind: item.kind ? String(item.kind) : undefined,
+            content,
+            tokens: Number.isFinite(tokens) ? tokens : undefined,
+          }]
+        })
+      : undefined,
   }
 }
 
@@ -605,6 +753,8 @@ function resetLiveState() {
   liveApprovals.value = []
   knowledgeCitations.value = []
   webCitations.value = []
+  citationsOpen.value = false
+  memoryReport.value = null
   approvalDialogVisible.value = false
   assistantDraftId.value = ''
   streamSeq.value = 0
@@ -864,6 +1014,17 @@ async function finalizeExecution(nextStatus: string) {
       knowledgeCitations.value,
       parseKnowledgeCitations(detail.output_payload?.knowledge_citations),
     )
+    const payloadRecord =
+      detail.output_payload && typeof detail.output_payload === 'object'
+        ? (detail.output_payload as Record<string, unknown>)
+        : null
+    const contextReport =
+      payloadRecord?.context_budget_report &&
+      typeof payloadRecord.context_budget_report === 'object'
+        ? (payloadRecord.context_budget_report as Record<string, unknown>)
+        : null
+    const memory = parseMemoryReport(payloadRecord?.memory_report ?? contextReport?.memory)
+    if (memory) memoryReport.value = memory
     webCitations.value = mergeWebCitations(
       webCitations.value,
       parseWebCitations(detail.output_payload?.web_citations),
@@ -1168,6 +1329,16 @@ function handleStreamEvent(event: ExecutionEventDto) {
       liveStatus.value = 'running'
       resolveApproval(payload)
       break
+    case 'context_budget_report': {
+      const record = payload as Record<string, unknown>
+      const nested =
+        record.report && typeof record.report === 'object'
+          ? (record.report as Record<string, unknown>)
+          : null
+      const memory = parseMemoryReport(payload.memory ?? nested?.memory)
+      if (memory) memoryReport.value = memory
+      break
+    }
     case 'knowledge_retrieved': {
       const incoming = parseKnowledgeCitations(payload.citations)
       if (incoming.length) {
@@ -1648,7 +1819,6 @@ watch(
     previewFile.value = null
     closeArtifact()
     conversationArtifacts.value = []
-    selectedModelId.value = ''
     await loadAgents()
     if (selectedAgent.value) {
       await loadConversations()
@@ -1901,11 +2071,32 @@ onMounted(async () => {
               :answering="answering"
             />
 
+            <div
+              v-if="knowledgeCitations.length || memoryReport"
+              class="context-summary"
+            >
+              <button
+                v-if="knowledgeCitations.length"
+                type="button"
+                class="context-toggle"
+                :aria-expanded="citationsOpen"
+                @click="citationsOpen = !citationsOpen"
+              >
+                <span class="context-title">知识引用</span>
+                <span class="context-count">{{ knowledgeCitations.length }}</span>
+                <el-icon class="context-arrow" :class="{ open: citationsOpen }">
+                  <ArrowRight />
+                </el-icon>
+              </button>
+              <MemoryReferences v-if="memoryReport" :report="memoryReport" />
+            </div>
+
             <KnowledgeCitations
-              v-if="knowledgeCitations.length"
+              v-if="knowledgeCitations.length && citationsOpen"
               :citations="knowledgeCitations"
               title="知识引用"
               compact
+              hide-header
             />
 
             <WebCitations
@@ -1917,8 +2108,8 @@ onMounted(async () => {
 
             <div v-if="dialogApproval && !approvalDialogVisible" class="approval-prompt">
               <div>
-                <strong>{{ dialogApproval.tool_name }}</strong> 等待审批
-                <span class="muted">（风险 {{ dialogApproval.risk_level }}）</span>
+                <strong>{{ toolLabel(dialogApproval.tool_name) }}</strong> 等待审批
+                <StatusTag v-if="dialogApproval.risk_level" :status="dialogApproval.risk_level" />
               </div>
               <el-button
                 v-if="canDecide"
@@ -2679,7 +2870,7 @@ onMounted(async () => {
   padding: 3px 9px;
   border-radius: 999px;
   background: rgba(47, 107, 255, 0.09);
-  color: #2f6bff;
+  color: var(--el-color-primary);
   font-size: 11.5px;
   font-weight: 600;
   overflow: hidden;
@@ -2980,6 +3171,60 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.context-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.context-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--app-border);
+  border-radius: 999px;
+  background: var(--app-surface);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.context-toggle:hover {
+  border-color: var(--app-accent, #1f6fa8);
+}
+
+.context-title {
+  font-weight: 600;
+}
+
+.context-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: rgba(13, 148, 136, 0.12);
+  color: #0f766e;
+  font-size: 10.5px;
+  font-weight: 650;
+}
+
+.context-arrow {
+  font-size: 11px;
+  color: var(--app-muted);
+  transition: transform 0.15s ease;
+}
+
+.context-arrow.open {
+  transform: rotate(90deg);
 }
 
 .artifact-panel {

@@ -566,7 +566,7 @@ async def list_approvals(
 async def approve(
     approval_id: str,
     payload: ApprovalDecision | None = None,
-    actor: UserContext = Depends(require_permission("approvals:write")),
+    actor: UserContext = Depends(get_current_user),
     service: ExecutionService = Depends(get_execution_service),
 ):
     return await service.resolve_approval(
@@ -578,7 +578,7 @@ async def approve(
 async def reject(
     approval_id: str,
     payload: ApprovalDecision | None = None,
-    actor: UserContext = Depends(require_permission("approvals:write")),
+    actor: UserContext = Depends(get_current_user),
     service: ExecutionService = Depends(get_execution_service),
 ):
     return await service.resolve_approval(

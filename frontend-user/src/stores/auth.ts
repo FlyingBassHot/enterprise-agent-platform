@@ -28,6 +28,11 @@ export const useAuthStore = defineStore('user-auth', () => {
   const role = computed(() => user.value?.role || user.value?.roles?.[0] || 'user')
   const roleLabel = computed(() => (role.value === 'admin' ? '管理员' : '普通用户'))
   const avatar = computed(() => user.value?.avatar || '')
+  const permissions = computed(() => user.value?.permissions || [])
+
+  function has(permission: string): boolean {
+    return permissions.value.includes(permission)
+  }
 
   function persist(nextToken: string, profile: UserProfile | null) {
     token.value = nextToken
@@ -64,6 +69,10 @@ export const useAuthStore = defineStore('user-auth', () => {
       persist(token.value, profile)
       return profile
     } catch {
+      // A rejected token must clear the in-memory session too: the HTTP
+      // interceptor only removes localStorage, and leaving ``token`` set makes
+      // the router guard retry /auth/me forever on the login page.
+      logout()
       return null
     }
   }
@@ -89,6 +98,8 @@ export const useAuthStore = defineStore('user-auth', () => {
     role,
     roleLabel,
     avatar,
+    permissions,
+    has,
     login,
     fetchMe,
     updateProfile,

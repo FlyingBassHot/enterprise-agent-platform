@@ -36,10 +36,10 @@ defineProps<{
   opacity: 0.1;
 }
 
-.metric-card.blue::after { background: #2f6bff; }
+.metric-card.blue::after { background: #1f6fa8; }
 .metric-card.green::after { background: #16a34a; }
 .metric-card.amber::after { background: #d97706; }
-.metric-card.violet::after { background: #7c3aed; }
+.metric-card.violet::after { background: #3f8dc4; }
 
 .label {
   color: var(--app-muted);

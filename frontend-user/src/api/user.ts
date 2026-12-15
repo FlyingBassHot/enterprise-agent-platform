@@ -224,11 +224,12 @@ export const filesApi = {
         ...(ownerId ? { owner_id: ownerId } : {}),
       })
       .then((r) => toFileEntry(r.data)),
-  download: (path: string, ownerId?: string) =>
+  download: (path: string, ownerId?: string, signal?: AbortSignal) =>
     client
       .get<Blob>('/user/files/download', {
         params: { path, ...(ownerId ? { owner_id: ownerId } : {}) },
         responseType: 'blob',
+        ...(signal ? { signal } : {}),
       })
       .then((r) => r.data),
   remove: (path: string, ownerId?: string) =>

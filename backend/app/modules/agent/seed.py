@@ -78,7 +78,6 @@ def agent_config(
             "approval_risk_levels": ["high", "critical"],
             "streaming": True,
         },
-        "permissions": {"required_permissions": [], "allowed_roles": []},
         "metadata": {
             "platform": "builtin",
             "role": "general-assistant",

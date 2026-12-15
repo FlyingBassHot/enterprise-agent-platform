@@ -60,7 +60,7 @@ from app.modules.runtime.retrieval import (
     RetrievalPlanner,
     resolve_retrieval_generation,
 )
-from app.modules.tool.builtin import with_baseline_tools
+from app.modules.tool.builtin import with_baseline_tools, with_workspace_tools
 
 logger = get_logger(__name__)
 
@@ -94,7 +94,7 @@ def _memory_report(
     rendered_tokens: int,
     legacy: bool = False,
 ) -> dict[str, Any]:
-    """Budget accounting for memory; identifiers and counts only, never text."""
+    """Budget accounting for memory, plus the accepted items shown in chat."""
 
     accepted_ids = {
         str(item.metadata.get("memory_id") or "")
@@ -121,6 +121,25 @@ def _memory_report(
                 reason.get("id") == hit_id for reason in dropped
             ):
                 dropped.append({"id": hit_id, "reason": "memory_budget"})
+    items: list[dict[str, Any]] = []
+    seen_items: set[str] = set()
+    for item in accepted:
+        if item.source != "memory":
+            continue
+        metadata = getattr(item, "metadata", {}) or {}
+        memory_id = str(metadata.get("memory_id") or "")
+        if not memory_id or memory_id in seen_items:
+            continue
+        seen_items.add(memory_id)
+        items.append(
+            {
+                "id": memory_id,
+                "scope": str(metadata.get("scope") or "agent"),
+                "kind": str(metadata.get("kind") or "fact"),
+                "content": item.content,
+                "tokens": item.token_count,
+            }
+        )
     return {
         "candidates": len(candidates) if not legacy else 1,
         "accepted": len(accepted_ids),
@@ -128,6 +147,7 @@ def _memory_report(
         "max_tokens": MEMORY_CONTEXT_TOKENS,
         "tokens_by_scope": scopes,
         "dropped": dropped,
+        "items": items,
     }
 
 
@@ -436,6 +456,11 @@ class RuntimeService:
         artifact_ids: Sequence[str] = (),
     ) -> RuntimeResult:
         snapshot = with_baseline_tools(snapshot)
+        snapshot = with_workspace_tools(
+            snapshot,
+            workspace_path=workspace_path,
+            workspace_writable=workspace_writable,
+        )
         settings = get_settings()
         images: list[ChatImage] = []
         resolved_model: Any | None = None
@@ -653,7 +678,10 @@ class RuntimeService:
             rendered_tokens=count_tokens(memory_context),
             legacy=legacy_memory,
         )
-        logger.info("long-term memory selected: %s", memory_report)
+        logger.info(
+            "long-term memory selected: %s",
+            {key: value for key, value in memory_report.items() if key != "items"},
+        )
         accepted_knowledge_ids = {
             item.reference_id
             for item in accepted
@@ -1058,6 +1086,12 @@ class RuntimeService:
         )
         stop_reason = state.get("stop_reason")
         verification_status = state.get("verification_status")
+        context_report = state.get("context_budget_report")
+        memory_report = (
+            context_report.get("memory")
+            if isinstance(context_report, dict)
+            else {}
+        ) or {}
         output_payload = {
             "steps": state.get("steps", 0),
             "tool_calls": last_assistant.get("tool_calls") or [],
@@ -1072,6 +1106,7 @@ class RuntimeService:
                 "issues": state.get("verification_issues") or [],
             },
             "retrieval": state.get("retrieval_metrics") or {},
+            "memory_report": memory_report,
         }
         if stop_reason:
             output_payload["stop_reason"] = stop_reason

@@ -9,8 +9,9 @@ withDefaults(
     title?: string
     compact?: boolean
     selectable?: boolean
+    hideHeader?: boolean
   }>(),
-  { title: '知识引用', compact: false, selectable: false },
+  { title: '知识引用', compact: false, selectable: false, hideHeader: false },
 )
 
 const emit = defineEmits<{
@@ -54,8 +55,8 @@ function sourceLocation(citation: KnowledgeCitation): string {
 </script>
 
 <template>
-  <div class="knowledge-block" :class="{ compact }">
-    <div class="knowledge-head">
+  <div class="knowledge-block" :class="{ compact, 'hide-head': hideHeader }">
+    <div v-if="!hideHeader" class="knowledge-head">
       <div class="knowledge-title">
         <span class="knowledge-mark">KB</span>
         {{ title }}
@@ -233,7 +234,7 @@ function sourceLocation(citation: KnowledgeCitation): string {
 .citation-open {
   border: 0;
   background: transparent;
-  color: var(--accent, #4f46e5);
+  color: var(--accent, #1f6fa8);
   font: inherit;
   font-size: 12px;
   padding: 0;

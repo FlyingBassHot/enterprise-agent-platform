@@ -1,66 +1,44 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
-import MarkdownRenderer from '@/components/renderers/MarkdownRenderer.vue'
-import { artifactsApi } from '@/api/platform'
-import type { ArtifactInfo } from '@/types/api'
+import MarkdownRenderer from './MarkdownRenderer.vue'
+import type { PreviewRenderProps } from '../preview/types'
 
-const props = defineProps<{ artifact: ArtifactInfo }>()
-const loading = ref(false)
-const error = ref('')
+const props = defineProps<PreviewRenderProps>()
 const text = ref('')
-const showSource = ref(false)
+const error = ref('')
+const loaded = ref(false)
 let token = 0
-let controller: AbortController | null = null
 
 function describe(errorValue: unknown): string {
   return errorValue instanceof Error ? errorValue.message : '文件加载失败'
 }
 
-async function load() {
+async function decode(blob: Blob) {
   const current = ++token
-  controller?.abort()
-  controller = new AbortController()
-  loading.value = true
   error.value = ''
   text.value = ''
-  showSource.value = false
+  loaded.value = false
   try {
-    const blob = await artifactsApi.preview(props.artifact.id, controller.signal)
+    const value = await blob.text()
     if (current !== token) return
-    text.value = await blob.text()
+    text.value = value
+    loaded.value = true
   } catch (err) {
     if (current === token) error.value = describe(err)
-  } finally {
-    if (current === token) loading.value = false
   }
 }
 
-watch(
-  () => [props.artifact.id, props.artifact.version] as const,
-  () => void load(),
-  { immediate: true },
-)
-
+watch(() => props.blob, (blob) => void decode(blob), { immediate: true })
 onBeforeUnmount(() => {
   token += 1
-  controller?.abort()
-  controller = null
 })
 </script>
 
 <template>
-  <div v-loading="loading" class="artifact-md">
+  <div class="artifact-md">
     <div v-if="error" class="renderer-error">{{ error }}</div>
-    <template v-else-if="text">
-      <div class="renderer-toolbar">
-        <button type="button" class="source-toggle" @click="showSource = !showSource">
-          {{ showSource ? '预览' : '查看源文' }}
-        </button>
-      </div>
-      <pre v-if="showSource" class="source-view">{{ text }}</pre>
-      <MarkdownRenderer v-else class="md-preview" :content="text" />
-    </template>
-    <div v-else-if="!loading" class="renderer-empty">文件内容为空</div>
+    <MarkdownRenderer v-else-if="text" class="md-preview" :content="text" />
+    <div v-else-if="loaded" class="renderer-empty">文件内容为空</div>
   </div>
 </template>
 
@@ -70,38 +48,12 @@ onBeforeUnmount(() => {
   min-height: 160px;
   overflow: auto;
   padding: 14px 16px;
-  background: #fff;
-}
-
-.renderer-toolbar {
-  display: flex;
-  justify-content: flex-end;
-  margin-bottom: 6px;
-}
-
-.source-toggle {
-  border: 1px solid var(--app-border);
-  border-radius: 6px;
-  background: #fff;
-  color: var(--app-muted);
-  font-size: 11px;
-  padding: 3px 9px;
-  cursor: pointer;
-}
-
-.source-view {
-  margin: 0;
-  padding: 12px;
-  border: 1px solid var(--app-border);
-  border-radius: 8px;
-  background: #f8fafc;
-  font-size: 12px;
-  white-space: pre-wrap;
-  word-break: break-word;
+  background: var(--app-surface, #fff);
+  color: var(--app-text, #1f2937);
 }
 
 .renderer-error {
-  color: var(--el-color-danger);
+  color: var(--el-color-danger, #c45656);
   font-size: 12px;
   padding: 12px;
 }
@@ -109,7 +61,7 @@ onBeforeUnmount(() => {
 .renderer-empty {
   padding: 20px;
   text-align: center;
-  color: var(--app-muted);
+  color: var(--app-muted, #63788d);
   font-size: 12px;
 }
 </style>

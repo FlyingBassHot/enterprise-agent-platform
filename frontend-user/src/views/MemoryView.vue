@@ -486,7 +486,9 @@ async function saveMemory() {
     scope: form.scope,
     workspace_id: form.scope === 'workspace' ? workspaceId : null,
     agent_id: form.scope === 'agent' ? agentId : null,
-    confirm_scope: widening.value,
+    // Creating directly into user/workspace scope is itself a scope choice that
+    // the backend requires to be confirmed; edits only need it when widening.
+    confirm_scope: editingId.value ? widening.value : form.scope !== 'agent',
   }
   saving.value = true
   try {
@@ -1056,7 +1058,7 @@ onMounted(() => {
             v-model="form.content"
             type="textarea"
             :rows="4"
-            maxlength="2000"
+            maxlength="300"
             show-word-limit
             placeholder="例如：用户偏好简洁、带示例的技术回答"
           />

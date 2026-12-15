@@ -45,11 +45,14 @@ interface RoleDraft {
 // other roles take their context limits from the model config capabilities.
 const EMBEDDING_DIMENSION_OPTIONS = [512, 768, 1024, 1536, 2048, 3072, 4096]
 const MAX_INPUT_TOKEN_OPTIONS = [2048, 4096, 8192, 16384, 32768]
-const BATCH_SIZE_OPTIONS = [8, 16, 32, 64, 128]
-const DEFAULT_EMBEDDING_DIMENSION = 1536
+const BATCH_SIZE_OPTIONS = [8, 16, 20, 32, 64, 128]
 const DEFAULT_MAX_INPUT_TOKENS = 8192
 const DEFAULT_BATCH_SIZE = 32
+// Dimensions are model facts: guessing one (historically 1536) silently broke
+// every ingestion with "维度不匹配". Unknown models must be probed instead.
 const DIMENSION_BY_MODEL: Array<[string, number]> = [
+  ['qwen3.7-text-embedding-flash', 1024],
+  ['qwen3.7-text-embedding', 1024],
   ['text-embedding-3-large', 3072],
   ['text-embedding-3-small', 1536],
   ['qwen3-embedding-8b', 4096],
@@ -73,9 +76,9 @@ function numericOptions(base: number[], current: number | string | null): number
   return options.sort((a, b) => a - b)
 }
 
-function recommendedDimension(configId: string): number {
+function recommendedDimension(configId: string): number | null {
   const config = configs.value.find((item) => item.id === configId)
-  if (!config) return DEFAULT_EMBEDDING_DIMENSION
+  if (!config) return null
   const sources = [
     config.extra as Record<string, unknown>,
     config.capabilities as unknown as Record<string, unknown>,
@@ -86,7 +89,7 @@ function recommendedDimension(configId: string): number {
   }
   const name = `${config.model_name} ${config.name}`.toLowerCase()
   const matched = DIMENSION_BY_MODEL.find(([needle]) => name.includes(needle))
-  return matched ? matched[1] : DEFAULT_EMBEDDING_DIMENSION
+  return matched ? matched[1] : null
 }
 
 const roles = ref<ModelRoleInfo[]>([])
@@ -165,6 +168,7 @@ function initDraft(role: ModelRoleInfo) {
 function onConfigChange(role: ModelRoleInfo) {
   if (role.role !== 'embedding') return
   draftFor(role).embeddingDimensions = recommendedDimension(draftFor(role).configId)
+  probes[role.role] = null
 }
 
 function draftFor(role: ModelRoleInfo): RoleDraft {
@@ -234,12 +238,28 @@ async function save(role: ModelRoleInfo) {
     ElMessage.warning('Vision 必须显式绑定支持视觉的模型配置')
     return
   }
+  if (role.role === 'embedding') {
+    const entered =
+      positiveInt(draft.embeddingDimensions) ?? recommendedDimension(draft.configId)
+    if (!entered) {
+      ElMessage.warning(
+        '请先填写向量维度：未知模型请点击“测试”探测实际维度，避免索引时报维度不匹配',
+      )
+      return
+    }
+    const probed = probes[role.role]?.dimension
+    if (probingRole.value !== role.role && probed && probed !== entered) {
+      ElMessage.warning(
+        `配置的维度 ${entered} 与模型实测 ${probed} 不一致，请点击“使用实测维度”后再保存`,
+      )
+      return
+    }
+  }
   savingRole.value = role.role
   try {
     const embedding = role.role === 'embedding'
     const dimension = embedding
-      ? positiveInt(draft.embeddingDimensions) ??
-        recommendedDimension(draft.configId)
+      ? positiveInt(draft.embeddingDimensions) ?? recommendedDimension(draft.configId)
       : null
     const maxInputTokens = embedding
       ? positiveInt(draft.maxInputTokens) ?? DEFAULT_MAX_INPUT_TOKENS
@@ -309,6 +329,20 @@ async function reset(role: ModelRoleInfo) {
   } finally {
     savingRole.value = ''
   }
+}
+
+function probeDimensionMismatch(role: ModelRoleInfo): boolean {
+  if (role.role !== 'embedding') return false
+  const probed = probes[role.role]?.dimension
+  if (!probed) return false
+  return probed !== positiveInt(draftFor(role).embeddingDimensions)
+}
+
+function adoptProbedDimension(role: ModelRoleInfo) {
+  const probed = probes[role.role]?.dimension
+  if (!probed) return
+  draftFor(role).embeddingDimensions = probed
+  ElMessage.success(`已填入实测维度 ${probed}，保存后生效`)
 }
 
 async function probe(role: ModelRoleInfo) {
@@ -496,6 +530,12 @@ onMounted(load)
             <span v-if="probes[row.role]?.message" class="muted probe-message">
               {{ probes[row.role]?.message }}
             </span>
+            <template v-if="probeDimensionMismatch(row)">
+              <span class="fail">配置维度与实测不一致</span>
+              <el-button link type="warning" size="small" @click="adoptProbedDimension(row)">
+                使用实测维度 {{ probes[row.role]?.dimension }}
+              </el-button>
+            </template>
           </div>
         </div>
 

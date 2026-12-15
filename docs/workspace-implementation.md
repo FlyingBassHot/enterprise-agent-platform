@@ -75,7 +75,7 @@ uv run alembic downgrade -1   # e2f3a4b5c6d7：删除 file_roots / agent_file_ro
 ## 4. 服务端校验点
 
 1. 入口 `require_permission("executions:write")` / `("agents:write")`。
-2. `load_usable_agent(agent_id, actor)`：必须发布、存在当前版本，且满足快照中的 `required_permissions` / `allowed_roles`。
+2. `load_usable_agent(agent_id, actor)`：必须发布、存在当前版本，且可见性为 `all`、属于 actor 或被显式授权（快照不带权限门槛）。
 3. 会话/消息/任务/执行列表均附加服务端确认的 `agent_id`；跨 Agent 的会话 ID 返回 404（不泄露存在性）。
 4. `POST /executions`：
    - 必须提供 `agent_id` 或 `workflow_id`，否则 422；
@@ -84,7 +84,7 @@ uv run alembic downgrade -1   # e2f3a4b5c6d7：删除 file_roots / agent_file_ro
 5. 文件访问：Agent 授权 ∩ 用户/角色 ACL；`read` 不能写；`write` 需同时具备用户写权限。缺少 Agent 授权或用户 ACL 时统一返回 404，只读写操作返回 403。
 6. 路径：拒绝绝对路径、`..`、NUL；`resolve()` 后必须仍在根目录内；符号链接逃逸在列表与下载中被过滤/拒绝。删除使用未解析的目录项，删除符号链接不会删除其指向的目标。
 7. 授权撤销：下一次请求立即失效；运行中的任务在下次文件操作时重新校验。
-8. 恢复执行（`resume` 与审批后恢复）会重新加载当前已发布 Agent/Workflow，并重新校验状态、角色与所需权限；禁用后不能借恢复接口继续跑。
+8. 恢复执行（`resume` 与审批后恢复）会重新加载当前已发布 Agent/Workflow，并重新校验状态与可见性；禁用后不能借恢复接口继续跑。
 9. 旧 `POST /conversations` 同样要求 Agent 已发布且当前用户可用；Workflow 会话要求 Workflow 已发布且用户有读权限。
 10. 文件根管理（创建/列出/授权/撤销）按 owner 隔离：非超级管理员只能管理自己创建的根目录，其他根目录返回 404；超级管理员可用 `owner_id` 指定用户，为其列出/创建根目录并浏览文件，未选择用户时不展示任何工作区；授权变更写审计。
 11. SSE：`GET /executions/{id}/stream` 先执行 `get_execution` 归属校验，再按 `execution_id` 订阅，事件不跨执行。
@@ -126,7 +126,7 @@ POST   /api/v1/file-roots/register               把本地目录注册为工作�
   - 该挂载默认是**读写**，范围是整个 `$HOME`。生产/多用户部署应改为专用目录（例如 `APP_WORKSPACE_ROOTS=/workspaces` 并把 `$HOME` 替换成该目录），或使用原生模式按需设置更窄的根。
 - 原生开发 `make dev` 设置 `APP_WORKSPACE_ROOTS=$HOME`；也可手动指定多个根，例如 `APP_WORKSPACE_ROOTS=/home/me/work,/mnt/data`。
 - 工作区根目录的 `storage_path` 可以是平台托管相对路径，也可以是绝对本机路径；绝对路径必须位于 `APP_WORKSPACE_ROOTS` 内，否则拒绝。
-- Agent 通过 `platform_list_files` / `platform_read_file` / `platform_write_file` / `platform_replace_in_file` / `platform_delete_file` 管理当前工作区；工具只在当前会话绑定了 `root_id` 时可用，写/删除工具还要求 Agent 为读写授权且用户有写权限。写/删除工具属于高风险，默认触发人工审批；删除支持单个文件或递归删除当前工作区内的子目录，拒绝根目录、挂载点、符号链接目标和越界路径。其他工作区或非工作区路径统一拒绝并提示。
+- Agent 通过 `platform_list_files` / `platform_read_file` / `platform_write_file` / `platform_replace_in_file` / `platform_delete_file` 管理当前工作区；这些工具在会话绑定 `root_id` 时由运行时自动注入（只读根注入读取工具，可写根再注入写入/替换/删除），无需 Agent 显式绑定。共享根仍要求 Agent 有授权且用户有相应权限。写/删除工具属于高风险，默认触发人工审批；删除支持单个文件或递归删除当前工作区内的子目录，拒绝根目录、挂载点、符号链接目标和越界路径。其他工作区或非工作区路径统一拒绝并提示。
 - 容器以 root 运行时，新建文件会自动 chown 到挂载根目录的宿主 owner，避免出现 root 所有、宿主用户无法继续编辑的文件。
 
 ## 6. 前端行为

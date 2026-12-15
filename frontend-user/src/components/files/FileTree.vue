@@ -284,14 +284,15 @@ const rows = computed<Row[]>(() => {
 function toggleSection(section: FileTreeSection) {
   const next = !isExpanded(section, HEADER)
   setExpanded(section, HEADER, next)
-  if (next) void store.load(section.ownerId, section.basePath)
+  if (next) void store.load(section.ownerId, section.basePath, true)
   emit('open-dir', { ownerId: section.ownerId, path: section.basePath, sectionKey: section.key })
 }
 
 function openDir(section: FileTreeSection, path: string) {
   const open = isExpanded(section, path)
   setExpanded(section, path, !open)
-  if (!open) void store.load(section.ownerId, path)
+  // Expand always refetches: agent/tool writes happen outside the store cache.
+  if (!open) void store.load(section.ownerId, path, true)
   emit('open-dir', { ownerId: section.ownerId, path, sectionKey: section.key })
 }
 
@@ -374,7 +375,7 @@ async function refreshTree(force: boolean) {
 
 watch(
   () => props.refreshKey,
-  (key) => void refreshTree(key > 0),
+  () => void refreshTree(true),
   { immediate: true },
 )
 
